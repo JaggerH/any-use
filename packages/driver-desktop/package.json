@@ -1,0 +1,29 @@
+{
+  "name": "@omni-use/driver-desktop",
+  "version": "0.1.0",
+  "description": "Desktop accessibility-tree driver for omni-use: background-first native/CLI backends with @eN refs.",
+  "license": "LicenseRef-MITNC-1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@omni-use/core": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}
