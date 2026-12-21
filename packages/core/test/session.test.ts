@@ -27,7 +27,8 @@ describe("SessionLeaseManager", () => {
   it("supports releasing by target and rejects invalid release requests", () => {
     const manager = new SessionLeaseManager();
     manager.acquire("browser:chrome:1");
-    expect(manager.release({ target: "browser:chrome:1" }).target).toBe("browser:chrome:1");
+    expect(() => manager.release({ target: "browser:chrome:1" })).toThrowError(OmniError);
+    expect(manager.release({ target: "browser:chrome:1", force: true }).target).toBe("browser:chrome:1");
 
     expect(() => manager.release({})).toThrowError(OmniError);
     try {
@@ -44,7 +45,7 @@ describe("SessionLeaseManager", () => {
     }
 
     try {
-      manager.release({ target: "browser:chrome:1" });
+      manager.release({ target: "browser:chrome:1", force: true });
       expect.unreachable("expected not_found");
     } catch (error) {
       expect((error as OmniError).code).toBe("not_found");
