@@ -1,23 +1,17 @@
-import {
-  ACT_KINDS, OmniError, assertNoChallengeDeep, defaultSleep, indexInteractiveRefs, type ActRequest, type ActResult, type BrowserTarget, type DriverCapabilities,
-  type DriverTargetInfo, type OmniDriver, type ParsedTarget, type ScreenshotRequest, type ScreenshotResult, type SnapshotBuildResult, type SnapshotRequestOptions, type WaitRequest, type WaitResult
-} from "@omni-use/core";
+import * as C from "@omni-use/core";
+import { badArg, compact, omniErr, unsupErr } from "@omni-use/core";
 import { AgentBrowserUpstream } from "./agent-browser.js";
 import { ChromeDevtoolsMcpUpstream } from "./chrome-devtools-mcp.js";
-import { defaultExecCommand, type ExecCommandFn, type McpToolCaller, type WaitClock } from "./common.js";
 
 export type BrowserUpstreamKind = "agent-browser" | "chrome-devtools-mcp";
-
 export interface BrowserUpstreamDetection {
   agentBrowser: boolean;
   chromeDevtoolsMcp: boolean;
 }
-
-export interface BrowserDriverCapabilities extends DriverCapabilities {
+export interface BrowserDriverCapabilities extends C.DriverCapabilities {
   installed: boolean;
   upstream: BrowserUpstreamKind;
 }
-
 export interface BrowserDriverOptions {
   browser?: "chrome" | "edge";
   upstream?: BrowserUpstreamKind;
@@ -25,8 +19,8 @@ export interface BrowserDriverOptions {
   autoConnect?: boolean;
   session?: string;
   agentBrowserBin?: string;
-  exec?: ExecCommandFn;
-  mcpToolCaller?: McpToolCaller;
+  exec?: C.ExecCommandFn;
+  mcpToolCaller?: C.McpToolCaller;
   mcpCommand?: string;
   mcpArgs?: string[];
   detect?: () => BrowserUpstreamDetection | Promise<BrowserUpstreamDetection>;
@@ -36,127 +30,128 @@ export interface BrowserDriverOptions {
 }
 
 export const BROWSER_INSTALL_HINT =
-  "Install an official browser upstream: `npm i -g agent-browser` (default) or run `npx -y chrome-devtools-mcp@latest --autoConnect`. " +
-  "Then enable remote debugging in Chrome/Edge at chrome://inspect/#remote-debugging (or pass cdpUrl / --cdp <url>).";
+  "Install `npm i -g agent-browser` (default) or `npx -y chrome-devtools-mcp@latest --autoConnect`, then enable chrome://inspect/#remote-debugging.";
 
-/**
- * Thin OmniDriver for the browser surface. It owns no CDP/AX engine: every
- * observation and action is delegated to an official upstream (`agent-browser`
- * CLI or Google `chrome-devtools-mcp`), then normalized into omni-use types.
- */
-export class BrowserDriver implements OmniDriver {
+export class BrowserDriver implements C.OmniDriver {
   readonly surface = "browser" as const;
   readonly name = "browser";
-  private readonly browser: "chrome" | "edge";
   private readonly agent: AgentBrowserUpstream;
   private readonly mcp: ChromeDevtoolsMcpUpstream;
-  private readonly clock: WaitClock;
-  private readonly opts: BrowserDriverOptions;
+  private readonly clock: C.WaitClock;
   private readonly refMaps = new Map<string, Map<string, string>>();
-  private detectionPromise?: Promise<BrowserUpstreamDetection>;
+  private det?: Promise<BrowserUpstreamDetection>;
 
-  constructor(options: BrowserDriverOptions = {}) {
-    this.opts = options; this.browser = options.browser ?? "chrome"; const exec = options.exec ?? defaultExecCommand;
-    const timeoutMs = options.timeoutMs ?? 30_000; this.agent = new AgentBrowserUpstream({
-      exec, bin: options.agentBrowserBin ?? "agent-browser", browser: this.browser, ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}), autoConnect: options.autoConnect !== false, session: options.session ?? "omni-use", timeoutMs
-    }); this.mcp = new ChromeDevtoolsMcpUpstream({
-      browser: this.browser, ...(options.mcpToolCaller !== undefined ? { caller: options.mcpToolCaller } : {}), command: options.mcpCommand ?? "npx", args: options.mcpArgs ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"], exec, timeoutMs
-    }); this.clock = { now: options.now ?? (() => Date.now()), sleep: options.sleep ?? defaultSleep };
+  constructor(private readonly opts: BrowserDriverOptions = {}) {
+    const browser = opts.browser ?? "chrome";
+    const exec = opts.exec ?? C.defaultExecCommand;
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+    this.agent = new AgentBrowserUpstream(
+      compact({
+        exec,
+        bin: opts.agentBrowserBin ?? "agent-browser",
+        browser,
+        cdpUrl: opts.cdpUrl,
+        autoConnect: opts.autoConnect !== false,
+        session: opts.session ?? "omni-use",
+        timeoutMs,
+      }),
+    );
+    this.mcp = new ChromeDevtoolsMcpUpstream(
+      compact({
+        browser,
+        caller: opts.mcpToolCaller,
+        command: opts.mcpCommand ?? "npx",
+        args: opts.mcpArgs ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"],
+        exec,
+        timeoutMs,
+      }),
+    );
+    this.clock = { now: opts.now ?? (() => Date.now()), sleep: opts.sleep ?? C.defaultSleep };
   }
 
-  private async detect(): Promise<BrowserUpstreamDetection> {
-    if (this.detectionPromise === undefined) {
-      this.detectionPromise = (async (): Promise<BrowserUpstreamDetection> => {
-        if (this.opts.detect !== undefined) return this.opts.detect();
-        const [agentBrowser, chromeDevtoolsMcp] = await Promise.all([this.agent.available(), this.mcp.available()]);
-        return { agentBrowser, chromeDevtoolsMcp };
-      })();
-    }
-    return this.detectionPromise;
-  }
+  private detect = () =>
+    (this.det ??= this.opts.detect
+      ? Promise.resolve(this.opts.detect())
+      : Promise.all([this.agent.available(), this.mcp.available()]).then(
+          ([agentBrowser, chromeDevtoolsMcp]) => ({ agentBrowser, chromeDevtoolsMcp }),
+        ));
 
-  private selectUpstream(detection: BrowserUpstreamDetection): BrowserUpstreamKind {
-    if (this.opts.upstream !== undefined) return this.opts.upstream;
-    if (this.opts.mcpToolCaller !== undefined) return "chrome-devtools-mcp";
-    if (detection.agentBrowser) return "agent-browser";
-    if (detection.chromeDevtoolsMcp) return "chrome-devtools-mcp";
-    return "agent-browser";
-  }
+  private pick = (d: BrowserUpstreamDetection): BrowserUpstreamKind =>
+    this.opts.upstream ??
+    (this.opts.mcpToolCaller || (!d.agentBrowser && d.chromeDevtoolsMcp)
+      ? "chrome-devtools-mcp"
+      : "agent-browser");
 
-  private async requireAdapter(): Promise<AgentBrowserUpstream | ChromeDevtoolsMcpUpstream> {
-    const detection = await this.detect(); const kind = this.selectUpstream(detection);
-    const installed = kind === "agent-browser" ? detection.agentBrowser : detection.chromeDevtoolsMcp; if (!installed) {
-      throw new OmniError("unsupported_capability", `Browser upstream "${kind}" is not available on this machine.`, {
-        hint: BROWSER_INSTALL_HINT
-      });
-    }
+  private async adapter() {
+    const d = await this.detect();
+    const kind = this.pick(d);
+    if (!(kind === "agent-browser" ? d.agentBrowser : d.chromeDevtoolsMcp))
+      throw unsupErr(`Browser upstream "${kind}" unavailable.`, BROWSER_INSTALL_HINT);
     return kind === "agent-browser" ? this.agent : this.mcp;
   }
 
   async capabilities(): Promise<BrowserDriverCapabilities> {
-    const detection = await this.detect();
-    const upstream = this.selectUpstream(detection);
-    const installed = upstream === "agent-browser" ? detection.agentBrowser : detection.chromeDevtoolsMcp;
-    const label = upstream === "agent-browser" ? "Vercel agent-browser CLI" : "Google chrome-devtools-mcp"; return {
-      snapshot: installed, act: installed, wait: installed, screenshot: installed, targets: installed, actions: [...ACT_KINDS], permissions: { installed, agentBrowser: detection.agentBrowser, chromeDevtoolsMcp: detection.chromeDevtoolsMcp }, installed, upstream, notes: installed
-        ? `Thin official wrapper around ${label}; no self-built CDP/AX engine.`
-        : `No official browser upstream installed. ${BROWSER_INSTALL_HINT}`
+    const d = await this.detect();
+    const upstream = this.pick(d);
+    const installed = upstream === "agent-browser" ? d.agentBrowser : d.chromeDevtoolsMcp;
+    return {
+      ...C.makeCaps(installed, C.ACT_KINDS, {
+        permissions: {
+          installed,
+          agentBrowser: d.agentBrowser,
+          chromeDevtoolsMcp: d.chromeDevtoolsMcp,
+        },
+        notes: installed
+          ? `Wrapper around ${upstream}.`
+          : `No browser upstream. ${BROWSER_INSTALL_HINT}`,
+      }),
+      installed,
+      upstream,
     };
   }
 
-  async targets(): Promise<DriverTargetInfo[]> { return (await this.requireAdapter()).targets(); }
-
-  private requireTarget(target: ParsedTarget): BrowserTarget {
-    if (target.surface !== "browser") {
-      throw new OmniError("invalid_argument", `BrowserDriver only supports browser targets, got surface "${target.surface}".`);
-    }
-    return target;
+  targets = async () => (await this.adapter()).targets();
+  private asBrowser(t: C.ParsedTarget): C.BrowserTarget {
+    if (t.surface !== "browser") throw badArg("Browser targets only.");
+    return t;
   }
+  private key = (t: C.BrowserTarget) => `browser:${t.browser}:${t.tabId ?? ""}`;
 
-  private targetKey(target: BrowserTarget): string {
-    return `browser:${target.browser}:${target.tabId ?? ""}`;
-  }
-
-  async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
-    const browserTarget = this.requireTarget(target);
-    const adapter = await this.requireAdapter();
-    const { result, nodes } = await adapter.snapshot(browserTarget, opts);
+  async snapshot(target: C.ParsedTarget, opts: C.SnapshotRequestOptions = {}) {
+    const bt = this.asBrowser(target);
+    const { result, nodes } = await (await this.adapter()).snapshot(bt, opts);
     const map = new Map<string, string>();
-    const refNodes = indexInteractiveRefs(nodes);
-    for (const [ref, info] of Object.entries(result.refs)) map.set(ref, info.key ?? refNodes.get(ref)?.key ?? ref.replace(/^@/, ""));
-    this.refMaps.set(this.targetKey(browserTarget), map);
+    const refNodes = C.indexInteractiveRefs(nodes);
+    for (const [ref, info] of Object.entries(result.refs))
+      map.set(ref, info.key ?? refNodes.get(ref)?.key ?? ref.replace(/^@/, ""));
+    this.refMaps.set(this.key(bt), map);
     return result;
   }
 
-  private resolveRef(target: BrowserTarget, ref: string): string {
-    if (!ref.startsWith("@")) return ref; const found = this.refMaps.get(this.targetKey(target))?.get(ref); if (found === undefined) {
-      throw new OmniError("stale_ref", `Ref ${ref} is not in the latest snapshot for ${this.targetKey(target)}.`, {
-        hint: "Take a fresh snapshot and use a current @eN ref."
-      });
+  async act(target: C.ParsedTarget, req: C.ActRequest) {
+    const bt = this.asBrowser(target);
+    const up = await this.adapter();
+    let upRef: string | undefined;
+    if (req.ref != null) {
+      if (!req.ref.startsWith("@")) upRef = req.ref;
+      else {
+        const found = this.refMaps.get(this.key(bt))?.get(req.ref);
+        if (!found)
+          throw omniErr("stale_ref", `Ref ${req.ref} is stale.`, "Take a fresh snapshot.");
+        upRef = found.replace(/^@/, "");
+      }
     }
-    return found.replace(/^@/, "");
+    const res = await up.act(bt, req, upRef);
+    C.assertNoChallengeDeep(res.message, res.data);
+    return res;
   }
 
-  async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
-    const browserTarget = this.requireTarget(target);
-    const adapter = await this.requireAdapter();
-    const upstreamRef = req.ref !== undefined ? this.resolveRef(browserTarget, req.ref) : undefined
-    const result = await adapter.act(browserTarget, req, upstreamRef); assertNoChallengeDeep(result.message, result.data); return result;
-  }
-
-    async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
-    const browserTarget = this.requireTarget(target);
-    const adapter = await this.requireAdapter();
-    return adapter.wait(browserTarget, req, this.clock);
-  }
-
-    async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
-    const browserTarget = this.requireTarget(target);
-    const adapter = await this.requireAdapter();
-    return adapter.screenshot(browserTarget, req);
-  }
-
-  async close(): Promise<void> { await this.mcp.close(); }
+  wait = async (t: C.ParsedTarget, req: C.WaitRequest) =>
+    (await this.adapter()).wait(this.asBrowser(t), req, this.clock);
+  screenshot = async (t: C.ParsedTarget, req: C.ScreenshotRequest = {}) =>
+    (await this.adapter()).screenshot(this.asBrowser(t), req);
+  close = () => this.mcp.close();
 }
 
-export function createBrowserDriver(options: BrowserDriverOptions = {}): BrowserDriver { return new BrowserDriver(options); }
+export const createBrowserDriver = (options: BrowserDriverOptions = {}) =>
+  new BrowserDriver(options);
