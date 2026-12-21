@@ -107,7 +107,10 @@ export class OmniRouter {
   private readonly snapshotCacheStore: SnapshotCacheStore;
   readonly sessions: SessionLeaseManager;
 
-  constructor(options: OmniRouterOptions = {}) { this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now }); this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore(); }
+    constructor(options: OmniRouterOptions = {}) {
+    this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now });
+    this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore();
+  }
 
   registerDriver(driver: OmniDriver): this { this.drivers.set(driver.surface, driver); return this; }
 
@@ -144,7 +147,11 @@ export class OmniRouter {
     }
   }
 
-  private readOnlyError(error: unknown, target?: string): OmniEnvelope<never> { const envelope = toErrorEnvelope(error, target); if (!envelope.ok) envelope.error = { ...envelope.error, sideEffectDelivered: "no" }; return envelope; }
+    private readOnlyError(error: unknown, target?: string): OmniEnvelope<never> {
+    const envelope = toErrorEnvelope(error, target);
+    if (!envelope.ok) envelope.error = { ...envelope.error, sideEffectDelivered: "no" };
+    return envelope;
+  }
 
   async targets(options: TargetsOptions = {}): Promise<OmniEnvelope<TargetsData>> {
     try {

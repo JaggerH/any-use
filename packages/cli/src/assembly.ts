@@ -58,7 +58,7 @@ function normalizeRelayUrl(raw: string): string {
 
 export function parseRelayFlag(raw: string): { host: string; endpoint: RelayEndpointConfig } {
   const trimmed = raw.trim(); const eq = trimmed.indexOf("="); if (eq <= 0) {
-    throw invalidRelay(`Invalid --relay value "${raw}"`, "Use --relay <host>=<url>[,token=<token>], e.g. --relay cortana=http://cortana:8766,token=...");
+        throw invalidRelay(`Invalid --relay value "${raw}"`, "Use --relay <host>=<url>[,token=<token>], e.g. --relay cortana=http://cortana:8766,token=...");
   }
   const host = trimmed.slice(0, eq).trim();
   if (!HOST_TOKEN.test(host)) throw invalidRelay(`Invalid relay host "${host}"`, "Relay host must match [A-Za-z0-9][A-Za-z0-9._-]*");
