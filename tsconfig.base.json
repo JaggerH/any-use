@@ -17,7 +17,10 @@
     "baseUrl": ".",
     "paths": {
       "@omni-use/core": ["packages/core/src/index.ts"],
-      "@omni-use/mcp": ["packages/mcp/src/index.ts"]
+      "@omni-use/mcp": ["packages/mcp/src/index.ts"],
+      "@omni-use/driver-browser": ["packages/driver-browser/src/index.ts"],
+      "@omni-use/driver-android": ["packages/driver-android/src/index.ts"],
+      "@omni-use/driver-ios": ["packages/driver-ios/src/index.ts"]
     }
   }
 }

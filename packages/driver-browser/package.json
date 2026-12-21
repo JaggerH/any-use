@@ -1,7 +1,7 @@
 {
   "name": "@omni-use/driver-browser",
   "version": "0.1.0",
-  "description": "Native Chrome/Edge CDP browser driver for omni-use: DevToolsActivePort discovery, zero extension, background tabs.",
+  "description": "Thin official-upstream browser driver for omni-use: wraps Vercel agent-browser CLI and Google chrome-devtools-mcp.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,6 +19,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@omni-use/core": "workspace:*"
   },
   "scripts": {

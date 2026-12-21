@@ -1,0 +1,115 @@
+import { execFile } from "node:child_process";
+import { INTERACTIVE_ROLES, OMNI_ERROR_CODES, OmniError, type A11yNode, type OmniErrorCode, type OmniErrorOptions, type ScreenshotFormat, type SnapshotBuildResult, type WaitRequest, type WaitResult } from "@omni-use/core";
+export interface ExecCommandResult { stdout: string; stderr: string; exitCode: number }
+export interface ExecCommandOptions { timeoutMs?: number; env?: NodeJS.ProcessEnv }
+export type ExecCommandFn = (command: string, args: string[], options?: ExecCommandOptions) => Promise<ExecCommandResult>; export const defaultExecCommand: ExecCommandFn = (command, args, options = {}) => new Promise((resolve) => {
+  execFile(command, args, { timeout: options.timeoutMs ?? 30_000, maxBuffer: 32 * 1024 * 1024, env: options.env ? { ...process.env, ...options.env } : process.env }, (error, stdout, stderr) => {
+    if (error === null) return resolve({ stdout: String(stdout), stderr: String(stderr), exitCode: 0 }); const code = (error as NodeJS.ErrnoException).code;
+    resolve({ stdout: String(stdout ?? ""), stderr: String(stderr || error.message), exitCode: typeof code === "number" ? code : 127 });
+  });
+}); export interface McpToolResult { content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>; structuredContent?: unknown; isError?: boolean; [key: string]: unknown }
+export type McpToolCaller = (name: string, args?: Record<string, unknown>) => Promise<McpToolResult>; export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined); export const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
+export function findField(obj: unknown, keys: string[]): unknown {
+  if (!isRecord(obj)) return undefined; for (const key of keys) if (obj[key] !== undefined) return obj[key];
+  for (const nested of ["data", "result"]) if (isRecord(obj[nested])) { const found = findField(obj[nested], keys); if (found !== undefined) return found; }
+  return undefined
+}
+const CHALLENGE_RE = /(challenge_detected|just a moment|checking your browser|verify (?:that )?you are (?:a )?human|attention required|captcha|hcaptcha|recaptcha|human verification|are you a robot)/i;
+export const isChallengeText = (...parts: unknown[]): boolean => parts.some((part) => typeof part === "string" && CHALLENGE_RE.test(part));
+export const challengeError = (detail = "Human-verification challenge detected."): OmniError => new OmniError("challenge_detected", detail, { hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks.", sideEffectDelivered: "no" });
+export const assertNoChallenge = (...parts: unknown[]): void => { if (isChallengeText(...parts)) throw challengeError(); }; const CODE_ALIASES: Record<string, OmniErrorCode> = {
+  stale_element: "stale_ref", stale_ref: "stale_ref", element_not_found: "not_found", no_such_element: "not_found", not_found: "not_found",
+  covered: "covered", obscured: "covered", intercepted: "covered", disabled: "disabled", timeout: "wait_timeout", timed_out: "wait_timeout",
+  wait_timeout: "wait_timeout", offline: "target_offline", target_closed: "target_offline", disconnected: "target_offline", target_offline: "target_offline",
+  permission_denied: "permission_denied", unauthorized: "permission_denied", challenge_detected: "challenge_detected", captcha: "challenge_detected",
+  needs_login: "needs_login", invalid_argument: "invalid_argument", invalid_params: "invalid_argument", bad_request: "invalid_argument",
+  unsupported: "unsupported_capability", unsupported_capability: "unsupported_capability", not_supported: "unsupported_capability",
+  verification_failed: "verification_failed", session_conflict: "session_conflict", outside_viewport: "outside_viewport",
+  background_unavailable: "background_unavailable", internal_error: "internal_error"
+}; export function mapUpstreamError(input: unknown): OmniError {
+  if (input instanceof OmniError) return input; let message = "Upstream driver error", rawCode = "", side: "no" | "maybe" | "yes" | undefined; if (typeof input === "string") message = input;
+  else if (input instanceof Error) { message = input.message || input.name; const code = (input as NodeJS.ErrnoException).code; if (typeof code === "string") rawCode = code; }
+  else if (isRecord(input)) {
+    const err = isRecord(input.error) ? input.error : input; message = str(err.message) ?? str(err.error) ?? JSON.stringify(err); rawCode = str(err.code) ?? str(err.type) ?? str(err.name) ?? "";
+    const delivered = str(err.sideEffectDelivered); if (delivered === "no" || delivered === "maybe" || delivered === "yes") side = delivered;
+  }
+  if (isChallengeText(rawCode, message)) return challengeError(message); const lc = rawCode.toLowerCase();
+  let code: OmniErrorCode | undefined = CODE_ALIASES[lc] ?? ((OMNI_ERROR_CODES as readonly string[]).includes(lc) ? (lc as OmniErrorCode) : undefined); if (code === undefined) {
+    const t = `${rawCode} ${message}`.toLowerCase();
+    code = /timed?\s*out|timeout/.test(t) ? "wait_timeout" : /stale|detached|not attached/.test(t) ? "stale_ref" : /no such element|not found|does not exist|unknown ref/.test(t) ? "not_found" : /intercept|obscur|covered/.test(t) ? "covered" : /disabled/.test(t) ? "disabled" : /permission|denied|unauthori[sz]ed/.test(t) ? "permission_denied" : /unsupported|not supported/.test(t) ? "unsupported_capability" : /offline|closed|disconnected|not reachable/.test(t) ? "target_offline" : /verification failed|verification mismatch/.test(t) ? "verification_failed" : /invalid|missing required|required/.test(t) ? "invalid_argument" : "internal_error";
+  }
+  const options: OmniErrorOptions = {}; if (side !== undefined) options.sideEffectDelivered = side; return new OmniError(code, message, options);
+}
+export const mcpText = (r: McpToolResult): string => (r.content ?? []).filter((item) => typeof item.text === "string").map((item) => item.text as string).join("\n"); export function mcpData(r: McpToolResult): unknown {
+  if (r.structuredContent !== undefined && r.structuredContent !== null) return r.structuredContent; const text = mcpText(r).trim(); if (text === "") return undefined; try { return JSON.parse(text) as unknown; } catch { return text; }
+}
+function nodeFromRaw(raw: unknown): A11yNode | undefined {
+  if (!isRecord(raw)) return undefined; const node: A11yNode = { role: str(raw.role) ?? str(raw.type) ?? str(raw.className) ?? str(raw.class) ?? "node" };
+  const name = str(raw.name) ?? str(raw.label) ?? str(raw.text) ?? str(raw.contentDescription) ?? str(raw.accessibilityLabel) ?? str(raw.title); if (name !== undefined) node.name = name;
+  if (typeof raw.value === "string" || typeof raw.value === "number" || typeof raw.value === "boolean") node.value = raw.value; if (raw.disabled === true || raw.enabled === false) node.disabled = true;
+  if (raw.focused === true) node.focused = true; if (raw.interactive === true || raw.clickable === true) node.interactive = true; const key = str(raw.uid) ?? str(raw.ref) ?? str(raw.id); if (key !== undefined) node.key = key;
+  const kids = raw.children ?? raw.nodes ?? raw.elements; if (Array.isArray(kids)) { const mapped = kids.map(nodeFromRaw).filter((n): n is A11yNode => n !== undefined); if (mapped.length > 0) node.children = mapped; }
+  return node;
+}
+export function parseSnapshotText(text: string): A11yNode[] {
+  const roots: A11yNode[] = [], stack: Array<{ depth: number; node: A11yNode }> = []; for (const line of text.replace(/\t/g, "  ").split(/\r?\n/)) {
+    const trimmed = line.trim(); if (trimmed === "" || trimmed.startsWith("...")) continue; const depth = line.length - line.trimStart().length; let body = trimmed.replace(/^[-*]\s+/, ""), key: string | undefined, ref: string | undefined;
+    const uid = body.match(/^uid=([^\s]+)\s+/); if (uid !== null) { key = uid[1]; body = body.slice(uid[0].length); }
+    const refLead = body.match(/^(?:ref=(\S+)|\[(?:ref=)?(@?[^\]\s]+)\])\s+/); if (refLead !== null) { ref = refLead[1] ?? refLead[2]; body = body.slice(refLead[0].length); }
+    const indexLead = body.match(/^\[(\d+)\]\s*/); if (indexLead !== null) { key = key ?? `index:${indexLead[1]}`; body = body.slice(indexLead[0].length); }
+    const roleMatch = body.match(/^([A-Za-z][A-Za-z0-9_:-]*)(.*)$/); if (roleMatch === null) continue; const role = roleMatch[1] as string; let rest = roleMatch[2] ?? "", name: string | undefined;
+    const quoted = rest.match(/"((?:[^"\\]|\\.)*)"/);
+    if (quoted !== null && quoted.index !== undefined) { name = (quoted[1] as string).replace(/\\"/g, '"'); rest = rest.slice(0, quoted.index) + rest.slice(quoted.index + quoted[0].length); }
+    else { const colon = rest.match(/^:\s*(.+)$/); if (colon !== null) { const n = (colon[1] as string).replace(/\s*(\[[^\]]*\]|\bvalue=.*|\burl=.*)$/u, "").trim(); if (n !== "") name = n; rest = ""; } }
+    const refAttr = rest.match(/\[ref=(@?[^\]]+)\]/); if (refAttr !== null) ref = refAttr[1]; if (key === undefined) key = ref; const node: A11yNode = { role }; if (name !== undefined && name !== "") node.name = name;
+    const vm = rest.match(/\bvalue=(?:"((?:[^"\\]|\\.)*)"|(\S+))/); if (vm !== null) node.value = (vm[1] ?? vm[2] ?? "").replace(/\\"/g, '"'); if (/\[disabled\]|\bdisabled=true\b/.test(rest)) node.disabled = true;
+    if (/\[focused\]|\bfocused=true\b/.test(rest)) node.focused = true; if (/\[(?:interactive|clickable)\]/i.test(rest)) node.interactive = true; if (key !== undefined) node.key = key;
+    while (stack.length > 0 && (stack[stack.length - 1] as { depth: number }).depth >= depth) stack.pop(); const parent = stack[stack.length - 1]?.node; if (parent !== undefined) (parent.children ??= []).push(node); else roots.push(node);
+    stack.push({ depth, node });
+  }
+  return roots;
+}
+export function nodesFromAny(v: unknown): A11yNode[] {
+  if (typeof v === "string") return parseSnapshotText(v); if (Array.isArray(v)) return v.map(nodeFromRaw).filter((n): n is A11yNode => n !== undefined); if (!isRecord(v)) return [];
+  for (const k of ["nodes", "elements", "tree", "snapshot"]) if (v[k] !== undefined) { const nodes = nodesFromAny(v[k]); if (nodes.length > 0) return nodes; }
+  if (Array.isArray(v.children)) { const nodes = nodesFromAny(v.children); if (nodes.length > 0) return nodes; }
+  const one = nodeFromRaw(v); return one !== undefined ? [one] : [];
+}
+export function indexInteractiveRefs(nodes: A11yNode[]): Map<string, A11yNode> {
+  const refs = new Map<string, A11yNode>(); let counter = 0;
+  const walk = (list: A11yNode[]): void => { for (const node of list) { if (typeof node.interactive === "boolean" ? node.interactive : INTERACTIVE_ROLES.has(node.role.toLowerCase())) refs.set(`@e${++counter}`, node); if (node.children !== undefined) walk(node.children); } };
+  walk(nodes); return refs;
+}
+export interface WaitClock { now: () => number; sleep: (ms: number) => Promise<void> }
+export const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); }); export function waitConditions(req: WaitRequest): string[] {
+  const conditions: string[] = []; if (req.text !== undefined) conditions.push(`text="${req.text}"`); if (req.gone !== undefined) conditions.push(`gone="${req.gone}"`);
+  if (req.enabled !== undefined) conditions.push(`enabled="${req.enabled}"`); return conditions;
+}
+export async function waitForSnapshot(getSnapshot: () => Promise<SnapshotBuildResult>, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
+  const conditions = waitConditions(req); if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+  const timeoutMs = req.timeoutMs ?? 5000, pollIntervalMs = req.pollIntervalMs ?? 100, start = clock.now(); for (;;) {
+    const snapshot = await getSnapshot(), text = snapshot.text.toLowerCase(); let ok = true; const matched: NonNullable<WaitResult["matched"]> = {};
+    if (req.text !== undefined) { if (text.includes(req.text.toLowerCase())) matched.text = req.text; else ok = false; }
+    if (req.gone !== undefined) { if (!text.includes(req.gone.toLowerCase())) matched.gone = req.gone; else ok = false; }
+    if (req.enabled !== undefined) {
+      if (req.enabled.startsWith("@")) { const entry = snapshot.state.entries.find((item) => item.ref === req.enabled); if (entry !== undefined && entry.disabled !== true) matched.enabledRef = req.enabled; else ok = false; }
+      else { const needle = req.enabled.toLowerCase(); const entry = snapshot.state.entries.find((item) => item.ref !== undefined && item.disabled !== true && (item.name ?? "").toLowerCase().includes(needle)); if (entry !== undefined) matched.enabledKey = req.enabled; else ok = false; }
+    }
+    if (ok) return { satisfied: true, elapsedMs: clock.now() - start, conditions, ...(Object.keys(matched).length > 0 ? { matched } : {}) }; const elapsed = clock.now() - start;
+    if (elapsed >= timeoutMs) throw new OmniError("wait_timeout", `Wait timed out after ${timeoutMs}ms: ${conditions.join(", ")}`, { hint: "Take a fresh snapshot to inspect the current tree." });
+    await clock.sleep(Math.max(1, Math.min(pollIntervalMs, timeoutMs - elapsed)));
+  }
+}
+export const normalizeFormat = (format: unknown): ScreenshotFormat => { const s = typeof format === "string" ? format.toLowerCase() : ""; return s === "jpeg" || s === "jpg" ? "jpeg" : s === "webp" ? "webp" : "png"; };
+export const mimeForFormat = (format: ScreenshotFormat): string => (format === "jpeg" ? "image/jpeg" : format === "webp" ? "image/webp" : "image/png");
+export const stripDataUrl = (data: string): string => { const comma = data.startsWith("data:") ? data.indexOf(",") : -1; return comma >= 0 ? data.slice(comma + 1) : data; };
+export function imageDimensions(base64: string): { width: number; height: number } {
+  const buf = Buffer.from(base64, "base64"); if (buf.length >= 24 && buf[0] === 0x89 && buf[1] === 0x50) return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }; if (buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    for (let o = 2; o + 9 < buf.length;) {
+      if (buf[o] !== 0xff) { o += 1; continue; }
+      const m = buf[o + 1] as number; if (m >= 0xc0 && m <= 0xc3) return { height: buf.readUInt16BE(o + 5), width: buf.readUInt16BE(o + 7) }; const len = buf.readUInt16BE(o + 2); if (len <= 0) break; o += 2 + len;
+    }
+  }
+  return { width: 0, height: 0 };
+}
