@@ -53,9 +53,17 @@ export class AgentBrowserUpstream {
     return env;
   }
 
-  private async ensureTab(target?: BrowserTarget): Promise<void> { const tabId = target?.tabId; if (tabId === undefined || this.selectedTabs.has(tabId)) return; await this.invoke(["tab", "select", tabId]); this.selectedTabs.add(tabId); }
+    private async ensureTab(target?: BrowserTarget): Promise<void> {
+    const tabId = target?.tabId;
+    if (tabId === undefined || this.selectedTabs.has(tabId)) return;
+    await this.invoke(["tab", "select", tabId]);
+    this.selectedTabs.add(tabId);
+  }
 
-  private async call(args: string[], target?: BrowserTarget, timeoutMs?: number): Promise<Record<string, unknown>> { await this.ensureTab(target); return this.invoke(args, timeoutMs); }
+    private async call(args: string[], target?: BrowserTarget, timeoutMs?: number): Promise<Record<string, unknown>> {
+    await this.ensureTab(target);
+    return this.invoke(args, timeoutMs);
+  }
 
   async targets(): Promise<DriverTargetInfo[]> {
     const env = await this.call(["tab", "list"]);

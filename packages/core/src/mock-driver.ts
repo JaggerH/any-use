@@ -263,7 +263,8 @@ export class MockDriver implements OmniDriver {
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
     const kind = req.kind; if (typeof kind !== "string" || !(ACT_KINDS as readonly string[]).includes(kind)) {
-      throw new OmniError("invalid_argument", `Unsupported action kind "${String(kind)}"`, { hint: `Supported kinds: ${ACT_KINDS.join(", ")}` });
+            throw 
+        new OmniError("invalid_argument", `Unsupported action kind "${String(kind)}"`, { hint: `Supported kinds: ${ACT_KINDS.join(", ")}` });
     }
     const world = this.readWorld();
     this.applyDueBrowserEffects(world);
