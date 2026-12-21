@@ -266,9 +266,13 @@ export class RemoteDriverProxy {
 
   snapshot(target: string | ParsedTarget, opts: SnapshotRequestOptions & { sessionId?: string } = {}): Promise<OmniEnvelope<SnapshotEnvelopeData>> { return this.forward(target, (p) => this.client.snapshot(p.host, p.innerTarget, opts)); }
 
-  act(target: string | ParsedTarget, req: ActRequest & { sessionId?: string }): Promise<OmniEnvelope<ActResult>> { return this.forward(target, (p) => this.client.act(p.host, p.innerTarget, req)); }
+    act(target: string | ParsedTarget, req: ActRequest & { sessionId?: string }): Promise<OmniEnvelope<ActResult>> {
+    return this.forward(target, (p) => this.client.act(p.host, p.innerTarget, req));
+  }
 
-  wait(target: string | ParsedTarget, req: WaitRequest & { sessionId?: string }): Promise<OmniEnvelope<WaitResult>> { return this.forward(target, (p) => this.client.wait(p.host, p.innerTarget, req)); }
+    wait(target: string | ParsedTarget, req: WaitRequest & { sessionId?: string }): Promise<OmniEnvelope<WaitResult>> {
+    return this.forward(target, (p) => this.client.wait(p.host, p.innerTarget, req));
+  }
 
   screenshot(target: string | ParsedTarget, req: ScreenshotRequest & { sessionId?: string } = {}): Promise<OmniEnvelope<ScreenshotResult>> { return this.forward(target, (p) => this.client.screenshot(p.host, p.innerTarget, req)); }
 

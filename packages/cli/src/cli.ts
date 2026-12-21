@@ -421,7 +421,8 @@ async function handleSkills(io: CliIO, argv: string[]): Promise<number> {
     return finishError(io, errorEnvelope(omni.toPayload()), json);
     }
   }
-  return finishError(io, failure("invalid_argument", `Unknown skills subcommand "${sub ?? ""}"`, "Use: omni-use skills print | omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]"), json);
+    return finishError(io, failure("invalid_argument", `Unknown skills subcommand "${sub ?? ""}"`, "Use: omni-use skills print | omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]"), json);
+
 }
 
 async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
