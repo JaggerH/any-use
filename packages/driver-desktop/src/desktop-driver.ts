@@ -259,7 +259,7 @@ export class DesktopA11yDriver implements OmniDriver {
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const desktop = requireDesktopTarget(target);
     const backend = await this.requireBackend();
-    const nodes = await backend.snapshot(desktop);
+    const nodes = await backend.snapshot(desktop, opts);
     const result = buildSnapshot(nodes, {
       interactive: opts.interactive,
       query: opts.query,

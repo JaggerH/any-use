@@ -3,7 +3,8 @@ import {
   OMNI_ERROR_CODES, OmniError,
   type A11yNode, type A11yRect, type ActRequest, type ActResult, type DesktopTarget,
   type DriverCapabilities, type DriverTargetInfo, type OmniErrorCode, type OmniErrorOptions,
-  type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered
+  type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered,
+  type SnapshotRequestOptions
 } from "@omni-use/core";
 
 /** Result of one upstream CLI command (probes resolve with non-zero exit metadata). */
@@ -26,7 +27,7 @@ export interface DesktopBackend {
   capabilities(): DriverCapabilities | Promise<DriverCapabilities>;
   permissions(): Promise<DesktopPermissions>;
   targets(): Promise<DriverTargetInfo[]>;
-  snapshot(target: DesktopTarget): Promise<A11yNode[]>;
+  snapshot(target: DesktopTarget, opts?: SnapshotRequestOptions): Promise<A11yNode[]>;
   act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult>;
   screenshot(target: DesktopTarget, req?: ScreenshotRequest): Promise<ScreenshotResult>;
   close?(): Promise<void> | void;
@@ -204,9 +205,339 @@ function treeRoots(payload: unknown): unknown[] {
   return typeof payload.role === "string" ? [payload] : [];
 }
 
+function findTreeText(payload: unknown): string | undefined {
+  if (!isRec(payload)) return undefined;
+  const direct = firstStr(payload.treeText);
+  if (direct !== undefined) return direct;
+  for (const key of ["snapshot", "result", "data"]) {
+    if (payload[key] !== undefined) {
+      const nested = findTreeText(payload[key]);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
+const INTERACTIVE_TREE_ROLES: ReadonlySet<string> = new Set([
+  "button", "menuitem", "menuitemcheckbox", "menuitemradio", "link", "hyperlink",
+  "textfield", "textbox", "edit", "entry", "textentry", "searchfield", "searchbox",
+  "checkbox", "radiobutton", "radio", "combobox", "tab", "tabitem", "pagetab",
+  "listitem", "treeitem", "menu", "menubutton", "togglebutton", "pushbutton",
+  "splitbutton", "slider", "switch", "option", "listbox", "input", "textarea",
+  "select", "spinbutton", "spinner"
+]);
+const PURE_CONTAINER_TREE_ROLES: ReadonlySet<string> = new Set([
+  "window", "application", "app", "group", "panel", "pane", "frame", "section",
+  "filler", "document", "rootwebarea", "webarea", "browser", "view", "container",
+  "generic", "region", "toolbar", "statusbar", "tablist", "tabpanel", "tree",
+  "table", "grid", "row", "column", "columns", "list", "dialog", "alert", "sheet",
+  "popup", "scrollpane", "splitter", "unknown", "element"
+]);
+const TREE_FLAG_WORDS: ReadonlySet<string> = new Set([
+  "disabled", "focused", "hasfocus", "selected", "expanded", "collapsed",
+  "settable", "checked", "pressed", "required", "invalid", "readonly", "editable", "active"
+]);
+const MULTI_WORD_TREE_ROLES: readonly string[] = [
+  "check box", "combo box", "radio button", "toggle button", "split button",
+  "push button", "text field", "text entry", "static text", "search field",
+  "password text", "menu item", "menu bar", "menu button", "page tab", "tab item",
+  "list item", "tree item", "data item", "title bar", "tool bar", "progress bar",
+  "scroll bar", "header item", "table cell", "tab panel", "tab list", "data grid",
+  "image map", "status bar", "group box"
+];
+const normalizeTreeRole = (role: string): string => role.toLowerCase().replace(/[\s_-]+/g, "");
+
+function stripTreeStatusFlags(text: string): { text: string; disabled: boolean; focused: boolean } {
+  let out = "";
+  let disabled = false;
+  let focused = false;
+  let inQuote = false;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i] as string;
+    if (inQuote && ch === "\\" && i + 1 < text.length) {
+      out += ch + text[i + 1];
+      i += 2;
+      continue;
+    }
+    if (ch === "\"") {
+      inQuote = !inQuote;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (!inQuote && ch === "(") {
+      const close = text.indexOf(")", i + 1);
+      if (close > i) {
+        const inside = text.slice(i + 1, close);
+        const tokens = inside.split(/[\s,]+/).filter((token) => token.length > 0);
+        if (tokens.length > 0 && tokens.every((token) => TREE_FLAG_WORDS.has(token.toLowerCase()))) {
+          for (const token of tokens) {
+            const lower = token.toLowerCase();
+            if (lower === "disabled") disabled = true;
+            if (lower === "focused" || lower === "hasfocus") focused = true;
+          }
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return { text: out.trim(), disabled, focused };
+}
+
+function unescapeTreeQuoted(value: string): string {
+  return value.replace(/\\(["\\nrt])/g, (_match, ch: string) =>
+    ch === "n" ? "\n" : ch === "r" ? "\r" : ch === "t" ? "\t" : ch
+  );
+}
+
+function scanOutsideQuotes(text: string, visit: (index: number, ch: string) => boolean | void): void {
+  let inQuote = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] as string;
+    if (inQuote && ch === "\\" && i + 1 < text.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "\"") {
+      inQuote = !inQuote;
+      continue;
+    }
+    if (!inQuote && visit(i, ch) === true) return;
+  }
+}
+
+function extractTreeValue(text: string): { text: string; value?: string } {
+  let found: { start: number; end: number; value: string } | undefined;
+  scanOutsideQuotes(text, (index) => {
+    const rest = text.slice(index);
+    const match = /^value\s*=\s*/i.exec(rest);
+    if (match === null) return;
+    const start = index + match[0].length;
+    if (text[start] === "\"") {
+      let cursor = start + 1;
+      let raw = "";
+      while (cursor < text.length) {
+        const ch = text[cursor] as string;
+        if (ch === "\\" && cursor + 1 < text.length) {
+          raw += ch + text[cursor + 1];
+          cursor += 2;
+          continue;
+        }
+        if (ch === "\"") {
+          cursor += 1;
+          break;
+        }
+        raw += ch;
+        cursor += 1;
+      }
+      found = { start: index, end: cursor, value: unescapeTreeQuoted(raw) };
+    } else {
+      let cursor = start;
+      while (cursor < text.length && !/\s/.test(text[cursor] as string)) cursor += 1;
+      found = { start: index, end: cursor, value: text.slice(start, cursor) };
+    }
+    return true;
+  });
+  if (found === undefined) return { text };
+  const before = text.slice(0, found.start);
+  const after = text.slice(found.end);
+  return { text: `${before} ${after}`.trim(), value: found.value };
+}
+
+function extractTreeNamedValue(text: string): { text: string; value?: string } {
+  let marker: { start: number; valueStart: number } | undefined;
+  scanOutsideQuotes(text, (index) => {
+    const rest = text.slice(index);
+    const match = /^(?:,\s*)?value\s*:\s*/i.exec(rest);
+    if (match === null) return;
+    if (index > 0 && text[index] !== ",") return;
+    marker = { start: index, valueStart: index + match[0].length };
+    return true;
+  });
+  if (marker === undefined) return { text };
+  const valueStart = marker.valueStart;
+  let valueEnd = text.length;
+  scanOutsideQuotes(text.slice(valueStart), (index, ch) => {
+    if (ch !== ",") return;
+    const rest = text.slice(valueStart + index);
+    if (/^,\s*(?:text|secondary actions|primary action)\s*:/i.test(rest)) {
+      valueEnd = valueStart + index;
+      return true;
+    }
+  });
+  const rawValue = text.slice(valueStart, valueEnd).trim();
+  const value = rawValue.startsWith("\"") && rawValue.endsWith("\"") && rawValue.length >= 2
+    ? unescapeTreeQuoted(rawValue.slice(1, -1))
+    : rawValue;
+  return { text: text.slice(0, marker.start).trim(), value: value.length > 0 ? value : undefined };
+}
+
+function parseTreeRoleAndRest(body: string): { role: string; rest: string } {
+  const lower = body.toLowerCase();
+  for (const phrase of MULTI_WORD_TREE_ROLES) {
+    if (lower.startsWith(phrase)) {
+      const next = body[phrase.length];
+      if (next === undefined || /[\s"]/.test(next)) {
+        return { role: body.slice(0, phrase.length).trim(), rest: body.slice(phrase.length).trim() };
+      }
+    }
+  }
+  const match = /^([^\s"]+)/.exec(body);
+  if (match === null) return { role: "element", rest: body };
+  const role = match[1] as string;
+  return { role, rest: body.slice(role.length).trim() };
+}
+
+function parseTreeLine(rawLine: string): { indent: number; index?: number; body: string } | undefined {
+  let indent = 0;
+  let pos = 0;
+  while (pos < rawLine.length) {
+    const ch = rawLine[pos];
+    if (ch === " ") indent += 1;
+    else if (ch === "\t") indent += 4;
+    else break;
+    pos += 1;
+  }
+  let text = rawLine.slice(pos).trim();
+  if (text === "") return undefined;
+  if (/^no change in the accessibility tree\b/i.test(text)) return undefined;
+  if (/^changes since the previous snapshot\b/i.test(text)) return undefined;
+  if (/^app=.*\(\s*pid\s+\d+\s*\)/i.test(text)) return undefined;
+  if (/^window:\s*".*",\s*app:/i.test(text)) return undefined;
+  if (/^showing element \d+ and its descendants\.?$/i.test(text)) return undefined;
+  if (/^selected text:\s*\[/i.test(text)) return undefined;
+  if (/^the focused ui element is\b/i.test(text)) return undefined;
+  if (/^\d+ of \d+ elements match\b/i.test(text)) return undefined;
+  if (/^showing the first \d+ of \d+ elements\.?$/i.test(text)) return undefined;
+  if (/^no elements match\b/i.test(text)) return undefined;
+  if (/^focused(?:\s+element)?\s*:/i.test(text)) return undefined;
+  if (/inactive browser tabs omitted/i.test(text)) return undefined;
+  if (/^\.\.\.\s+/.test(text) && /more not shown/i.test(text)) return undefined;
+  text = text.replace(/^[~+]\s*/, "");
+  if (/^-\s*\[?\d/.test(text)) return undefined;
+  let index: number | undefined;
+  let body = text;
+  let match = /^\[(\d+)\]\s*(.*)$/.exec(text);
+  if (match !== null) {
+    index = Number.parseInt(match[1] as string, 10);
+    body = match[2] as string;
+  } else {
+    match = /^(\d+)\s*:\s*(.*)$/.exec(text);
+    if (match !== null) {
+      index = Number.parseInt(match[1] as string, 10);
+      body = match[2] as string;
+    } else {
+      match = /^(\d+)\s+(.*)$/.exec(text);
+      if (match !== null) {
+        index = Number.parseInt(match[1] as string, 10);
+        body = match[2] as string;
+      }
+    }
+  }
+  body = body.trim();
+  if (body === "") return undefined;
+  return { indent, ...(index !== undefined ? { index } : {}), body };
+}
+
+/**
+ * Parse `orca computer get-app-state --json` `result.snapshot.treeText` lines into
+ * core A11yNode[]. Leading indentation restores the parent/child hierarchy; element
+ * indexes become `cli-index-<n>` keys so later `act` calls can target the same index.
+ */
+export function parseOrcaTreeText(treeText: string, onIndex?: (key: string, index: number) => void): A11yNode[] {
+  const roots: A11yNode[] = [];
+  const stack: Array<{ indent: number; node: A11yNode }> = [];
+  for (const rawLine of treeText.split(/\r?\n/)) {
+    const parsed = parseTreeLine(rawLine);
+    if (parsed === undefined) continue;
+    let body = parsed.body;
+    const status = stripTreeStatusFlags(body);
+    body = status.text;
+    if (body === "") continue;
+    let roleInfo = parseTreeRoleAndRest(body);
+    let role = roleInfo.role;
+    if (role.startsWith("AX") && role.length > 2) role = role.slice(2);
+    let rest = roleInfo.rest;
+    const namedValue = extractTreeNamedValue(rest);
+    rest = namedValue.text;
+    const valueInfo = extractTreeValue(rest);
+    rest = valueInfo.text;
+    let name: string | undefined;
+    if (rest.startsWith("\"")) {
+      let cursor = 1;
+      let raw = "";
+      while (cursor < rest.length) {
+        const ch = rest[cursor] as string;
+        if (ch === "\\" && cursor + 1 < rest.length) {
+          raw += ch + rest[cursor + 1];
+          cursor += 2;
+          continue;
+        }
+        if (ch === "\"") {
+          cursor += 1;
+          break;
+        }
+        raw += ch;
+        cursor += 1;
+      }
+      const decoded = unescapeTreeQuoted(raw);
+      if (decoded.trim() !== "") name = decoded;
+      rest = rest.slice(cursor).trim();
+    } else {
+      let cut = rest.length;
+      scanOutsideQuotes(rest, (index, ch) => {
+        if (ch !== ",") return;
+        if (/^,\s*(?:text|secondary actions|primary action)\s*:/i.test(rest.slice(index))) {
+          cut = index;
+          return true;
+        }
+      });
+      const label = rest.slice(0, cut).trim().replace(/,$/, "").trim();
+      if (label !== "") name = label;
+      rest = rest.slice(cut).trim();
+    }
+    const value = valueInfo.value ?? namedValue.value;
+    const roleKey = normalizeTreeRole(role);
+    const isInteractive = INTERACTIVE_TREE_ROLES.has(roleKey)
+      || (parsed.index !== undefined && !PURE_CONTAINER_TREE_ROLES.has(roleKey));
+    const node: A11yNode = { role, interactive: isInteractive };
+    if (name !== undefined) node.name = name;
+    if (value !== undefined) node.value = value;
+    if (status.disabled) node.disabled = true;
+    if (status.focused) node.focused = true;
+    if (parsed.index !== undefined) {
+      const key = `cli-index-${parsed.index}`;
+      node.key = key;
+      onIndex?.(key, parsed.index);
+    }
+    while (stack.length > 0 && parsed.indent <= (stack[stack.length - 1] as { indent: number }).indent) {
+      stack.pop();
+    }
+    const parent = stack[stack.length - 1];
+    if (parent === undefined) {
+      roots.push(node);
+    } else {
+      parent.node.children = parent.node.children ?? [];
+      parent.node.children.push(node);
+    }
+    stack.push({ indent: parsed.indent, node });
+  }
+  return roots;
+}
+
 /** Normalize upstream JSON accessibility trees into core A11yNode[]. */
 export function normalizeA11yNodes(payload: unknown, onIndex?: (key: string, index: number) => void): A11yNode[] {
-  return treeRoots(payload).filter(isRec).map((raw) => {
+  const roots = treeRoots(payload);
+  if (roots.length === 0) {
+    const treeText = findTreeText(payload);
+    if (treeText !== undefined) return parseOrcaTreeText(treeText, onIndex);
+    return [];
+  }
+  return roots.filter(isRec).map((raw) => {
     let role = (firstStr(raw.role, raw.type, raw.controlType, raw.elementRole, raw.axRole) ?? "element").trim();
     if (role.startsWith("AX") && role.length > 2) role = role.slice(2);
     const rawValue = raw.value ?? raw.stringValue ?? raw.axValue;
@@ -345,6 +676,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
   private readonly indexByTarget = new Map<string, Map<string, number>>();
+  private readonly windowAppMap = new Map<string, string>();
 
   constructor(options: ExternalDesktopCliBackendOptions) {
     this.kind = options.kind;
@@ -415,8 +747,10 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
       }
       for (const rawWindow of windows ?? []) {
         if (!isRec(rawWindow)) continue;
-        const windowTarget = makeTarget("window", firstId(rawWindow.id, rawWindow.windowId, rawWindow.window_id, rawWindow.windowIndex, rawWindow.index));
-        if (windowTarget === undefined) continue;
+        const windowId = firstId(rawWindow.id, rawWindow.windowId, rawWindow.window_id, rawWindow.windowIndex, rawWindow.index);
+        const windowTarget = makeTarget("window", windowId);
+        if (windowTarget === undefined || windowId === undefined) continue;
+        this.windowAppMap.set(windowId, name);
         push({
           target: windowTarget, surface: "desktop", title: firstStr(rawWindow.title, rawWindow.name) ?? name,
           ...(pid !== undefined ? { pid: Math.trunc(pid) } : {}),
@@ -428,9 +762,41 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     return out;
   }
 
-  async snapshot(target: DesktopTarget): Promise<A11yNode[]> {
+  private async resolveTargetArgs(target: DesktopTarget): Promise<string[]> {
+    if (this.kind === "orca-computer" && target.kind === "window") {
+      let app = this.windowAppMap.get(target.id);
+      if (app === undefined) {
+        await this.targets();
+        app = this.windowAppMap.get(target.id);
+      }
+      if (app === undefined) {
+        throw new OmniError("not_found", `${this.kind} could not resolve the app for desktop:window/${target.id}`, {
+          retryable: false,
+          sideEffectDelivered: "no",
+          hint: "Run targets (list-apps / list-windows) to confirm the window still exists."
+        });
+      }
+      return ["--app", app, "--window-id", target.id];
+    }
+    return targetArgs(target);
+  }
+
+  private launchAppArgs(appName: string, restore: string[]): string[] {
+    return this.kind === "orca-computer"
+      ? ["launch-app", appName]
+      : ["launch-app", "--app", appName, ...restore];
+  }
+
+  async snapshot(target: DesktopTarget, opts: SnapshotRequestOptions = {}): Promise<A11yNode[]> {
     await this.ensurePermission("accessibility");
-    const result = await this.invoke(["get-app-state", ...targetArgs(target)]);
+    const cli = await this.resolveTargetArgs(target);
+    const args = ["get-app-state", ...cli];
+    if (this.kind === "orca-computer") {
+      if (opts.query !== undefined) args.push("--query", opts.query);
+      if (opts.maxNodes !== undefined) args.push("--max-elements", String(opts.maxNodes));
+      args.push("--no-screenshot");
+    }
+    const result = await this.invoke(args);
     if (result.exitCode !== 0) throw errorFromText(result.stderr || result.stdout, this.platform, `${this.kind} get-app-state ${target.id}`);
     const payload = parseJsonLoose(result.stdout);
     if (payload === undefined) throw new OmniError("internal_error", `${this.kind} get-app-state ${target.id} returned no JSON`);
@@ -452,35 +818,38 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
     await this.ensurePermission("accessibility");
-    const kind = req.kind, cli = targetArgs(target), restore = req.foreground === true ? ["--restore-window"] : [];
+    const kind = req.kind;
+    const cli = await this.resolveTargetArgs(target);
+    const restore = req.foreground === true ? ["--restore-window"] : [];
+    const noScreenshot = this.kind === "orca-computer" ? ["--no-screenshot"] : [];
     const index = this.elementIndexFor(target, context);
     const element = index !== undefined ? ["--element-index", String(index)] : [];
     let args: string[];
     switch (kind) {
       case "click":
         if (index === undefined) throw new OmniError("invalid_argument", '"click" requires "ref" (e.g. @e1 from snapshot)');
-        args = ["click", ...cli, ...element, ...restore];
+        args = ["click", ...cli, ...element, ...noScreenshot, ...restore];
         break;
       case "right-click":
         if (index === undefined) throw new OmniError("invalid_argument", '"right-click" requires "ref" (e.g. @e1 from snapshot)');
         args = this.kind === "orca-computer"
-          ? ["click", ...cli, ...element, "--button", "right", ...restore]
+          ? ["click", ...cli, ...element, "--mouse-button", "right", ...noScreenshot, ...restore]
           : ["right-click", ...cli, ...element, ...restore];
         break;
       case "type":
         if (req.text === undefined || req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
-        args = ["type-text", ...cli, ...element, "--text", req.text, ...restore];
+        args = ["type-text", ...cli, ...element, "--text", req.text, ...noScreenshot, ...restore];
         break;
       case "fill":
         if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
         if (index === undefined) throw new OmniError("invalid_argument", '"fill" requires "ref" (e.g. @e1 from snapshot)');
-        args = ["set-value", ...cli, ...element, "--value", req.text, ...restore];
+        args = ["set-value", ...cli, ...element, "--value", req.text, ...noScreenshot, ...restore];
         break;
       case "press":
       case "key": {
         const keyName = (req.key ?? req.text ?? "").trim();
         if (keyName === "") throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
-        args = ["press-key", ...cli, "--key", mapKey(keyName), ...restore];
+        args = ["press-key", ...cli, "--key", mapKey(keyName), ...noScreenshot, ...restore];
         break;
       }
       case "scroll": {
@@ -488,12 +857,12 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
         if (!["up", "down", "left", "right"].includes(direction)) throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
         const amount = req.amount ?? 300;
         if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) throw new OmniError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
-        args = ["scroll", ...cli, ...element, "--direction", direction, "--pages", String(Math.max(1, Math.ceil(amount / 300))), ...restore];
+        args = ["scroll", ...cli, ...element, "--direction", direction, "--pages", String(Math.max(1, Math.ceil(amount / 300))), ...noScreenshot, ...restore];
         break;
       }
       case "focus":
-        if (index !== undefined) args = ["click", ...cli, ...element, ...restore];
-        else if (target.kind === "app") args = ["launch-app", "--app", target.id, ...restore];
+        if (index !== undefined) args = ["click", ...cli, ...element, ...noScreenshot, ...restore];
+        else if (target.kind === "app") args = this.launchAppArgs(target.id, restore);
         else if (req.foreground === true) args = ["get-app-state", ...cli, "--restore-window"];
         else throw backgroundUnavailableError();
         break;
@@ -501,7 +870,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
         const appName = firstStr(req.text, target.kind === "app" ? target.id : undefined);
         if (appName === undefined) throw new OmniError("invalid_argument", 'open on desktop requires a desktop:app/<name> target or "text"');
         if (req.url !== undefined && req.url.trim() !== "") throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
-        args = ["launch-app", "--app", appName, ...restore];
+        args = this.launchAppArgs(appName, restore);
         break;
       }
       default:
@@ -513,15 +882,19 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   async screenshot(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     await this.ensurePermission("screenRecording");
     const format = req.format ?? "png";
+    const cli = await this.resolveTargetArgs(target);
     const args = this.kind === "orca-computer"
-      ? ["get-app-state", ...targetArgs(target), "--screenshot-format", format]
-      : ["screenshot", ...targetArgs(target), "--format", format];
+      ? ["get-app-state", ...cli, "--screenshot-format", format]
+      : ["screenshot", ...cli, "--format", format];
     const result = await this.invoke(args);
     if (result.exitCode !== 0) throw errorFromText(result.stderr || result.stdout, this.platform, `${this.kind} screenshot ${target.id}`);
     return normalizeScreenshotPayload(parseJsonLoose(result.stdout), format, `${this.kind} screenshot ${target.id}`);
   }
 
-  close(): void { this.indexByTarget.clear(); }
+  close(): void {
+    this.indexByTarget.clear();
+    this.windowAppMap.clear();
+  }
 }
 
 // ---------------------------------------------------------------------------
