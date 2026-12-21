@@ -106,7 +106,11 @@ export function parseRelayEnv(raw: string | undefined): RelayConfig {
 
 export function resolveRelayConfig(env: NodeJS.ProcessEnv, relayFlags: string[] = []): RelayConfig {
   const config = parseRelayEnv(env.OMNI_USE_RELAYS);
-  for (const flag of relayFlags) { const { host, endpoint } = parseRelayFlag(flag); const token = endpoint.token ?? config[host]?.token; config[host] = { url: endpoint.url, ...(token !== undefined ? { token } : {}) }; }
+    for (const flag of relayFlags){
+    const { host, endpoint } = parseRelayFlag(flag);
+    const token = endpoint.token ?? config[host]?.token;
+    config[host] = { url: endpoint.url, ...(token !== undefined ? { token } : {}) };
+  }
   return config;
 }
 
@@ -275,8 +279,11 @@ export async function buildDoctorReport(io: Pick<CliRuntimeIO, "env">, options: 
   ]); const relayPromise = Promise.all(
     Object.entries(relayConfig).map(async ([host, endpoint]) => {
       try {
-        const health = await createRelayClient(io, { [host]: endpoint }, options.fetch).health(host); relays[host] = { host, url: endpoint.url, ok: true, status: "Healthy", version: health.version, surfaces: health.surfaces };
-      } catch (error) { const omni = error instanceof OmniError ? error : new OmniError("internal_error", errorMessage(error)); relays[host] = { host, url: endpoint.url, ok: false, status: "Offline", code: omni.code, error: omni.message }; }
+        const health = await createRelayClient(io, { [host]: endpoint }, options.fetch).health(host);
+        relays[host] = { host, url: endpoint.url, ok: true, status: "Healthy", version: health.version, surfaces: health.surfaces };
+      } catch (error) { const omni = error instanceof OmniError ? error : new OmniError("internal_error", errorMessage(error));
+      relays[host] = { host, url: endpoint.url, ok: false, status: "Offline", code: omni.code, error: omni.message };
+      }
     })
   ); const [browserCaps, desktopCaps, androidCaps, iosCaps] = await capPromise; const hints = {
     browser: options.installHintOverrides?.browser ?? BROWSER_INSTALL_HINT, desktop: options.installHintOverrides?.desktop ?? DESKTOP_INSTALL_HINTS.join(" "), android: options.installHintOverrides?.android ?? MOBILE_MCP_INSTALL_HINT, ios: options.installHintOverrides?.ios ?? IOS_HINT

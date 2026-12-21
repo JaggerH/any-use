@@ -185,7 +185,8 @@ export function createOmniHttpRequestHandler(
       try {
         const parsedBody = req.method === "POST" ? await readJsonBody(req) : undefined;
         await session.transport.handleRequest(req, res, parsedBody);
-      } catch (error) { sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: error instanceof Error ? error.message : "Invalid request" }, id: null }); }
+      } catch (error) { sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: error instanceof Error ? error.message : "Invalid request" }, id: null });
+      }
       return;
     }
         if (req.method !== "POST") {
@@ -194,7 +195,9 @@ export function createOmniHttpRequestHandler(
     }
     let parsedBody: unknown; try {
       parsedBody = await readJsonBody(req);
-    } catch (error) { sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: error instanceof Error ? error.message : "Invalid JSON body" }, id: null }); return; }
+    } catch (error) { sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: error instanceof Error ? error.message : "Invalid JSON body" }, id: null });
+    return;
+    }
     const server = createOmniMcpServer(router); const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(), enableJsonResponse: true, onsessioninitialized: (sessionId) => { sessions.set(sessionId, { transport, server }); }, onsessionclosed: (sessionId) => { sessions.delete(sessionId); }
     }); const originalOnClose = transport.onclose; transport.onclose = () => {
@@ -202,7 +205,8 @@ export function createOmniHttpRequestHandler(
       originalOnClose?.();
     }; await server.connect(transport); try {
       await transport.handleRequest(req, res, parsedBody);
-    } catch (error) { sendJson(res, 500, { jsonrpc: "2.0", error: { code: -32603, message: error instanceof Error ? error.message : "Internal error" }, id: null }); }
+    } catch (error) { sendJson(res, 500, { jsonrpc: "2.0", error: { code: -32603, message: error instanceof Error ? error.message : "Internal error" }, id: null });
+    }
   };
 }
 

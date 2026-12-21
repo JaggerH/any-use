@@ -1057,7 +1057,13 @@ function mapOcuAppsResult(result: McpToolResult): DriverTargetInfo[] {
   }
   for (const rawLine of ocuResultText(result).split(/\r?\n/)) {
         const line = 
-      rawLine.trim(); if (line === "" || /^No running/i.test(line)) continue; let head = line; let markerText = ""; const bracket = /\[([^\]]*)\]\s*$/.exec(line); if (bracket !== null) { markerText = bracket[1] ?? ""; head = line.slice(0, bracket.index).trim(); }
+      rawLine.trim();
+      if (line === "" || /^No running/i.test(line)) continue;
+      let head = line;
+      let markerText = "";
+      const bracket = /\[([^\]]*)\]\s*$/.exec(line); if (bracket !== null) { markerText = bracket[1] ?? "";
+      head = line.slice(0, bracket.index).trim();
+      }
     let name = head; let bundle: string | undefined
     for (const separator of [" — ", " – ", " -- ", " - "]) {
       const idx = head.indexOf(separator); if (idx > 0) {

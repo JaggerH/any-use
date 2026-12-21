@@ -323,7 +323,10 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   }); return finishEnvelope(io, envelope, json, () => {
     if (envelope.ok && envelope.data) {
       const data = envelope.data as { kind: string; ref?: string; message?: string; sideEffectDelivered: string };
-      emit(io, `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})`);
+            emit(
+        io,
+        `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})`
+      );
     }
   });
 }
@@ -414,7 +417,9 @@ async function handleSkills(io: CliIO, argv: string[]): Promise<number> {
       if (json) emitJson(io, { ok: true, data: { agent: result.agent, dir: result.dir, path: result.path } });
       else emit(io, `Installed omni-use skill to ${result.path}`);
       return 0;
-    } catch (error) { const omni = error instanceof OmniError ? error : new OmniError("internal_error", error instanceof Error ? error.message : String(error)); return finishError(io, errorEnvelope(omni.toPayload()), json); }
+    } catch (error) { const omni = error instanceof OmniError ? error : new OmniError("internal_error", error instanceof Error ? error.message : String(error));
+    return finishError(io, errorEnvelope(omni.toPayload()), json);
+    }
   }
   return finishError(io, failure("invalid_argument", `Unknown skills subcommand "${sub ?? ""}"`, "Use: omni-use skills print | omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]"), json);
 }
@@ -489,7 +494,8 @@ async function handleDoctor(io: CliIO, argv: string[]): Promise<number> {
 
 async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   const sub = argv[0]; if (sub !== "serve") {
-        return finishError(io, failure("invalid_argument", `Unknown relay subcommand "${sub ?? ""}"`, "Use: omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <token>] [--allow-insecure-localhost] [--mock]"), false);
+                return 
+          finishError(io, failure("invalid_argument", `Unknown relay subcommand "${sub ?? ""}"`, "Use: omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <token>] [--allow-insecure-localhost] [--mock]"), false);
 
   }
     const parsed = 

@@ -329,7 +329,7 @@ export class MockDriver implements OmniDriver {
     const { ref, key, node } = this.resolveChecked(world, target, page, req);
     if (page.kind === "browser" && key === "challenge") throw this.challengeError();
     if (isTextEntryRole(node.role)) page.focusedKey = key;
-    return { kind: req.kind, ref, sideEffectDelivered: "yes", message: `Right-clicked ${node.role} ${JSON.stringify(node.name ?? key)}.`, data: { key, contextMenu: true } };
+        return { kind: req.kind, ref, sideEffectDelivered: "yes", message: `Right-clicked ${node.role} ${JSON.stringify(node.name ?? key)}.`, data: { key, contextMenu: true } };
   }
 
   private typeInto(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, kind: "type" | "fill"): ActResult {
