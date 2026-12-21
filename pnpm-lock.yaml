@@ -200,7 +200,11 @@ importers:
         specifier: workspace:*
         version: link:../relay
 
-  packages/core: {}
+  packages/core:
+    dependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.32.3
+        version: 1.32.3(zod@3.25.76)
 
   packages/driver-android:
     dependencies:

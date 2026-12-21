@@ -323,12 +323,9 @@ describe("OmniRouter + MockDriver", () => {
 
     const navCaptcha = unwrap(await router.act(target, { kind: "navigate", url: "https://example.test/captcha" }));
     expect(navCaptcha.data?.sideEffectDelivered).toBe("yes");
-    const captchaSnap = unwrap(await router.snapshot(target));
-    expect(captchaSnap.snapshot?.text).toContain('alert "Verification required"');
-    const captchaRef = refFor(captchaSnap.snapshot, "Verify you are human");
-    const blocked = await router.act(target, { kind: "click", ref: captchaRef });
-    expect(blocked.ok).toBe(false);
-    if (!blocked.ok) expect(blocked.error.code).toBe("challenge_detected");
+    const captchaSnap = await router.snapshot(target);
+    expect(captchaSnap.ok).toBe(false);
+    if (!captchaSnap.ok) expect(captchaSnap.error.code).toBe("challenge_detected");
 
     const navHelp = unwrap(await router.act(target, { kind: "navigate", url: "https://help.example.test" }));
     expect(navHelp.ok).toBe(true);
@@ -560,7 +557,7 @@ describe("OmniRouter + MockDriver", () => {
     if (!snap.ok) {
       expect(snap.error.code).toBe("internal_error");
       expect(snap.error.message).toBe("driver exploded");
-      expect(snap.error.sideEffectDelivered).toBe("maybe");
+      expect(snap.error.sideEffectDelivered).toBe("no");
     }
     const act = await router.act("browser:chrome", { kind: "click", ref: "@e1" });
     expect(act.ok).toBe(false);

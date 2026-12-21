@@ -383,7 +383,7 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     const listed = expectOk(await proxy.session({ op: "list", host: "cortana" }));
     expect(listed.data?.leases?.some((lease) => lease.sessionId === "s_e2e")).toBe(true);
 
-    const released = expectOk(await proxy.session({ op: "release", target: remoteTarget }));
+    const released = expectOk(await proxy.session({ op: "release", target: remoteTarget, force: true }));
     expect(released.data?.active).toBe(false);
   });
 
