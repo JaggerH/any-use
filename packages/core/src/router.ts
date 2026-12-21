@@ -274,7 +274,7 @@ export class OmniRouter {
       await this.ensureCapability(driver, "act");
       if (!req || typeof req.kind !== "string" || req.kind.trim() === "") {
         throw new OmniError("invalid_argument", 'act requires a non-empty "kind"', {
-          hint: "Supported kinds: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"
+          hint: "Supported kinds: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"
         });
       }
       const result = await driver.act(parsed, req);

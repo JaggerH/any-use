@@ -111,6 +111,9 @@ function createAgentDesktopSimulator() {
       if (flag(args, "--element-index") === "3") state.saved = true;
       return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Clicked element." });
     }
+    if (args[0] === "right-click") {
+      return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Right-clicked element." });
+    }
     if (args[0] === "set-value") {
       if (flag(args, "--element-index") === "2") state.noteBody = flag(args, "--value") ?? "";
       return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Filled text." });
@@ -200,7 +203,7 @@ describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
     expect(caps.snapshot).toBe(true);
     expect(caps.act).toBe(true);
     expect(caps.targets).toBe(true);
-    expect(caps.actions).toEqual(["click", "type", "fill", "press", "key", "scroll", "focus", "open"]);
+    expect(caps.actions).toEqual(["click", "right-click", "type", "fill", "press", "key", "scroll", "focus", "open"]);
   });
 
   it("lists apps/windows with pid, title and active metadata", async () => {
@@ -240,6 +243,12 @@ describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
       if (command === "orca" && args[0] === "computer" && args[1] === "list-apps") {
         return jsonOk([{ name: "Safari", pid: 7, active: true, windows: [{ id: "55", title: "Start Page" }] }]);
       }
+      if (command === "orca" && args[0] === "computer" && args[1] === "get-app-state") {
+        return jsonOk([{ role: "AXButton", name: "Back", index: 1 }]);
+      }
+      if (command === "orca" && args[0] === "computer" && args[1] === "click") {
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Right-clicked via orca." });
+      }
       return undefined;
     });
     const driver = new DesktopA11yDriver({ exec, platform: "darwin" });
@@ -250,6 +259,22 @@ describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
     expect(targets.map((target) => target.target)).toEqual(["desktop:app/Safari", "desktop:window/55"]);
     const listCall = calls.find((call) => call.command === "orca" && call.args[1] === "list-apps");
     expect(listCall?.args).toEqual(["computer", "list-apps", "--json"]);
+
+    const target = parseTarget("desktop:app/Safari");
+    await driver.snapshot(target);
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
+    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer",
+      "click",
+      "--app",
+      "Safari",
+      "--element-index",
+      "1",
+      "--button",
+      "right",
+      "--json"
+    ]);
   });
 
   it("produces @eN snapshots, filters and incremental treeDiff", async () => {
@@ -311,6 +336,13 @@ describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
     expect(calls.at(-1)).toMatchObject({
       command: "agent-desktop",
       args: ["click", "--app", "Notes", "--element-index", "3", "--json"]
+    });
+
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e2" });
+    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e2", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)).toMatchObject({
+      command: "agent-desktop",
+      args: ["right-click", "--app", "Notes", "--element-index", "3", "--json"]
     });
 
     const filled = await driver.act(target, { kind: "fill", ref: "e1", text: "hello world" });
@@ -501,6 +533,7 @@ describe("official upstream engine availability", () => {
         ]);
       }
       if (args[0] === "click") return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Clicked via ocu." });
+      if (args[0] === "right-click") return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Right-clicked via ocu." });
       if (args[0] === "screenshot") {
         return jsonOk({
           ok: true,
@@ -524,6 +557,12 @@ describe("official upstream engine availability", () => {
     expect(snap.text).toContain('Button "Open" [ref=@e1]');
     const clicked = await driver.act(target, { kind: "click", ref: "@e1" });
     expect(clicked.sideEffectDelivered).toBe("yes");
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
+    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)).toMatchObject({
+      command: "ocu",
+      args: ["right-click", "--app", "Finder", "--element-index", "1", "--json"]
+    });
     const shot = await driver.screenshot(target);
     expect(shot.data).toBe(TINY_PNG_BASE64);
     expect(shot.width).toBe(640);

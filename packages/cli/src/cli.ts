@@ -10,6 +10,7 @@ import {
   SessionLeaseManager,
   createMockRouter,
   errorEnvelope,
+  toErrorEnvelope,
   type OmniEnvelope,
   type OmniFailureEnvelope,
   type SessionData,
@@ -19,6 +20,17 @@ import {
   type WaitResult
 } from "@omni-use/core";
 import { startHttpServer, startStdioServer } from "@omni-use/mcp";
+import {
+  RELAY_DEFAULT_HOST,
+  RELAY_DEFAULT_PORT,
+  startRelayServer,
+  type RunningRelayServer
+} from "@omni-use/relay";
+import {
+  buildDoctorReport,
+  registerDefaultDrivers,
+  type DoctorReportData
+} from "./assembly.js";
 import {
   SKILL_AGENTS,
   installSkill,
@@ -35,6 +47,8 @@ export interface CliIO {
   cwd: string;
   env: NodeJS.ProcessEnv;
   homeDir: string;
+  /** Test hook: capture a started `relay serve` server instead of installing process signal handlers. */
+  onRelayServer?: (running: RunningRelayServer) => void;
 }
 
 type IOInput = Partial<CliIO>;
@@ -45,7 +59,8 @@ function createIO(io: IOInput = {}): CliIO {
     stderr: io.stderr ?? ((text) => process.stderr.write(text)),
     cwd: io.cwd ?? process.cwd(),
     env: io.env ?? process.env,
-    homeDir: io.homeDir ?? os.homedir()
+    homeDir: io.homeDir ?? os.homedir(),
+    ...(io.onRelayServer !== undefined ? { onRelayServer: io.onRelayServer } : {})
   };
 }
 
@@ -58,6 +73,7 @@ interface OptionSpec {
 interface ParsedArgs {
   positionals: string[];
   flags: Map<string, string | boolean>;
+  lists: Map<string, string[]>;
   error?: string;
 }
 
@@ -70,6 +86,12 @@ function parseArgs(argv: string[], specs: OptionSpec[]): ParsedArgs {
   }
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
+  const lists = new Map<string, string[]>();
+  const recordString = (name: string, value: string): void => {
+    const existing = lists.get(name);
+    if (existing === undefined) lists.set(name, [value]);
+    else existing.push(value);
+  };
   let error: string | undefined;
   const setError = (message: string): void => {
     if (error === undefined) error = message;
@@ -98,6 +120,7 @@ function parseArgs(argv: string[], specs: OptionSpec[]): ParsedArgs {
         flags.set(name, inlineValue === undefined ? true : inlineValue === "true");
       } else if (inlineValue !== undefined) {
         flags.set(name, inlineValue);
+        recordString(name, inlineValue);
       } else {
         const next = argv[i + 1];
         if (next === undefined) {
@@ -105,6 +128,7 @@ function parseArgs(argv: string[], specs: OptionSpec[]): ParsedArgs {
           continue;
         }
         flags.set(name, next);
+        recordString(name, next);
         i += 1;
       }
       continue;
@@ -125,17 +149,22 @@ function parseArgs(argv: string[], specs: OptionSpec[]): ParsedArgs {
           continue;
         }
         flags.set(spec.name, next);
+        recordString(spec.name, next);
         i += 1;
       }
       continue;
     }
     positionals.push(token);
   }
-  return error !== undefined ? { positionals, flags, error } : { positionals, flags };
+  return error !== undefined ? { positionals, flags, lists, error } : { positionals, flags, lists };
 }
 function getString(parsed: ParsedArgs, name: string): string | undefined {
   const value = parsed.flags.get(name);
   return typeof value === "string" ? value : undefined;
+}
+
+function getStrings(parsed: ParsedArgs, name: string): string[] {
+  return parsed.lists.get(name) ?? [];
 }
 
 function getBool(parsed: ParsedArgs, name: string): boolean {
@@ -212,7 +241,18 @@ function snapshotCachePath(io: CliIO): string {
   return join(io.homeDir, ".omni-use", "snapshot-cache.json");
 }
 
-function createRouter(io: CliIO, mock: boolean): OmniRouter {
+export interface CliRouterOptions {
+  cdpUrl?: string;
+  relayFlags?: string[];
+}
+
+function createBaseRouter(io: CliIO): OmniRouter {
+  const leaseManager = new SessionLeaseManager({ store: new FileLeaseStore(sessionsFilePath(io)) });
+  const snapshotCacheStore = new FileSnapshotCacheStore(snapshotCachePath(io));
+  return new OmniRouter({ leaseManager, snapshotCacheStore });
+}
+
+function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}): OmniRouter {
   const leaseManager = new SessionLeaseManager({ store: new FileLeaseStore(sessionsFilePath(io)) });
   const snapshotCacheStore = new FileSnapshotCacheStore(snapshotCachePath(io));
   if (mock) {
@@ -222,7 +262,33 @@ function createRouter(io: CliIO, mock: boolean): OmniRouter {
       snapshotCacheStore
     });
   }
-  return new OmniRouter({ leaseManager, snapshotCacheStore });
+  const router = new OmniRouter({ leaseManager, snapshotCacheStore });
+  registerDefaultDrivers(router, io, {
+    ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}),
+    ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {})
+  });
+  return router;
+}
+
+/** Build the assembled router from parsed options, reporting invalid configuration as an envelope. */
+function routerFromParsed(
+  io: CliIO,
+  parsed: ParsedArgs,
+  json: boolean,
+  target?: string
+): OmniRouter | number {
+  const mock = getBool(parsed, "mock");
+  const cdpUrl = getString(parsed, "cdp-url");
+  const relayFlags = getStrings(parsed, "relay");
+  try {
+    return createRouter(io, mock, {
+      ...(cdpUrl !== undefined ? { cdpUrl } : {}),
+      ...(relayFlags.length > 0 ? { relayFlags } : {})
+    });
+  } catch (error) {
+    finishError(io, toErrorEnvelope(error, target), json);
+    return 1;
+  }
 }
 
 const HELP_TEXT = `omni-use ${CLI_VERSION} — one execution surface for Browser, Desktop, Android and iOS
@@ -240,7 +306,7 @@ Commands:
 
   act <target> <kind> [--ref @e1] [--text <text>] [--url <url>] [--key <key>]
       [--direction up|down|left|right] [--amount <px>] [--foreground] [--json] [--mock]
-      Atomic action: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover.
+      Atomic action: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover.
 
   wait <target> [--text <text>] [--gone <text>] [--enabled @e1|<text>] [--timeout <ms>] [--json] [--mock]
       Declaratively wait for a condition. Never use sleep loops.
@@ -250,6 +316,12 @@ Commands:
 
   session <acquire|release|list|status> [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
       Manage cross-agent session leases for targets.
+
+  doctor [--json]
+      Diagnose Node version, all 4 official upstream drivers, and configured relays.
+
+  relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
+      Start the cross-machine HTTP relay exposing local drivers (GET /health, POST /v1/*).
 
   skills print
       Print the bundled SKILL.md agent guide.
@@ -270,13 +342,24 @@ Common options:
   --json          Print the unified JSON envelope (exit 0 on ok, exit 1 on error)
   --mock          Use the offline MockDriver (browser + desktop)
   --session <id>  Pass a session lease id to target commands (snapshot/act/wait/screenshot)
+  --cdp-url <url> Pass a Chrome/Edge CDP URL to the browser driver (or OMNI_USE_CDP_URL)
+  --relay <host=url[,token=<token>]>  Route remote:<host>/<target> via an HTTP relay
+                  (repeatable; or set OMNI_USE_RELAYS to a JSON host map)
   -h, --help      Show this help
   --version       Show the version
 
+Environment:
+  OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp
+  OMNI_USE_CDP_URL=http://127.0.0.1:9222
+  OMNI_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
+
 Examples:
   omni-use targets --mock --json
+  omni-use doctor --json
+  omni-use relay serve --host 127.0.0.1 --port 8766 --token <secret>
   omni-use snapshot browser:chrome:1 --mock -i --json
   omni-use act browser:chrome:1 click --ref @e1 --mock --json
+  omni-use act desktop:app/Notes right-click --ref @e1 --mock --json
   omni-use wait browser:chrome:1 --text "Order placed" --mock --json
   omni-use skills install --agent claude
 `;
@@ -284,7 +367,9 @@ Examples:
 const COMMON_TARGET_SPECS: OptionSpec[] = [
   { name: "json", type: "boolean" },
   { name: "mock", type: "boolean" },
-  { name: "session", type: "string" }
+  { name: "session", type: "string" },
+  { name: "cdp-url", type: "string" },
+  { name: "relay", type: "string" }
 ];
 
 function renderTargets(io: CliIO, data: TargetsData | undefined): void {
@@ -359,8 +444,8 @@ async function handleTargets(io: CliIO, argv: string[]): Promise<number> {
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
   if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
-  const mock = getBool(parsed, "mock");
-  const router = createRouter(io, mock);
+  const router = routerFromParsed(io, parsed, json);
+  if (typeof router === "number") return router;
   const surface = getString(parsed, "surface");
   const envelope = await router.targets({
     ...(surface !== undefined ? { surface: surface as Surface } : {}),
@@ -395,7 +480,8 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
       return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
-  const router = createRouter(io, getBool(parsed, "mock"));
+  const router = routerFromParsed(io, parsed, json, target);
+  if (typeof router === "number") return router;
   const envelope = await router.snapshot(target, {
     interactive: getBool(parsed, "interactive"),
     ...(getString(parsed, "query") !== undefined ? { query: getString(parsed, "query") } : {}),
@@ -443,7 +529,8 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     }
   }
   const direction = getString(parsed, "direction");
-  const router = createRouter(io, getBool(parsed, "mock"));
+  const router = routerFromParsed(io, parsed, json, target);
+  if (typeof router === "number") return router;
   const envelope = await router.act(target, {
     kind,
     ref: getString(parsed, "ref"),
@@ -490,7 +577,8 @@ async function handleWait(io: CliIO, argv: string[]): Promise<number> {
       return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
-  const router = createRouter(io, getBool(parsed, "mock"));
+  const router = routerFromParsed(io, parsed, json, target);
+  if (typeof router === "number") return router;
   const envelope = await router.wait(target, {
     text: getString(parsed, "text"),
     gone: getString(parsed, "gone"),
@@ -518,7 +606,8 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
     return finishError(io, failure("invalid_argument", "screenshot requires a <target> URI", "Example: omni-use screenshot browser:chrome:1 --out shot.png --mock"), json);
   }
   const format = getString(parsed, "format");
-  const router = createRouter(io, getBool(parsed, "mock"));
+  const router = routerFromParsed(io, parsed, json, target);
+  if (typeof router === "number") return router;
   const envelope = await router.screenshot(target, {
     fullPage: getBool(parsed, "full-page"),
     ...(format !== undefined ? { format: format as "png" | "jpeg" | "webp" } : {}),
@@ -579,7 +668,7 @@ async function handleSession(io: CliIO, argv: string[]): Promise<number> {
       return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
-  const router = createRouter(io, false);
+  const router = createBaseRouter(io);
   const envelope = await router.session({
     op,
     ...(target !== undefined ? { target } : {}),
@@ -649,7 +738,9 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     { name: "transport", type: "string" },
     { name: "host", type: "string" },
     { name: "port", type: "string" },
-    { name: "mock", type: "boolean" }
+    { name: "mock", type: "boolean" },
+    { name: "cdp-url", type: "string" },
+    { name: "relay", type: "string" }
   ];
   const parsed = parseArgs(argv, specs);
   if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), false);
@@ -670,8 +761,8 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     }
   }
   const host = getString(parsed, "host") ?? "127.0.0.1";
-  const mock = getBool(parsed, "mock");
-  const router = createRouter(io, mock);
+  const router = routerFromParsed(io, parsed, false);
+  if (typeof router === "number") return router;
   if (transport === "http") {
     const running = await startHttpServer(router, { host, port });
     io.stderr(`omni-use MCP Streamable HTTP server listening on ${running.url}\n`);
@@ -684,10 +775,147 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     process.once("SIGTERM", shutdown);
     return 0;
   }
-  if (!mock) {
-    io.stderr("omni-use M1: no native drivers are registered yet; pass --mock for the offline demo driver.\n");
-  }
   await startStdioServer(router);
+  return 0;
+}
+
+
+export function formatDoctorReport(data: DoctorReportData): string {
+  const lines: string[] = [];
+  lines.push(`omni-use doctor ${data.version}`);
+  lines.push(`Node v${data.node.version} (${data.node.required} required): ${data.node.ok ? "OK" : "Unsupported"}`);
+  lines.push("");
+  const rows: string[][] = [
+    ["SURFACE", "STATUS", "ENGINE", "INSTALL / DETAIL"],
+    ...(["browser", "desktop", "android", "ios"] as const).map((surface) => {
+      const report = data.surfaces[surface];
+      const detail = report.ready
+        ? (report.notes ?? "Ready")
+        : (report.installCommand ?? report.error ?? "Install an official upstream engine.");
+      return [
+        surface,
+        report.status,
+        report.engine,
+        detail.replace(/\s+/g, " ").trim()
+      ];
+    })
+  ];
+  const widths = [0, 0, 0, 0];
+  for (const row of rows) {
+    for (let i = 0; i < row.length; i += 1) {
+      widths[i] = Math.max(widths[i] ?? 0, (row[i] ?? "").length);
+    }
+  }
+  for (const row of rows) {
+    lines.push(row.map((cell, index) => (index === row.length - 1 ? cell : cell.padEnd(widths[index] ?? 0))).join("  ").trimEnd());
+  }
+  lines.push("");
+  const relays = Object.values(data.relays);
+  if (relays.length === 0) {
+    lines.push("Relays: none configured (set OMNI_USE_RELAYS or pass --relay <host>=<url>)");
+    return lines.join("\n");
+  }
+  lines.push("Relays:");
+  for (const relay of relays) {
+    const parts = [`  ${relay.host}`, relay.status, relay.url];
+    if (relay.version !== undefined) parts.push(`version=${relay.version}`);
+    if (relay.surfaces !== undefined) parts.push(`surfaces=${relay.surfaces.join(",")}`);
+    if (relay.error !== undefined) parts.push(`error=${relay.error}`);
+    lines.push(parts.join("  "));
+  }
+  return lines.join("\n");
+}
+
+function renderDoctor(io: CliIO, data: DoctorReportData): void {
+  emit(io, formatDoctorReport(data));
+}
+
+async function handleDoctor(io: CliIO, argv: string[]): Promise<number> {
+  const parsed = parseArgs(argv, [{ name: "json", type: "boolean" }]);
+  const json = getBool(parsed, "json");
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  let envelope: OmniEnvelope<DoctorReportData>;
+  try {
+    envelope = await buildDoctorReport(io, { version: CLI_VERSION });
+  } catch (error) {
+    return finishError(io, toErrorEnvelope(error), json);
+  }
+  if (!envelope.ok) return finishError(io, envelope, json);
+  if (json) emitJson(io, envelope);
+  else if (envelope.data !== undefined) renderDoctor(io, envelope.data);
+  return 0;
+}
+
+async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
+  const sub = argv[0];
+  if (sub !== "serve") {
+    return finishError(
+      io,
+      failure(
+        "invalid_argument",
+        `Unknown relay subcommand "${sub ?? ""}"`,
+        "Use: omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]"
+      ),
+      false
+    );
+  }
+  const specs: OptionSpec[] = [
+    { name: "host", type: "string" },
+    { name: "port", type: "string" },
+    { name: "token", type: "string" },
+    { name: "allow-insecure-localhost", type: "boolean" },
+    { name: "mock", type: "boolean" },
+    { name: "cdp-url", type: "string" },
+    { name: "relay", type: "string" }
+  ];
+  const parsed = parseArgs(argv.slice(1), specs);
+  if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), false);
+  let port = RELAY_DEFAULT_PORT;
+  const portRaw = getString(parsed, "port");
+  if (portRaw !== undefined) {
+    try {
+      port = parseInteger(portRaw, "--port");
+    } catch (error) {
+      return finishFailure(io, failure("invalid_argument", (error as Error).message), false);
+    }
+    if (port < 0 || port > 65535) {
+      return finishFailure(io, failure("invalid_argument", `--port must be between 0 and 65535, got ${port}`), false);
+    }
+  }
+  const host = getString(parsed, "host") ?? RELAY_DEFAULT_HOST;
+  const token = getString(parsed, "token");
+  const allowInsecureLocalhost = getBool(parsed, "allow-insecure-localhost");
+  const router = routerFromParsed(io, parsed, false);
+  if (typeof router === "number") return router;
+  let running: RunningRelayServer;
+  try {
+    running = await startRelayServer(router, {
+      host,
+      port,
+      allowInsecureLocalhost,
+      env: io.env,
+      ...(token !== undefined && token !== "" ? { token } : {})
+    });
+  } catch (error) {
+    return finishFailure(io, toErrorEnvelope(error), false);
+  }
+  emit(io, `omni-use relay server listening on ${running.url}`);
+  emit(io, `health check: GET ${running.url}/health`);
+  if (io.onRelayServer !== undefined) {
+    io.onRelayServer(running);
+    return 0;
+  }
+  let closing = false;
+  const shutdown = (): void => {
+    if (closing) return;
+    closing = true;
+    void running.close().then(
+      () => process.exit(0),
+      () => process.exit(0)
+    );
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
   return 0;
 }
 
@@ -729,6 +957,10 @@ export async function runCli(argv: string[], ioInput: IOInput = {}): Promise<num
       return handleSkills(io, rest);
     case "mcp":
       return handleMcp(io, rest);
+    case "doctor":
+      return handleDoctor(io, rest);
+    case "relay":
+      return handleRelay(io, rest);
     default: {
       io.stderr(`error [invalid_argument]: Unknown command "${first}". Run \`omni-use --help\` for usage.\n`);
       return 1;

@@ -36,6 +36,7 @@ import {
 
 export const SUPPORTED_DESKTOP_ACTIONS = [
   "click",
+  "right-click",
   "type",
   "fill",
   "press",
@@ -339,6 +340,7 @@ export class DesktopA11yDriver implements OmniDriver {
     let resolved: { ref: string; node: A11yNode } | undefined;
     switch (kind) {
       case "click":
+      case "right-click":
         resolved = this.resolveTargetRef(desktop, req, true);
         break;
       case "type": {
