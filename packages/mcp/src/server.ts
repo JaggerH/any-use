@@ -40,7 +40,8 @@ export function envelopeToToolResult(envelope: OmniEnvelope<unknown>): OmniMcpTo
 
 /** Create the omni-use MCP server with exactly six tools. */
 export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpServerOptions = {}): McpServer {
-  const server = new McpServer({ name: options.name ?? MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION }); const wrap = async (fn: () => Promise<OmniEnvelope<unknown>>): Promise<OmniMcpToolResult> => envelopeToToolResult(await fn());
+  const server = new McpServer({ name: options.name ?? MCP_SERVER_NAME, version: options.version ?? MCP_SERVER_VERSION });
+  const wrap = async (fn: () => Promise<OmniEnvelope<unknown>>): Promise<OmniMcpToolResult> => envelopeToToolResult(await fn());
 
   server.registerTool(
     "omni_targets",
@@ -143,8 +144,13 @@ export async function startStdioServer(router: OmniRouter): Promise<McpServer> {
 export interface OmniHttpHandlerOptions { path?: string; }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = []; let total = 0; for await (const chunk of req) { const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer); total += buffer.length; if (total > 4 * 1024 * 1024) throw new Error("Request body too large"); chunks.push(buffer); }
-  if (chunks.length === 0) return undefined; const text = Buffer.concat(chunks).toString("utf8"); if (text.trim() === "") return undefined; return JSON.parse(text) as unknown;
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) { const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer); total += buffer.length; if (total > 4 * 1024 * 1024) throw new Error("Request body too large"); chunks.push(buffer); }
+  if (chunks.length === 0) return undefined;
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (text.trim() === "") return undefined;
+  return JSON.parse(text) as unknown;
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}): void {
@@ -156,23 +162,36 @@ function sendJson(res: ServerResponse, status: number, payload: unknown, headers
 export function createOmniHttpRequestHandler(
   router: OmniRouter, options: OmniHttpHandlerOptions = {}
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  const expectedPath = options.path ?? DEFAULT_HTTP_PATH; const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: McpServer }>();
+  const expectedPath = options.path ?? DEFAULT_HTTP_PATH;
+  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: McpServer }>();
   return async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     if (url.pathname !== expectedPath && url.pathname !== "/") {
       sendJson(res, 404, { error: "Not found", hint: `Use POST ${expectedPath}` });
       return;
     }
-    if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") { sendJson(res, 405, { jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }, { allow: "POST, GET, DELETE" }); return; }
-    const rawSessionId = req.headers["mcp-session-id"]; const headerSessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
+        if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {
+      sendJson(res, 405, { jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }, { allow: "POST, GET, DELETE" });
+      return;
+    }
+    const rawSessionId = req.headers["mcp-session-id"];
+    const headerSessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
     if (headerSessionId !== undefined) {
-      const session = sessions.get(headerSessionId); if (session === undefined) { sendJson(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null }); return; }
+      const session = sessions.get(headerSessionId);
+            if (session === undefined) {
+        sendJson(res, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: null });
+        return;
+      }
       try {
-        const parsedBody = req.method === "POST" ? await readJsonBody(req) : undefined; await session.transport.handleRequest(req, res, parsedBody);
+        const parsedBody = req.method === "POST" ? await readJsonBody(req) : undefined;
+        await session.transport.handleRequest(req, res, parsedBody);
       } catch (error) { sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: error instanceof Error ? error.message : "Invalid request" }, id: null }); }
       return;
     }
-    if (req.method !== "POST") { sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32000, message: "Bad Request: missing mcp-session-id header" }, id: null }); return; }
+        if (req.method !== "POST") {
+      sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32000, message: "Bad Request: missing mcp-session-id header" }, id: null });
+      return;
+    }
     let parsedBody: unknown; try {
       parsedBody = await readJsonBody(req);
     } catch (error) { sendJson(res, 400, { jsonrpc: "2.0", error: { code: -32700, message: error instanceof Error ? error.message : "Invalid JSON body" }, id: null }); return; }
@@ -209,7 +228,9 @@ export function createOmniHttpServer(router: OmniRouter, options: HttpServerOpti
 
 /** Start the MCP Streamable HTTP server and resolve with its bound address. */
 export async function startHttpServer(router: OmniRouter, options: HttpServerOptions = {}): Promise<RunningHttpServer> {
-  const host = options.host ?? DEFAULT_HTTP_HOST; const port = options.port ?? DEFAULT_HTTP_PORT; const server = createOmniHttpServer(router, options);
+  const host = options.host ?? DEFAULT_HTTP_HOST;
+  const port = options.port ?? DEFAULT_HTTP_PORT;
+  const server = createOmniHttpServer(router, options);
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error) => {
       server.off("listening", onListening); reject(error);
@@ -222,7 +243,8 @@ export async function startHttpServer(router: OmniRouter, options: HttpServerOpt
     url: `http://${host}:${boundPort}${path}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve())); if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+        server.close((error) => (error ? reject(error) : resolve()));
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
       })
   };
 }

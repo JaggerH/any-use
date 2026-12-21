@@ -82,7 +82,9 @@ export function parseRelayEnv(raw: string | undefined): RelayConfig {
       'Set OMNI_USE_RELAYS to a JSON map such as {"cortana":{"url":"http://cortana:8766","token":"..."}}'
     );
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) { throw invalidRelay("OMNI_USE_RELAYS must be a JSON object mapping host names to relay endpoints."); }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw invalidRelay("OMNI_USE_RELAYS must be a JSON object mapping host names to relay endpoints.");
+  }
   for (const [host, value] of Object.entries(parsed as Record<string, unknown>)) {
     if (!HOST_TOKEN.test(host)) throw invalidRelay(`Invalid relay host "${host}" in OMNI_USE_RELAYS`);
     if (typeof value === "string") {
@@ -164,7 +166,11 @@ export class RemoteAwareDriver implements OmniDriver {
 }
 
 function remoteEnvelopeError(envelope: OmniEnvelope<unknown>): OmniError {
-  if (!envelope.ok) { const error = envelopeToOmniError(envelope); if (error !== null) return error; return new OmniError("internal_error", envelope.error.message); }
+    if (!envelope.ok) {
+    const error = envelopeToOmniError(envelope);
+    if (error !== null) return error;
+    return new OmniError("internal_error", envelope.error.message);
+  }
   return new OmniError("internal_error", "Unexpected remote relay failure.");
 }
 
@@ -223,7 +229,11 @@ function prepareSurfaceReport(surface: Surface, caps: DriverCapabilities | undef
       ? Object.fromEntries(Object.entries(permissionsRaw as Record<string, unknown>).filter((e): e is [string, boolean] => typeof e[1] === "boolean"))
       : undefined
   const isDesktop = surface === "desktop"; const upstream = typeof record.upstream === "string" ? record.upstream : surface === "browser" ? "agent-browser" : MOBILE_MCP_UPSTREAM; const backend = typeof record.backend === "string" ? record.backend : "none";
-  const ready = installed && (!isDesktop || backend !== "none") && record.snapshot !== false && record.act !== false && (isDesktop || record.targets !== false);
+  const ready = installed
+    &&(!isDesktop || backend !== "none")
+    &&record.snapshot !== false
+    &&record.act !== false
+    &&(isDesktop || record.targets !== false);
   const report: DoctorSurfaceReport = {
     surface, status: ready ? "Ready" : "Not Installed", ready, installed, engine: ready ? (isDesktop ? backend : upstream) : "none", ...(isDesktop ? { backend, ...(typeof record.platform === "string" ? { platform: record.platform } : {}) } : { upstream }),
     ...(permissions !== undefined ? { permissions } : {}), ...(!ready ? { installCommand } : {}), ...(typeof record.notes === "string" ? { notes: record.notes } : {}), ...(error !== undefined ? { error: errorMessage(error) } : {})

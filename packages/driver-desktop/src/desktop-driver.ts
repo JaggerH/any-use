@@ -72,12 +72,23 @@ function collectInteractiveRefs(nodes: A11yNode[]): Map<string, A11yNode> {
 }
 
 function collectAllNodes(nodes: A11yNode[]): A11yNode[] {
-  const out: A11yNode[] = []; const stack: A11yNode[] = [...nodes].reverse(); while (stack.length > 0) { const node = stack.pop() as A11yNode; out.push(node); if (node.children !== undefined) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i] as A11yNode); }
+  const out: A11yNode[] = [];
+  const stack: A11yNode[] = [...nodes].reverse();
+    while (stack.length > 0) {
+    const node = stack.pop() as A11yNode;
+    out.push(node);
+    if (node.children !== undefined) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i] as A11yNode);
+  }
   return out;
 }
 
 function findNodeByKey(nodes: A11yNode[], key: string): A11yNode | undefined {
-  const stack: A11yNode[] = [...nodes].reverse(); while (stack.length > 0) { const node = stack.pop() as A11yNode; if (node.key === key) return node; if (node.children !== undefined) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i] as A11yNode); }
+  const stack: A11yNode[] = [...nodes].reverse();
+    while (stack.length > 0) {
+    const node = stack.pop() as A11yNode;
+    if (node.key === key) return node;
+    if (node.children !== undefined) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i] as A11yNode);
+  }
   return undefined
 }
 
@@ -142,7 +153,9 @@ export class DesktopA11yDriver implements OmniDriver {
   }
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
-    const desktop = requireDesktopTarget(target); const backend = await this.requireBackend(); const nodes = await backend.snapshot(desktop, opts);
+    const desktop = requireDesktopTarget(target);
+    const backend = await this.requireBackend();
+    const nodes = await backend.snapshot(desktop, opts);
     const result = buildSnapshot(nodes, {
       interactive: opts.interactive, query: opts.query, maxNodes: opts.maxNodes, maxDepth: opts.maxDepth, previous: opts.fullTree === true ? undefined : opts.previous
     }); this.lastSnapshots.set(formatTarget(desktop), { state: result.state, refNodes: collectInteractiveRefs(nodes) }); return result;
@@ -206,7 +219,8 @@ export class DesktopA11yDriver implements OmniDriver {
             hint: 'Example: act desktop:app/Notes type --ref @e1 --text "hello"'
           });
         }
-        if (req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)'); resolved = this.resolveTargetRef(desktop, req, true);
+        if (req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
+        resolved = this.resolveTargetRef(desktop, req, true);
         break;
       case "fill":
         if (req.text === undefined) {
@@ -227,7 +241,8 @@ export class DesktopA11yDriver implements OmniDriver {
         break;
       }
       case "scroll": {
-        const direction = req.direction ?? "down"; if (direction !== "up" && direction !== "down" && direction !== "left" && direction !== "right") {
+        const direction = req.direction ?? "down";
+        if (direction !== "up" && direction !== "down" && direction !== "left" && direction !== "right") {
           throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`, {
             hint: "Use one of: up, down, left, right"
           });
@@ -258,8 +273,10 @@ export class DesktopA11yDriver implements OmniDriver {
         hint: 'Example: wait desktop:app/Notes --text "Saved" --timeout 3000'
       });
     }
-    if (hasText && req.text === "") throw new OmniError("invalid_argument", 'wait "text" must be non-empty'); if (hasGone && req.gone === "") throw new OmniError("invalid_argument", 'wait "gone" must be non-empty');
-    if (hasEnabled && req.enabled === "") throw new OmniError("invalid_argument", 'wait "enabled" must be non-empty'); const timeoutMs = req.timeoutMs ?? this.options.defaultWaitTimeoutMs ?? 5000;
+    if (hasText && req.text === "") throw new OmniError("invalid_argument", 'wait "text" must be non-empty');
+    if (hasGone && req.gone === "") throw new OmniError("invalid_argument", 'wait "gone" must be non-empty');
+    if (hasEnabled && req.enabled === "") throw new OmniError("invalid_argument", 'wait "enabled" must be non-empty');
+    const timeoutMs = req.timeoutMs ?? this.options.defaultWaitTimeoutMs ?? 5000;
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
       throw new OmniError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
     }
@@ -283,7 +300,9 @@ export class DesktopA11yDriver implements OmniDriver {
           retryable: true, hint: "Take a fresh snapshot and retry."
         });
       }
-      const node = stored.refNodes.get(normalized); const key = entry.key ?? node?.key; enabledRef = { ref: normalized, ...(key !== undefined ? { key } : {}) };
+      const node = stored.refNodes.get(normalized);
+      const key = entry.key ?? node?.key;
+      enabledRef = { ref: normalized, ...(key !== undefined ? { key } : {}) };
     }
     const started = this.now(); const deadline = started + timeoutMs; for (;;) {
       const nodes = await backend.snapshot(desktop); const treeText = buildSnapshot(nodes, {}).text.toLowerCase();
@@ -317,7 +336,9 @@ export class DesktopA11yDriver implements OmniDriver {
           } else ok = false;
         }
       }
-      const now = this.now(); if (ok) return { satisfied: true, elapsedMs: Math.max(0, now - started), conditions, matched }; if (now >= deadline) {
+      const now = this.now();
+      if (ok) return { satisfied: true, elapsedMs: Math.max(0, now - started), conditions, matched };
+      if (now >= deadline) {
         throw new OmniError("wait_timeout", `Timed out after ${timeoutMs}ms waiting for ${conditions.join(" and ")}.`, {
           retryable: true, sideEffectDelivered: "no", hint: "Take a fresh snapshot to inspect the current state, or increase timeoutMs."
         });
@@ -327,7 +348,9 @@ export class DesktopA11yDriver implements OmniDriver {
   }
 
   async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
-    const desktop = requireDesktopTarget(target); const format = req.format ?? "png"; if (format !== "png" && format !== "jpeg" && format !== "webp") {
+    const desktop = requireDesktopTarget(target);
+    const format = req.format ?? "png";
+    if (format !== "png" && format !== "jpeg" && format !== "webp") {
       throw new OmniError("invalid_argument", `Unsupported screenshot format "${String(format)}"`, {
         hint: "Use one of: png, jpeg, webp"
       });

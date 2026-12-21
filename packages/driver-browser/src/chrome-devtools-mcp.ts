@@ -37,17 +37,28 @@ interface ParsedPage {
 
 function parsePagesText(text: string): Array<Record<string, unknown>> {
   const pages: Array<Record<string, unknown>> = []; for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim(); if (trimmed === "" || trimmed.startsWith("#")) continue; const match = /^(\d+)[:.)]?\s+(.*)$/.exec(trimmed);
-    if (match === null) continue; const pageId = Number.parseInt(match[1] as string, 10); let rest = (match[2] as string).trim(); const selected = /\[selected\]|\(selected\)|\bselected\b/i.test(rest);
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const match = /^(\d+)[:.)]?\s+(.*)$/.exec(trimmed);
+    if (match === null) continue;
+    const pageId = Number.parseInt(match[1] as string, 10);
+    let rest = (match[2] as string).trim();
+    const selected = /\[selected\]|\(selected\)|\bselected\b/i.test(rest);
     rest = rest.replace(/\[selected\]|\(selected\)/gi, "").replace(/\s*isolatedContext=\S+/g, "").trim(); let title: string | undefined
     let url: string | undefined
     const titledWithUrl = /^(.*?)\s*\((https?:\/\/[^)]*)\)/.exec(rest); if (titledWithUrl !== null) {
       title = (titledWithUrl[1] as string).trim() || undefined
       url = (titledWithUrl[2] as string).trim();
     } else {
-      const urlMatch = /(https?:\/\/\S+)/.exec(rest); url = urlMatch?.[1]; const withoutUrl = urlMatch !== null ? rest.replace(urlMatch[0], "").trim() : rest; title = withoutUrl !== "" ? withoutUrl : undefined
+      const urlMatch = /(https?:\/\/\S+)/.exec(rest);
+      url = urlMatch?.[1];
+      const withoutUrl = urlMatch !== null ? rest.replace(urlMatch[0], "").trim() : rest;
+      title = withoutUrl !== "" ? withoutUrl : undefined
     }
-    const page: Record<string, unknown> = { id: pageId, pageId, selected }; if (title !== undefined) page.title = title; if (url !== undefined) page.url = url; pages.push(page);
+    const page: Record<string, unknown> = { id: pageId, pageId, selected };
+    if (title !== undefined) page.title = title;
+    if (url !== undefined) page.url = url;
+    pages.push(page);
   }
   return pages;
 }
@@ -82,7 +93,10 @@ export class ChromeDevtoolsMcpUpstream {
   }
 
   private async tool(name: string, args: Record<string, unknown> = {}): Promise<McpToolResult> {
-    if (this.caller === undefined) { this.ownedCaller = await createChromeDevtoolsMcpCaller({ command: this.opts.command, args: this.opts.args }); this.caller = this.ownedCaller; }
+        if (this.caller === undefined) {
+      this.ownedCaller = await createChromeDevtoolsMcpCaller({ command: this.opts.command, args: this.opts.args });
+      this.caller = this.ownedCaller;
+    }
     try {
       const result = await this.caller(name, args); if (result.isError === true) {
         throw mapUpstreamError(mcpText(result) || `chrome-devtools-mcp tool ${name} failed`);
@@ -100,9 +114,15 @@ export class ChromeDevtoolsMcpUpstream {
         }
       }
     }
-    if (typeof raw === "string") raw = parsePagesText(raw); if (!Array.isArray(raw)) { const text = mcpText(result); raw = text.trim() !== "" ? parsePagesText(text) : []; }
+    if (typeof raw === "string") raw = parsePagesText(raw);
+    if (!Array.isArray(raw)) { const text = mcpText(result); raw = text.trim() !== "" ? parsePagesText(text) : []; }
     if (!Array.isArray(raw)) return []; const pages: ParsedPage[] = []; raw.forEach((entry, index) => {
-      if (!isRecord(entry)) return; const numericId = num(entry.id) ?? num(entry.pageId) ?? num(entry.__pageId); const pageId = numericId ?? index + 1; const id = str(entry.id) ?? str(entry.pageId) ?? String(pageId); const title = str(entry.title) ?? str(entry.name); const url = str(entry.url);
+      if (!isRecord(entry)) return;
+      const numericId = num(entry.id) ?? num(entry.pageId) ?? num(entry.__pageId);
+      const pageId = numericId ?? index + 1;
+      const id = str(entry.id) ?? str(entry.pageId) ?? String(pageId);
+      const title = str(entry.title) ?? str(entry.name);
+      const url = str(entry.url);
       pages.push({
         pageId, id, ...(title !== undefined ? { title } : {}), ...(url !== undefined ? { url } : {}), selected: entry.selected === true || entry.active === true
       });
@@ -113,7 +133,8 @@ export class ChromeDevtoolsMcpUpstream {
 
   private async pageIdFor(target: BrowserTarget): Promise<number> {
     if (target.tabId !== undefined) {
-      let pageId = this.pageIdByTab.get(target.tabId); if (pageId === undefined) { await this.listPages(); pageId = this.pageIdByTab.get(target.tabId); }
+      let pageId = this.pageIdByTab.get(target.tabId);
+      if (pageId === undefined) { await this.listPages(); pageId = this.pageIdByTab.get(target.tabId); }
       if (pageId === undefined) {
         throw new OmniError("not_found", `Unknown browser page "${target.tabId}".`, {
           hint: "Call targets to list pages from chrome-devtools-mcp."
@@ -141,8 +162,14 @@ export class ChromeDevtoolsMcpUpstream {
   async snapshot(
     target: BrowserTarget, opts: SnapshotRequestOptions
   ): Promise<{ result: SnapshotBuildResult; nodes: A11yNode[] }> {
-    const pageId = await this.pageIdFor(target); await this.selectPage(target, pageId); const result = await this.tool("take_snapshot", { pageId });
-    const data = mcpData(result); const text = mcpText(result); assertNoChallengeDeep(text, data); const nodes = nodesFromAny(data ?? text); return { result: buildSnapshot(nodes, opts), nodes };
+    const pageId = await this.pageIdFor(target);
+    await this.selectPage(target, pageId);
+    const result = await this.tool("take_snapshot", { pageId });
+    const data = mcpData(result);
+    const text = mcpText(result);
+    assertNoChallengeDeep(text, data);
+    const nodes = nodesFromAny(data ?? text);
+    return { result: buildSnapshot(nodes, opts), nodes };
   }
 
   async act(
@@ -193,7 +220,10 @@ export class ChromeDevtoolsMcpUpstream {
         break;
       }
       case "open": {
-        const url = req.url ?? req.text; if (url === undefined) throw new OmniError("invalid_argument", 'act "open" requires --url.'); tool = "new_page"; args = { url };
+        const url = req.url ?? req.text;
+        if (url === undefined) throw new OmniError("invalid_argument", 'act "open" requires --url.');
+        tool = "new_page";
+        args = { url };
         break;
       }
       case "hover": tool = "hover"; args = { pageId, uid: requireUid() };
@@ -211,9 +241,13 @@ export class ChromeDevtoolsMcpUpstream {
   }
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
-    const conditions = waitConditions(req); if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+    const conditions = waitConditions(req);
+    if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
     if (req.text !== undefined && req.gone === undefined && req.enabled === undefined) {
-      const pageId = await this.pageIdFor(target); await this.selectPage(target, pageId); const start = clock.now(); await this.tool("wait_for", {
+      const pageId = await this.pageIdFor(target);
+      await this.selectPage(target, pageId);
+      const start = clock.now();
+      await this.tool("wait_for", {
         pageId, text: [req.text], ...(req.timeoutMs !== undefined ? { timeout: req.timeoutMs } : {})
       }); return { satisfied: true, elapsedMs: clock.now() - start, conditions, matched: { text: req.text } };
     }
@@ -230,7 +264,9 @@ export class ChromeDevtoolsMcpUpstream {
         base64 = str(findField(data, ["data", "base64", "image"])); mimeType = str(findField(data, ["mimeType", "mime"])) ?? mimeType;
       } else if (typeof data === "string") { base64 = data; }
     }
-    if (base64 === undefined) throw new OmniError("internal_error", "chrome-devtools-mcp take_screenshot returned no image data."); base64 = stripDataUrl(base64); const detectedFormat = mimeType?.includes("jpeg") ? "jpeg" : mimeType?.includes("webp") ? "webp" : format;
+    if (base64 === undefined) throw new OmniError("internal_error", "chrome-devtools-mcp take_screenshot returned no image data.");
+    base64 = stripDataUrl(base64);
+    const detectedFormat = mimeType?.includes("jpeg") ? "jpeg" : mimeType?.includes("webp") ? "webp" : format;
     const data = mcpData(result); const dims = imageDimensions(base64); return {
       data: base64, mimeType: mimeType ?? mimeForFormat(detectedFormat), format: detectedFormat, width: (isRecord(data) ? num(findField(data, ["width"])) : undefined) ?? dims.width, height: (isRecord(data) ? num(findField(data, ["height"])) : undefined) ?? dims.height
     };

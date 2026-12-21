@@ -46,8 +46,11 @@ export class AgentBrowserUpstream {
           (result.stderr.trim() || `agent-browser exited with code ${result.exitCode}`)
       );
     }
-    const env = isRecord(parsed) ? parsed : { data: parsed }; if (env.error !== undefined && env.error !== null && env.error !== false) throw mapUpstreamError(env.error);
-    if (env.success === false || env.ok === false) throw mapUpstreamError(findField(env, ["message", "error"]) ?? "agent-browser reported failure"); assertNoChallengeDeep(env); return env;
+    const env = isRecord(parsed) ? parsed : { data: parsed };
+    if (env.error !== undefined && env.error !== null && env.error !== false) throw mapUpstreamError(env.error);
+    if (env.success === false || env.ok === false) throw mapUpstreamError(findField(env, ["message", "error"]) ?? "agent-browser reported failure");
+    assertNoChallengeDeep(env);
+    return env;
   }
 
   private async ensureTab(target?: BrowserTarget): Promise<void> { const tabId = target?.tabId; if (tabId === undefined || this.selectedTabs.has(tabId)) return; await this.invoke(["tab", "select", tabId]); this.selectedTabs.add(tabId); }
@@ -55,9 +58,12 @@ export class AgentBrowserUpstream {
   private async call(args: string[], target?: BrowserTarget, timeoutMs?: number): Promise<Record<string, unknown>> { await this.ensureTab(target); return this.invoke(args, timeoutMs); }
 
   async targets(): Promise<DriverTargetInfo[]> {
-    const env = await this.call(["tab", "list"]); const raw = findField(env, ["tabs", "pages"]) ?? env.data ?? env; const tabs = Array.isArray(raw) ? raw : [];
+    const env = await this.call(["tab", "list"]);
+    const raw = findField(env, ["tabs", "pages"]) ?? env.data ?? env;
+    const tabs = Array.isArray(raw) ? raw : [];
     return tabs.filter(isRecord).map((tab, index) => {
-      const id = str(tab.id) ?? str(tab.tabId) ?? str(tab.targetId) ?? str(tab.pageId) ?? String(index + 1); const info: DriverTargetInfo = {
+      const id = str(tab.id) ?? str(tab.tabId) ?? str(tab.targetId) ?? str(tab.pageId) ?? String(index + 1);
+      const info: DriverTargetInfo = {
         target: `browser:${this.opts.browser}:${id}`,
         surface: "browser", active: tab.active === true || tab.selected === true, meta: { tabId: id, upstream: "agent-browser" }
       }; const title = str(tab.title) ?? str(tab.name); if (title !== undefined) info.title = title; const url = str(tab.url); if (url !== undefined) info.url = url; return info;
@@ -67,8 +73,11 @@ export class AgentBrowserUpstream {
   async snapshot(
     target: BrowserTarget, opts: SnapshotRequestOptions
   ): Promise<{ result: SnapshotBuildResult; nodes: A11yNode[] }> {
-    const env = await this.call(["snapshot", "-i"], target); const raw = findField(env, ["nodes", "snapshot", "tree", "elements", "text", "content"]);
-    assertNoChallengeDeep(findField(env, ["title"]), findField(env, ["url"]), raw); const nodes = nodesFromAny(raw); return { result: buildSnapshot(nodes, opts), nodes };
+    const env = await this.call(["snapshot", "-i"], target);
+    const raw = findField(env, ["nodes", "snapshot", "tree", "elements", "text", "content"]);
+    assertNoChallengeDeep(findField(env, ["title"]), findField(env, ["url"]), raw);
+    const nodes = nodesFromAny(raw);
+    return { result: buildSnapshot(nodes, opts), nodes };
   }
 
   async act(target: BrowserTarget, req: ActRequest, upstreamRef: string | undefined): Promise<ActResult> {
@@ -122,10 +131,12 @@ export class AgentBrowserUpstream {
   }
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
-    const conditions = waitConditions(req); if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+    const conditions = waitConditions(req);
+    if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
     if (req.text !== undefined && req.gone === undefined && req.enabled === undefined) {
       const start = clock.now(); const timeout = req.timeoutMs !== undefined ? req.timeoutMs + 500 : undefined
-      await this.call(["wait", "--text", req.text], target, timeout); return { satisfied: true, elapsedMs: clock.now() - start, conditions, matched: { text: req.text } };
+      await this.call(["wait", "--text", req.text], target, timeout);
+      return { satisfied: true, elapsedMs: clock.now() - start, conditions, matched: { text: req.text } };
     }
     return waitForSnapshot(() => this.snapshot(target, { fullTree: true }).then((out) => out.result), req, clock);
   }
@@ -134,8 +145,13 @@ export class AgentBrowserUpstream {
     const format = normalizeFormat(req.format); const args = [
       "screenshot", ...(req.fullPage === true ? ["--full-page"] : []), ...(req.format !== undefined ? ["--format", req.format] : [])
     ]; const env = await this.call(args, target); const payload = isRecord(env.data) ? env.data : env;
-    let base64 = str(findField(payload, ["data", "base64", "image", "screenshot"])); if (base64 === undefined) { const path = str(findField(payload, ["path", "file"])); if (path !== undefined) base64 = readFileSync(path).toString("base64"); }
-    if (base64 === undefined) throw new OmniError("internal_error", "agent-browser screenshot returned no image data."); base64 = stripDataUrl(base64);
+    let base64 = str(findField(payload, ["data", "base64", "image", "screenshot"]));
+        if (base64 === undefined) {
+      const path = str(findField(payload, ["path", "file"]));
+      if (path !== undefined) base64 = readFileSync(path).toString("base64");
+    }
+    if (base64 === undefined) throw new OmniError("internal_error", "agent-browser screenshot returned no image data.");
+    base64 = stripDataUrl(base64);
     const detected = imageDimensions(base64); return {
       data: base64, mimeType: str(findField(payload, ["mimeType", "mime"])) ?? mimeForFormat(format), format, width: num(findField(payload, ["width"])) ?? detected.width, height: num(findField(payload, ["height"])) ?? detected.height
     };

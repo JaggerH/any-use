@@ -67,14 +67,20 @@ export class BrowserDriver implements OmniDriver {
   private async detect(): Promise<BrowserUpstreamDetection> {
     if (this.detectionPromise === undefined) {
       this.detectionPromise = (async (): Promise<BrowserUpstreamDetection> => {
-        if (this.opts.detect !== undefined) return this.opts.detect(); const [agentBrowser, chromeDevtoolsMcp] = await Promise.all([this.agent.available(), this.mcp.available()]); return { agentBrowser, chromeDevtoolsMcp };
+        if (this.opts.detect !== undefined) return this.opts.detect();
+        const [agentBrowser, chromeDevtoolsMcp] = await Promise.all([this.agent.available(), this.mcp.available()]);
+        return { agentBrowser, chromeDevtoolsMcp };
       })();
     }
     return this.detectionPromise;
   }
 
   private selectUpstream(detection: BrowserUpstreamDetection): BrowserUpstreamKind {
-    if (this.opts.upstream !== undefined) return this.opts.upstream; if (this.opts.mcpToolCaller !== undefined) return "chrome-devtools-mcp"; if (detection.agentBrowser) return "agent-browser"; if (detection.chromeDevtoolsMcp) return "chrome-devtools-mcp"; return "agent-browser";
+    if (this.opts.upstream !== undefined) return this.opts.upstream;
+    if (this.opts.mcpToolCaller !== undefined) return "chrome-devtools-mcp";
+    if (detection.agentBrowser) return "agent-browser";
+    if (detection.chromeDevtoolsMcp) return "chrome-devtools-mcp";
+    return "agent-browser";
   }
 
   private async requireAdapter(): Promise<AgentBrowserUpstream | ChromeDevtoolsMcpUpstream> {
@@ -88,7 +94,9 @@ export class BrowserDriver implements OmniDriver {
   }
 
   async capabilities(): Promise<BrowserDriverCapabilities> {
-    const detection = await this.detect(); const upstream = this.selectUpstream(detection); const installed = upstream === "agent-browser" ? detection.agentBrowser : detection.chromeDevtoolsMcp;
+    const detection = await this.detect();
+    const upstream = this.selectUpstream(detection);
+    const installed = upstream === "agent-browser" ? detection.agentBrowser : detection.chromeDevtoolsMcp;
     const label = upstream === "agent-browser" ? "Vercel agent-browser CLI" : "Google chrome-devtools-mcp"; return {
       snapshot: installed, act: installed, wait: installed, screenshot: installed, targets: installed, actions: [...ACT_KINDS], permissions: { installed, agentBrowser: detection.agentBrowser, chromeDevtoolsMcp: detection.chromeDevtoolsMcp }, installed, upstream, notes: installed
         ? `Thin official wrapper around ${label}; no self-built CDP/AX engine.`
@@ -110,8 +118,14 @@ export class BrowserDriver implements OmniDriver {
   }
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
-    const browserTarget = this.requireTarget(target); const adapter = await this.requireAdapter(); const { result, nodes } = await adapter.snapshot(browserTarget, opts); const map = new Map<string, string>(); const refNodes = indexInteractiveRefs(nodes);
-    for (const [ref, info] of Object.entries(result.refs)) map.set(ref, info.key ?? refNodes.get(ref)?.key ?? ref.replace(/^@/, "")); this.refMaps.set(this.targetKey(browserTarget), map); return result;
+    const browserTarget = this.requireTarget(target);
+    const adapter = await this.requireAdapter();
+    const { result, nodes } = await adapter.snapshot(browserTarget, opts);
+    const map = new Map<string, string>();
+    const refNodes = indexInteractiveRefs(nodes);
+    for (const [ref, info] of Object.entries(result.refs)) map.set(ref, info.key ?? refNodes.get(ref)?.key ?? ref.replace(/^@/, ""));
+    this.refMaps.set(this.targetKey(browserTarget), map);
+    return result;
   }
 
   private resolveRef(target: BrowserTarget, ref: string): string {
@@ -124,7 +138,9 @@ export class BrowserDriver implements OmniDriver {
   }
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
-    const browserTarget = this.requireTarget(target); const adapter = await this.requireAdapter(); const upstreamRef = req.ref !== undefined ? this.resolveRef(browserTarget, req.ref) : undefined
+    const browserTarget = this.requireTarget(target);
+    const adapter = await this.requireAdapter();
+    const upstreamRef = req.ref !== undefined ? this.resolveRef(browserTarget, req.ref) : undefined
     const result = await adapter.act(browserTarget, req, upstreamRef); assertNoChallengeDeep(result.message, result.data); return result;
   }
 
