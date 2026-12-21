@@ -21,35 +21,35 @@ It deliberately has **no brain, no inbox, no website recipes, and no self-built 
 5. **Declarative waits.** No `sleep` loops; `wait` blocks on tree predicates (`text`, `gone`, `enabled`) with a timeout and a machine-readable `wait_timeout`.
 6. **Safety is in the schema.** `sideEffectDelivered` is attached to every error; `challenge_detected` and `needs_login` are terminal for automation; session leases prevent concurrent agents from trampling the same target.
 7. **Driver parity.** Every surface implements the same `OmniDriver` interface; the `MockDriver` exercises the full contract offline and in CI.
+8. **Thin official upstream wrappers.** Platform drivers never re-implement low-level engines (CDP/AX trees, OS accessibility, uiautomator XML, simctl/WDA). They are thin adapters over official or mainstream upstream engines and only normalize I/O, refs, diffs, envelopes and errors.
 
 ### Non-goals (M1)
 
 - No LLM calls, planning, memory, task inbox, or website-specific recipes inside `omni-use`.
-- No native browser/desktop/mobile driver implementation in M1 (Browser CDP → M2, Desktop A11y + Relay → M3, Android/iOS → M4).
+- No hand-rolled browser/desktop/mobile engines — no custom CDP client, AX tree reimplementation, uiautomator XML parser, simctl driver or WDA client. Drivers are thin wrappers over official/mainstream upstreams (see §2).
 - No Chrome extension, no browser automation framework dependency, no bundled Chromium download.
 - No remote multi-tenant service; `remote:<host>/<target>` is a **protocol-level routing prefix** whose relay transport lands in M3.
 
 ---
 
-## 2. Why No Self-Built Chrome Extension
+## 2. Thin Official Upstream Wrapper Philosophy
 
-Earlier designs embedded a custom MV3 Chrome extension as the browser driver. We removed it.
+omni-use deliberately **does not hand-roll low-level platform engines**. CDP/AX trees, OS accessibility APIs, Android uiautomator XML and iOS `simctl`/WebDriverAgent move quickly upstream; maintaining a partial reimplementation creates permanent drift and high maintenance cost. Every platform driver is therefore a **thin adapter** that normalizes an official/mainstream upstream engine into the six-verb `OmniDriver` contract (`@eN` refs, incremental `treeDiff`, envelopes and the 16-code error taxonomy).
 
-| Problem with a custom extension | Native DevToolsActivePort + `--autoConnect` |
-| --- | --- |
-| Requires each user to install the extension and accept broad host permissions | Nothing to install; the user's existing Chrome/Edge is used |
-| Web Store / Edge Add-ons review latency, update lag, policy risk | Ships with the browser itself |
-| Extension service-worker suspension breaks long-lived CDP bridges | Browser-native DevTools endpoint stays available while the browser runs |
-| Separate extension profile/auth context; logged-in sites do not carry over | Attaches to the user's real profile and logged-in session |
-| Extension ↔ native-host messaging adds a second attack surface and version skew | Local, loopback-only DevTools WebSocket (`DevToolsActivePort`) |
+| Surface | Official/mainstream upstream(s) | Thin wrapper responsibilities |
+| --- | --- | --- |
+| Browser | **Vercel `agent-browser` CLI** (default) · **Google `chrome-devtools-mcp`** (optional) | Shell out to `agent-browser --json` (`open`, `snapshot -i`, `click`, `fill`, `type`, `press`, `scroll`, `wait`, `screenshot`, `tab list`) passing `--auto-connect` or `--cdp <url>` and `--session <id>`, or bridge `chrome-devtools-mcp` MCP tools (`list_pages`, `select_page`, `new_page`, `navigate_page`, `take_snapshot`, `click`, `fill`, `press_key`, `wait_for`, `take_screenshot`) over MCP stdio. |
+| Desktop | **`agent-desktop`** · **`open-computer-use`** · **`orca computer`** | Delegate window/app discovery, accessibility snapshots and input to the selected upstream; normalize into the same driver contract (M3). |
+| Android + iOS | **`@mobilenext/mobile-mcp`** | Run `npx -y @mobilenext/mobile-mcp@latest` over MCP stdio and map `mobile_list_available_devices`, `mobile_get_accessibility_snapshot` / `mobile_list_elements_on_screen`, `mobile_click`, `mobile_type_keys`, `mobile_fill_text`, `mobile_swipe`, `mobile_press_button`, `mobile_open_url`, `mobile_launch_app`, `mobile_take_screenshot` into `driver-android` and `driver-ios`. |
 
-### M2 browser driver strategy (designed now, implemented in M2)
+Rules for every driver package:
 
-- **Chrome 144+ / Edge** expose a DevTools endpoint and write `DevToolsActivePort` (port + browser WebSocket path) in the user data directory. The M2 driver reads that file, discovers the browser WebSocket, and connects directly via CDP. `--autoConnect` (Chrome 144+ / Edge) allows attaching to the running browser with its existing profile.
-- Discovery order: explicit endpoint override → `DevToolsActivePort` auto-connect to the running browser → managed launch with a dedicated `--user-data-dir` and `--remote-debugging-port=0` when no browser is running and launching is permitted.
-- `browser:chrome` / `browser:edge` resolve to the active tab; `browser:chrome:<tabId>` / `browser:edge:<tabId>` resolve to a CDP page target. Tab ids come from `targets`.
-- `capabilities()` reports which mode is active (`attached` vs `launched`) and declares permissions/capabilities; agents can self-check before acting.
-- No extension means no Web Store dependency and no page-injected bridge; the only requirement is local browser debugging access, which is a user-controlled browser setting.
+- **No self-built engine.** Do not ship a custom CDP client, AX tree adapter, XML dump parser, `simctl` wrapper or WDA session manager. If an upstream tool is missing, report `installed: false` and give copy-paste setup commands instead of falling back to a partial engine.
+- **Map, don't reimplement.** Wrappers only translate upstream JSON/text payloads into `@omni-use/core` types (`DriverTargetInfo`, `SnapshotBuildResult`, `ActResult`, `WaitResult`, `ScreenshotResult`, `OmniError`). Snapshot trees are rendered through the core `buildSnapshot` so `@eN` refs, query filtering and incremental `treeDiff` stay uniform.
+- **Injectable I/O for offline tests.** Command and MCP boundaries are injectable (`ExecCommandFn` defaulting to `execFile`, `McpToolCaller` usable with MCP `InMemoryTransport`). All tests are pure mocks/fake local subprocesses or in-memory MCP servers — zero real browsers, phones or network.
+- **Honest capability probing.** `capabilities()` auto-detects local `agent-browser` and `chrome-devtools-mcp` (or `@mobilenext/mobile-mcp` for mobile), reporting `installed: true/false`, the selected upstream, permissions and official install commands (`npm i -g agent-browser`, `npx -y chrome-devtools-mcp@latest --autoConnect`, `npx -y @mobilenext/mobile-mcp@latest`). Browser notes also point at `chrome://inspect/#remote-debugging`.
+- **No challenge bypass.** Upstream `challenge_detected` / human-verification pages are passed through as non-retryable `challenge_detected` errors with `sideEffectDelivered: "no"`.
+- **No custom Chrome extension.** `--auto-connect` / `--autoConnect` attaches to the user's running Chrome/Edge profile; there is nothing to install from a web store.
 
 ---
 
@@ -374,7 +374,7 @@ Three layers, strictly one-directional dependencies:
 ┌───────────────────────────────┴───────────────────────────────┐
 │ Layer A — Protocol kernel + drivers (packages/core)           │
 │  Target URI · Envelope · Errors · Tree/treeDiff · Session     │
-│  Router · OmniDriver · MockDriver · (M2-M4 native drivers)    │
+│  Router · OmniDriver · MockDriver · thin upstream driver wrappers    │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -392,16 +392,19 @@ Three layers, strictly one-directional dependencies:
 - **No credential handling**: `needs_login` also instructs asking the user. Typing text into fields is explicit via `act type/fill`.
 - **Concurrency safety**: session leases with TTL prevent two agents from driving the same target concurrently.
 - **Least surprise**: destructive actions require user confirmation per `SKILL.md`; errors expose `sideEffectDelivered` so retries are safe.
-- **No extension / no remote code**: the browser path is the browser's own local DevTools endpoint; M1 ships only the in-memory/file-backed MockDriver.
+- **No extension / no remote code**: the browser path delegates to official `agent-browser` / `chrome-devtools-mcp` attaching through the browser's local DevTools endpoint; no self-built engine or extension is shipped.
 
 ---
 
 ## 11. Package Layout
 
 ```
-packages/core   @omni-use/core   target, errors, envelope, tree, session, driver, router, mock-driver
-packages/mcp    @omni-use/mcp    createOmniMcpServer, startStdioServer, Streamable HTTP server
-packages/cli    omni-use         bin, CLI commands, SKILL.md bundling, skills install
+packages/core           @omni-use/core    target, errors, envelope, tree, session, driver, router, mock-driver
+packages/mcp            @omni-use/mcp     createOmniMcpServer, startStdioServer, Streamable HTTP server
+packages/cli            omni-use          bin, CLI commands, SKILL.md bundling, skills install
+packages/driver-browser @omni-use/driver-browser  thin wrapper over agent-browser CLI / chrome-devtools-mcp
+packages/driver-android @omni-use/driver-android  thin wrapper over @mobilenext/mobile-mcp (Android filtered)
+packages/driver-ios     @omni-use/driver-ios      thin wrapper over @mobilenext/mobile-mcp (iOS filtered)
 SKILL.md                         Agent playbook (bundled into packages/cli/dist/SKILL.md)
 docs/design/architecture.md      This document
 docs/plans/phase1-mvp.md         M1 → M4 TDD plan
@@ -418,7 +421,7 @@ docs/plans/phase1-mvp.md         M1 → M4 TDD plan
 
 ## 12. Known M1 Limitations
 
-- No native drivers yet: `targets` without `--mock` returns an empty list; target verbs return `unsupported_capability`.
+- The CLI/MCP router in this slice still wires only the offline `MockDriver`; the thin official-upstream driver packages (`@omni-use/driver-browser`, `@omni-use/driver-android`, `@omni-use/driver-ios`) are implemented and tested, ready for router registration.
 - `remote:` targets are parsed and routed to the local mock only; the network relay is M3.
 - Screenshot bytes from the mock are a 1×1 PNG placeholder for all formats.
 - `treeDiff` state is keyed by canonical target + filter tuple; changing filters intentionally resets the delta baseline (first call with new filters returns a full tree unless previous state is supplied).

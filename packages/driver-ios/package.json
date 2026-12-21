@@ -1,7 +1,7 @@
 {
   "name": "@omni-use/driver-ios",
   "version": "0.1.0",
-  "description": "iOS OmniDriver for omni-use built on xcrun simctl and pluggable WebDriverAgent HTTP (zero external dependencies).",
+  "description": "Thin official-upstream iOS driver for omni-use: wraps @mobilenext/mobile-mcp.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,6 +19,7 @@
     "node": ">=20"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@omni-use/core": "workspace:*"
   },
   "scripts": {
