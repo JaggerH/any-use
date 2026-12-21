@@ -329,11 +329,97 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
 });
 
 describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => {
+  const CDT_V117_TOOL_SCHEMAS: Record<
+    string,
+    { required: string[]; allowed: Set<string> }
+  > = {
+    list_pages: { required: [], allowed: new Set() },
+    select_page: { required: ["pageId"], allowed: new Set(["pageId", "bringToFront"]) },
+    take_snapshot: { required: ["pageId"], allowed: new Set(["pageId", "verbose", "filePath"]) },
+    click: {
+      required: ["pageId", "uid"],
+      allowed: new Set(["pageId", "uid", "dblClick", "includeSnapshot"])
+    },
+    fill: {
+      required: ["pageId", "uid", "value"],
+      allowed: new Set(["pageId", "uid", "value", "includeSnapshot"])
+    },
+    hover: {
+      required: ["pageId", "uid"],
+      allowed: new Set(["pageId", "uid", "includeSnapshot"])
+    },
+    press_key: {
+      required: ["pageId", "key"],
+      allowed: new Set(["pageId", "key", "includeSnapshot"])
+    },
+    navigate_page: {
+      required: ["pageId"],
+      allowed: new Set([
+        "pageId",
+        "type",
+        "url",
+        "ignoreCache",
+        "handleBeforeUnload",
+        "initScript",
+        "timeout"
+      ])
+    },
+    wait_for: {
+      required: ["pageId", "text"],
+      allowed: new Set(["pageId", "text", "timeout", "visible"])
+    },
+    take_screenshot: {
+      required: ["pageId"],
+      allowed: new Set([
+        "pageId",
+        "format",
+        "quality",
+        "uid",
+        "fullPage",
+        "omitBackground",
+        "filePath"
+      ])
+    },
+    new_page: {
+      required: ["url"],
+      allowed: new Set(["url", "background", "isolatedContext", "timeout"])
+    }
+  };
+
+  function assertCdtContract(name: string, args: Record<string, unknown>): void {
+    const schema = CDT_V117_TOOL_SCHEMAS[name];
+    expect(schema, `unexpected chrome-devtools-mcp tool ${name}`).toBeDefined();
+    if (schema === undefined) return;
+    for (const key of Object.keys(args)) {
+      expect(schema.allowed.has(key), `unexpected argument ${key} for ${name}`).toBe(true);
+    }
+    for (const key of schema.required) {
+      expect(args[key], `${name} requires ${key}`).not.toBeUndefined();
+    }
+    if (schema.allowed.has("pageId") && args.pageId !== undefined) {
+      expect(Number.isInteger(args.pageId)).toBe(true);
+      expect(typeof args.pageId).toBe("number");
+    }
+    if (name === "wait_for") {
+      expect(Array.isArray(args.text)).toBe(true);
+      expect((args.text as unknown[]).length).toBeGreaterThan(0);
+      expect((args.text as unknown[]).every((item) => typeof item === "string")).toBe(true);
+    }
+    if (name === "click") {
+      expect(args).not.toHaveProperty("button");
+      expect(args).not.toHaveProperty("pageIdx");
+    }
+    if (name === "navigate_page" && args.url !== undefined) {
+      expect(args.type).toBe("url");
+    }
+  }
+
   function makeCaller(
     handler: (name: string, args: Record<string, unknown>) => unknown
   ): { caller: McpToolCaller; calls: Array<{ name: string; args: Record<string, unknown> }> } {
     const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
     const caller: McpToolCaller = async (name, args = {}) => {
+      assertCdtContract(name, args);
       calls.push({ name, args });
       const out = handler(name, args);
       if (typeof out === "object" && out !== null && ("content" in out || "isError" in out)) {
@@ -344,14 +430,19 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     return { caller, calls };
   }
 
-  it("bridges list_pages/select_page/take_snapshot/click/fill/press_key/wait_for/take_screenshot", async () => {
+  it("passes numeric pageId on every page-scoped tool and strict v1.17.0 arguments", async () => {
     const { caller, calls } = makeCaller((name) => {
       switch (name) {
         case "list_pages":
-          return [
-            { id: "page-1", title: "Home", url: "https://example.com", selected: true },
-            { id: "page-2", title: "Docs", url: "https://example.com/docs" }
-          ];
+          return {
+            content: [{ type: "text", text: "## Pages\n1: Home (https://example.com) [selected]\n2: Docs (https://example.com/docs)" }],
+            structuredContent: {
+              pages: [
+                { id: 1, title: "Home", url: "https://example.com", selected: true },
+                { id: 2, title: "Docs", url: "https://example.com/docs", selected: false }
+              ]
+            }
+          };
         case "select_page":
           return { selected: true };
         case "take_snapshot":
@@ -367,18 +458,27 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     expect(caps).toMatchObject({ installed: true, upstream: "chrome-devtools-mcp" });
 
     const targets = await driver.targets();
-    expect(targets.map((item) => item.target)).toEqual(["browser:chrome:page-1", "browser:chrome:page-2"]);
-    expect(targets[0]).toMatchObject({ title: "Home", url: "https://example.com", active: true });
+    expect(targets.map((item) => item.target)).toEqual(["browser:chrome:1", "browser:chrome:2"]);
+    expect(targets[0]).toMatchObject({
+      title: "Home",
+      url: "https://example.com",
+      active: true,
+      meta: { pageId: 1, upstream: "chrome-devtools-mcp" }
+    });
+    expect(targets[1]).toMatchObject({ meta: { pageId: 2, upstream: "chrome-devtools-mcp" } });
 
-    const target = parseTarget("browser:chrome:page-1");
+    const target = parseTarget("browser:chrome:2");
     const snap = await driver.snapshot(target, {});
-    expect(calls.some((call) => call.name === "select_page" && call.args.pageIdx === 0)).toBe(true);
+    expect(calls.some((call) => call.name === "select_page" && call.args.pageId === 2)).toBe(true);
+    expect(calls.find((call) => call.name === "select_page")?.args).toEqual({ pageId: 2 });
+    expect(calls.find((call) => call.name === "take_snapshot")?.args).toEqual({ pageId: 2 });
     expect(snap.text).toContain('- button "Buy" [ref=@e1]');
     expect(snap.refs["@e1"]?.key).toBe("1_1");
 
     await driver.act(target, { kind: "click", ref: "@e1" });
     await driver.act(target, { kind: "fill", ref: "@e2", text: "a@b.c" });
     await driver.act(target, { kind: "type", ref: "@e2", text: "more" });
+    await driver.act(target, { kind: "hover", ref: "@e1" });
     await driver.act(target, { kind: "press", key: "Enter" });
     await driver.act(target, { kind: "scroll", direction: "down" });
     await driver.act(target, { kind: "navigate", url: "https://example.com/next" });
@@ -386,22 +486,61 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     await driver.act(target, { kind: "open", url: "https://example.com/new" });
 
     const byName = (name: string) => calls.filter((call) => call.name === name);
-    expect(byName("click")[0]?.args).toEqual({ uid: "1_1" });
-    expect(byName("fill")[0]?.args).toEqual({ uid: "1_2", value: "a@b.c" });
-    expect(byName("fill")[1]?.args).toEqual({ uid: "1_2", value: "more" });
-    expect(byName("press_key")[0]?.args).toEqual({ key: "Enter" });
-    expect(byName("press_key")[1]?.args).toEqual({ key: "PageDown" });
-    expect(byName("navigate_page")[0]?.args).toEqual({ url: "https://example.com/next" });
-    expect(byName("new_page")[0]?.args).toEqual({ url: "https://example.com/new" });
+    expect(byName("click").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1" }]);
+    expect(byName("fill").map((call) => call.args)).toEqual([
+      { pageId: 2, uid: "1_2", value: "a@b.c" },
+      { pageId: 2, uid: "1_2", value: "more" }
+    ]);
+    expect(byName("hover").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1" }]);
+    expect(byName("press_key").map((call) => call.args)).toEqual([
+      { pageId: 2, key: "Enter" },
+      { pageId: 2, key: "PageDown" }
+    ]);
+    expect(byName("navigate_page").map((call) => call.args)).toEqual([
+      { pageId: 2, type: "url", url: "https://example.com/next" },
+      { pageId: 2, type: "url", url: "https://example.com/goto" }
+    ]);
+    expect(byName("new_page").map((call) => call.args)).toEqual([
+      { url: "https://example.com/new" }
+    ]);
 
     const wait = await driver.wait(target, { text: "Done", timeoutMs: 900 });
     expect(wait).toMatchObject({ satisfied: true, matched: { text: "Done" } });
-    expect(byName("wait_for")[0]?.args).toEqual({ text: "Done", timeout: 900 });
+    expect(byName("wait_for")[0]?.args).toEqual({
+      pageId: 2,
+      text: ["Done"],
+      timeout: 900
+    });
+
+    const waitNoTimeout = await driver.wait(target, { text: "Done" });
+    expect(waitNoTimeout.satisfied).toBe(true);
+    expect(byName("wait_for")[1]?.args).toEqual({ pageId: 2, text: ["Done"] });
 
     const shot = await driver.screenshot(target, { fullPage: true });
-    expect(shot).toMatchObject({ data: TINY_PNG_BASE64, mimeType: "image/png", format: "png", width: 1, height: 1 });
-    expect(byName("take_screenshot")[0]?.args).toEqual({ format: "png", fullPage: true });
-    await expect(driver.act(target, { kind: "hover", ref: "@e1" })).rejects.toMatchObject({
+    expect(shot).toMatchObject({
+      data: TINY_PNG_BASE64,
+      mimeType: "image/png",
+      format: "png",
+      width: 1,
+      height: 1
+    });
+    expect(byName("take_screenshot")[0]?.args).toEqual({
+      pageId: 2,
+      format: "png",
+      fullPage: true
+    });
+
+    const clickCallsBefore = byName("click").length;
+    await expect(
+      driver.act(target, { kind: "right-click", ref: "@e1" })
+    ).rejects.toMatchObject({
+      code: "unsupported_capability",
+      hint: expect.stringContaining("OMNI_USE_BROWSER_ENGINE=agent-browser")
+    });
+    expect(byName("click").length).toBe(clickCallsBefore);
+    expect(calls.some((call) => call.name === "click" && "button" in call.args)).toBe(false);
+
+    await expect(driver.act(target, { kind: "focus", ref: "@e1" })).rejects.toMatchObject({
       code: "unsupported_capability"
     });
     await expect(driver.act(target, { kind: "scroll", direction: "left" })).rejects.toMatchObject({
@@ -409,19 +548,62 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     });
     await driver.close();
   });
+  it("parses text-only list_pages output and defaults to the selected or first pageId", async () => {
+    const { caller, calls } = makeCaller((name) => {
+      if (name === "list_pages") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "## Pages\n7: Home (https://example.com) [selected]\n9: Docs (https://example.com/docs)"
+            }
+          ]
+        };
+      }
+      if (name === "take_snapshot") return 'uid=1_0 RootWebArea "Home"';
+      return {};
+    });
+    const driver = new BrowserDriver({ mcpToolCaller: caller });
+    const targets = await driver.targets();
+    expect(targets.map((item) => item.target)).toEqual(["browser:chrome:7", "browser:chrome:9"]);
+    expect(targets[0]).toMatchObject({
+      title: "Home",
+      url: "https://example.com",
+      active: true,
+      meta: { pageId: 7 }
+    });
+
+    // Target with no tabId defaults to the selected page's real numeric pageId.
+    await driver.snapshot(parseTarget("browser:chrome"), {});
+    expect(calls.some((call) => call.name === "select_page")).toBe(false);
+    expect(calls.find((call) => call.name === "take_snapshot")?.args).toEqual({ pageId: 7 });
+
+    await driver.snapshot(parseTarget("browser:chrome:9"), {});
+    expect(calls.filter((call) => call.name === "select_page").at(-1)?.args).toEqual({ pageId: 9 });
+    expect(calls.filter((call) => call.name === "take_snapshot").at(-1)?.args).toEqual({ pageId: 9 });
+
+    await expect(driver.snapshot(parseTarget("browser:chrome:999"), {})).rejects.toMatchObject({
+      code: "not_found"
+    });
+  });
 
   it("maps MCP tool errors and challenge responses to omni errors", async () => {
-    const snapshotError = makeCaller((name) => {
-      if (name === "list_pages") return [{ id: "p1", title: "Home", url: "https://example.com" }];
+    const snapshotError = makeCaller((name, args) => {
+      if (name === "list_pages") return [{ id: 1, title: "Home", url: "https://example.com" }];
       if (name === "select_page") return { ok: true };
-      if (name === "take_snapshot") return { content: [{ type: "text", text: "Error: element not found" }], isError: true };
+      if (name === "take_snapshot") {
+        expect(args).toEqual({ pageId: 1 });
+        return { content: [{ type: "text", text: "Error: element not found" }], isError: true };
+      }
       return {};
     });
     const failing = new BrowserDriver({ mcpToolCaller: snapshotError.caller });
-    await expect(failing.snapshot(parseTarget("browser:chrome:p1"), {})).rejects.toMatchObject({ code: "not_found" });
+    await expect(failing.snapshot(parseTarget("browser:chrome:1"), {})).rejects.toMatchObject({
+      code: "not_found"
+    });
 
     const challenge = makeCaller((name) => {
-      if (name === "list_pages") return [{ id: "p1", title: "Home", url: "https://example.com" }];
+      if (name === "list_pages") return [{ id: 1, title: "Home", url: "https://example.com" }];
       if (name === "select_page") return { ok: true };
       if (name === "take_snapshot") return 'uid=1_0 RootWebArea "Shop"\n  uid=1_1 button "Buy"';
       if (name === "click") {
@@ -430,7 +612,7 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
       return {};
     });
     const driver = new BrowserDriver({ mcpToolCaller: challenge.caller });
-    const target = parseTarget("browser:chrome:p1");
+    const target = parseTarget("browser:chrome:1");
     await driver.snapshot(target, {});
     await expect(driver.act(target, { kind: "click", ref: "@e1" })).rejects.toMatchObject({
       code: "challenge_detected"
@@ -438,7 +620,7 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
   });
 
   it("works end-to-end over a real MCP Client + InMemoryTransport", async () => {
-    const server = new Server({ name: "fake-chrome-devtools-mcp", version: "1.0.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: "fake-chrome-devtools-mcp", version: "1.17.0" }, { capabilities: { tools: {} } });
     server.setRequestHandler(ListToolsRequestSchema, async () => ({
       tools: [
         { name: "list_pages", inputSchema: { type: "object" as const, properties: {} } },
@@ -448,9 +630,22 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const name = request.params.name;
       if (name === "list_pages") {
-        return { content: [{ type: "text", text: JSON.stringify([{ id: "p1", title: "Transport", url: "https://example.com" }]) }] };
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify([
+                { id: 1, title: "Transport", url: "https://example.com", selected: true }
+              ])
+            }
+          ]
+        };
       }
       if (name === "take_snapshot") {
+        const pageId = (request.params.arguments as { pageId?: unknown } | undefined)?.pageId;
+        if (typeof pageId !== "number") {
+          return { content: [{ type: "text", text: "Input validation error: pageId required" }], isError: true };
+        }
         return { content: [{ type: "text", text: 'uid=2_0 RootWebArea "Transport"\n  uid=2_1 link "Docs"' }] };
       }
       return { content: [{ type: "text", text: "{}" }] };
@@ -464,8 +659,8 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
         (await client.callTool({ name, arguments: args ?? {} })) as unknown as McpToolResult;
       const driver = new BrowserDriver({ mcpToolCaller: caller });
       const targets = await driver.targets();
-      expect(targets.map((item) => item.target)).toEqual(["browser:chrome:p1"]);
-      const snapshot = await driver.snapshot(parseTarget("browser:chrome:p1"), {});
+      expect(targets.map((item) => item.target)).toEqual(["browser:chrome:1"]);
+      const snapshot = await driver.snapshot(parseTarget("browser:chrome:1"), {});
       expect(snapshot.text).toContain('- link "Docs" [ref=@e1]');
       expect(snapshot.refs["@e1"]?.key).toBe("2_1");
     } finally {

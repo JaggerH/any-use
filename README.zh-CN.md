@@ -32,7 +32,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 | 端 | 官方/主流上游引擎 | omni-use 驱动 | 前置安装 / 开启命令 |
 | --- | --- | --- | --- |
 | Browser | Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`）· Google `chrome-devtools-mcp`（`npx -y chrome-devtools-mcp@latest --autoConnect`） | `@omni-use/driver-browser` | `npm i -g agent-browser`，然后在 `chrome://inspect/#remote-debugging` 开启远程调试（或传 `--cdp-url`）；备选 `npx -y chrome-devtools-mcp@latest --autoConnect` |
-| Desktop | `agent-desktop` · `open-computer-use`（`ocu`）· `orca computer` | `@omni-use/driver-desktop` | 安装任一：`npm i -g agent-desktop`、`pip install open-computer-use` 或已安装 `orca computer` 的 Orca；授予辅助功能 + 屏幕录制权限 |
+| Desktop | `agent-desktop` · `open-computer-use`（`ocu`）· `orca computer` | `@omni-use/driver-desktop` | 安装任一：`npm i -g agent-desktop`、`npm i -g open-computer-use`（通过 `open-computer-use mcp` / `ocu mcp` 提供 stdio MCP）或已安装 `orca computer` 的 Orca；授予辅助功能 + 屏幕录制权限 |
 | Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | `npx -y @mobilenext/mobile-mcp@latest`；安装 Android platform-tools（`adb`），并启动已开 USB 调试的模拟器/真机 |
 | iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | `npx -y @mobilenext/mobile-mcp@latest`；安装 Xcode，并启动 iOS 模拟器或连接已配对设备 |
 
