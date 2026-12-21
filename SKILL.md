@@ -34,7 +34,7 @@ targets  →  snapshot  →  act  →  wait  →  snapshot
 | Surface | Official upstream engine(s) | Install / enable command |
 | --- | --- | --- |
 | Browser | Vercel `agent-browser` CLI (default) · Google `chrome-devtools-mcp` | `npm i -g agent-browser`, then enable `chrome://inspect/#remote-debugging` (or pass `--cdp-url`); alternate: `npx -y chrome-devtools-mcp@latest --autoConnect` |
-| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | Install one: `npm i -g agent-desktop`, `pip install open-computer-use`, or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
+| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | Install one: `npm i -g agent-desktop`, `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`), or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
 | Android | `@mobilenext/mobile-mcp` | `npx -y @mobilenext/mobile-mcp@latest`; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
 | iOS | `@mobilenext/mobile-mcp` | `npx -y @mobilenext/mobile-mcp@latest`; install Xcode and boot an iOS Simulator or connect a paired device |
 

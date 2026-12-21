@@ -51,7 +51,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 | Surface | Official/mainstream upstream(s) | omni-use driver | Preinstall / enable |
 | --- | --- | --- | --- |
 | Browser | Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`) · Google `chrome-devtools-mcp` (`npx -y chrome-devtools-mcp@latest --autoConnect`) | `@omni-use/driver-browser` | `npm i -g agent-browser`, then enable `chrome://inspect/#remote-debugging` (or pass `--cdp-url` / `--cdp <url>`) |
-| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | `@omni-use/driver-desktop` | Install one: `npm i -g agent-desktop`, `pip install open-computer-use`, or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
+| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | `@omni-use/driver-desktop` | Install one: `npm i -g agent-desktop`, `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`), or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
 | Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | `npx -y @mobilenext/mobile-mcp@latest`; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
 | iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | `npx -y @mobilenext/mobile-mcp@latest`; install Xcode and boot an iOS Simulator or connect a paired device |
 
