@@ -10,8 +10,13 @@ export function isSkillAgent(value: string): value is SkillAgent { return (SKILL
 /** Locate the bundled SKILL.md (dist/SKILL.md after build, or repository root during dev). */
 export function findSkillFile(): string {
   const here = dirname(fileURLToPath(import.meta.url));
-    const candidates = 
-    [join(here, "SKILL.md"), join(here, "..", "SKILL.md"), join(here, "..", "..", "SKILL.md"), join(here, "..", "..", "..", "SKILL.md"), join(here, "..", "..", "..", "..", "SKILL.md")];
+    const candidates = [
+    join(here, "SKILL.md"),
+    join(here, "..", "SKILL.md"),
+    join(here, "..", "..", "SKILL.md"),
+    join(here, "..", "..", "..", "SKILL.md"),
+    join(here, "..", "..", "..", "..", "SKILL.md")
+  ];
   for (const candidate of candidates) if (existsSync(candidate)) return candidate;
   throw new OmniError("internal_error", "Bundled SKILL.md was not found.", { hint: "Run `pnpm build` (which copies SKILL.md into the CLI dist) or reinstall the omni-use package." });
 }
