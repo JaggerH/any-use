@@ -1,0 +1,91 @@
+---
+name: omni-use
+description: Drive Browser, Desktop, Android and iOS through one minimal CLI or 6-tool MCP server. Use whenever a task needs to inspect or interact with a GUI: targets → snapshot → act → wait, with @eN refs and structured JSON envelopes.
+---
+
+# omni-use — Agent Playbook
+
+One execution surface for **Browser**, **Desktop**, **Android** and **iOS**. No recipes, no inbox, no brain: discover a target, snapshot its accessibility tree, act via `@eN` refs, and wait declaratively.
+
+## Core loop
+
+```
+targets  →  snapshot  →  act  →  wait  →  snapshot
+```
+
+1. **Discover**: `omni-use targets --json` (or MCP `omni_targets`) lists targets and capabilities.
+2. **Observe**: `omni-use snapshot <target> --json` (MCP `omni_snapshot`). Interactive elements get deterministic short refs `@e1`, `@e2`, …
+3. **Act**: `omni-use act <target> click --ref @e2 --json` (MCP `omni_act`). One atomic action per call.
+4. **Wait**: `omni-use wait <target> --text "Order placed" --timeout 5000 --json` (MCP `omni_wait`). Never poll with `sleep`.
+5. **Re-observe**: take a fresh `snapshot`. Refs can change after navigation or tree changes; a stale ref returns `stale_ref` — snapshot again instead of guessing.
+
+## Target URIs
+
+| Surface | Examples |
+| --- | --- |
+| Browser | `browser:chrome`, `browser:chrome:<tabId>`, `browser:edge`, `browser:edge:<tabId>` |
+| Desktop | `desktop:app/Notes`, `desktop:window/101` |
+| Android | `android:<serial>` |
+| iOS | `ios:sim/<udid>`, `ios:device/<udid>` |
+| Remote relay | `remote:<host>/<innerTarget>` (e.g. `remote:cortana/browser:chrome:123`) |
+
+## CLI cheat sheet
+
+```bash
+omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json]
+omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--full-tree] [--json]
+omni-use act <target> <kind> --ref @e1 [--text "..."] [--url "..."] [--key Enter] [--direction down] [--foreground] [--json]
+omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
+omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
+omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
+omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
+omni-use skills print
+omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
+```
+
+Add `--mock` to any target command for the offline demo driver (no browser or desktop needed).
+
+Action kinds: `click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`.
+
+## MCP tools (exactly six)
+
+`omni_targets`, `omni_snapshot`, `omni_act`, `omni_wait`, `omni_screenshot`, `omni_session`.
+
+Every tool accepts the same parameters as its CLI counterpart and returns a JSON text envelope:
+
+```json
+{ "ok": true, "target": "browser:chrome:1", "data": { "...": "..." }, "snapshot": { "text": "...", "treeDiff": false, "refs": { "@e1": { "role": "button", "name": "Submit order" } }, "nodeCount": 14, "truncated": false } }
+{ "ok": false, "target": "browser:chrome:1", "error": { "code": "covered", "message": "...", "retryable": false, "sideEffectDelivered": "no", "hint": "..." } }
+```
+
+## Reading snapshots
+
+- Lines are `- role "name" [value=...] [focused] [disabled] [ref=@eN]`, indented by depth.
+- After the first snapshot, unchanged trees return `"No change in accessibility tree"` with `treeDiff: true`. Changed lines are prefixed `~`, removed ranges `-`. Added/reparented nodes fall back to the full tree (`treeDiff: false`) — always check `treeDiff` before assuming the text is the whole tree.
+- Use `--query <text>` (case-insensitive, keeps ancestors) or `-i/--interactive` to keep context small. Use `--full-tree` to force a full snapshot.
+- Truncation shows `... N more not shown (snapshot limit)`; narrow with `--query` instead of raising limits blindly.
+
+## Hard rules
+
+- **Never use `sleep` or fixed delays.** Use `wait --text`, `wait --gone`, or `wait --enabled`; if it times out (`wait_timeout`), take a fresh snapshot and reassess.
+- **Never try to bypass login walls, CAPTCHAs, or human verification.** On `needs_login`, ask the user to sign in. On `challenge_detected`, stop and ask the user to complete the verification manually. Do not retry or script around it.
+- **Check `sideEffectDelivered` before retrying any failed act.** `yes` = the effect definitely landed; `maybe` = re-snapshot to verify before retrying; `no` = safe to retry after fixing the cause.
+- **Handle error codes, don't guess:** `invalid_argument`, `not_found`, `stale_ref`, `covered`, `disabled`, `outside_viewport`, `background_unavailable`, `permission_denied`, `needs_login`, `challenge_detected`, `unsupported_capability`, `wait_timeout`, `verification_failed`, `target_offline`, `session_conflict`, `internal_error`.
+- **One agent per target.** When several agents share targets, `session acquire` a lease (or MCP `omni_session`) and pass its `sessionId` to `snapshot`/`act`/`wait`/`screenshot`; release it when done. A `session_conflict` means another session owns the target.
+- **Destructive actions** (buy, delete, send, publish, transfer) require explicit confirmation from the user unless they already asked for that exact action.
+- Prefer `--json` in scripts and parse the envelope; CLI exit code is `0` for `ok: true`, `1` for errors.
+
+## Offline demo
+
+```bash
+omni-use targets --mock --json
+omni-use snapshot browser:chrome:1 --mock -i --json   # cookie banner covers Submit order
+omni-use act browser:chrome:1 click --ref @e1 --mock --json   # dismiss "Accept cookies"
+omni-use snapshot browser:chrome:1 --mock --json
+```
+
+## Configure
+
+- **CLI + Skill**: `omni-use skills install --agent claude|codex|orca|generic` (or `--dir <path>`).
+- **MCP (stdio)**: command `npx -y omni-use mcp` (or `omni-use mcp --mock` for offline demos).
+- **MCP (Streamable HTTP)**: `omni-use mcp --transport http --host 127.0.0.1 --port 8765`, endpoint `http://127.0.0.1:8765/mcp`.

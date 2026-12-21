@@ -1,0 +1,442 @@
+import { randomUUID } from "node:crypto";
+import http from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import type { OmniEnvelope, OmniRouter } from "@omni-use/core";
+
+/** The strictly limited set of six MCP tools exposed by omni-use. */
+export const OMNI_MCP_TOOL_NAMES = [
+  "omni_targets",
+  "omni_snapshot",
+  "omni_act",
+  "omni_wait",
+  "omni_screenshot",
+  "omni_session"
+] as const;
+
+export type OmniMcpToolName = (typeof OMNI_MCP_TOOL_NAMES)[number];
+
+export const MCP_SERVER_NAME = "omni-use";
+export const MCP_SERVER_VERSION = "0.1.0";
+export const DEFAULT_HTTP_HOST = "127.0.0.1";
+export const DEFAULT_HTTP_PORT = 8765;
+export const DEFAULT_HTTP_PATH = "/mcp";
+export const HTTP_KEEP_ALIVE_TIMEOUT_MS = 120_000;
+export const HTTP_HEADERS_TIMEOUT_MS = 125_000;
+
+export interface CreateOmniMcpServerOptions {
+  name?: string;
+  version?: string;
+}
+
+export interface OmniMcpTextContent {
+  type: "text";
+  text: string;
+}
+
+export interface OmniMcpToolResult {
+  [key: string]: unknown;
+  content: OmniMcpTextContent[];
+  isError?: boolean;
+}
+
+/** Serialize an OmniEnvelope as MCP tool content (and flag failures with isError). */
+export function envelopeToToolResult(envelope: OmniEnvelope<unknown>): OmniMcpToolResult {
+  const result: OmniMcpToolResult = {
+    content: [{ type: "text", text: JSON.stringify(envelope) }]
+  };
+  if (!envelope.ok) result.isError = true;
+  return result;
+}
+
+/**
+ * Create the omni-use MCP server with exactly six tools:
+ * omni_targets, omni_snapshot, omni_act, omni_wait, omni_screenshot, omni_session.
+ */
+export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpServerOptions = {}): McpServer {
+  const server = new McpServer({
+    name: options.name ?? MCP_SERVER_NAME,
+    version: options.version ?? MCP_SERVER_VERSION
+  });
+
+  server.registerTool(
+    "omni_targets",
+    {
+      title: "List controllable targets",
+      description:
+        "List targets across Browser, Desktop, Android and iOS (optionally filtered by surface). Returns Target URIs plus a driver capability/permission self-check. Call this first.",
+      inputSchema: {
+        surface: z.enum(["browser", "desktop", "android", "ios"]).optional().describe("Filter targets to one surface"),
+        includeCapabilities: z
+          .boolean()
+          .optional()
+          .describe("Include driver capabilities and declared permissions for each surface/target")
+      }
+    },
+    async (args) => {
+      const envelope = await router.targets({
+        surface: args.surface,
+        includeCapabilities: args.includeCapabilities
+      });
+      return envelopeToToolResult(envelope);
+    }
+  );
+
+  server.registerTool(
+    "omni_snapshot",
+    {
+      title: "Snapshot an accessibility tree",
+      description:
+        "Return the accessibility tree of a Target as compact text with @eN refs for interactive elements. Supports interactive-only filtering, case-insensitive query filtering, maxNodes truncation and incremental treeDiff (use fullTree to force a full tree).",
+      inputSchema: {
+        target: z.string().describe("Target URI, e.g. browser:chrome:1 or desktop:app/Notes"),
+        interactive: z.boolean().optional().describe("Only include interactive elements (plus ancestors)"),
+        query: z.string().optional().describe("Case-insensitive text filter; matching nodes keep their ancestors"),
+        maxNodes: z.number().int().positive().optional().describe("Maximum node lines before a truncation placeholder"),
+        fullTree: z.boolean().optional().describe("Ignore the previous snapshot and return the full tree"),
+        sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
+      }
+    },
+    async (args) => {
+      const envelope = await router.snapshot(args.target, {
+        interactive: args.interactive,
+        query: args.query,
+        maxNodes: args.maxNodes,
+        fullTree: args.fullTree,
+        sessionId: args.sessionId
+      });
+      return envelopeToToolResult(envelope);
+    }
+  );
+
+  server.registerTool(
+    "omni_act",
+    {
+      title: "Act on a target",
+      description:
+        "Perform one atomic action on a target using refs from the latest snapshot: click, type, fill, press, key, scroll, navigate, goto, open, focus or hover. Returns a structured envelope with sideEffectDelivered so failures are never ambiguous.",
+      inputSchema: {
+        target: z.string().describe("Target URI from omni_targets"),
+        kind: z
+          .string()
+          .describe("Action kind: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"),
+        ref: z.string().optional().describe("@eN ref from the latest omni_snapshot"),
+        text: z.string().optional().describe("Text to type/fill"),
+        url: z.string().optional().describe("URL for navigate/goto/open"),
+        key: z.string().optional().describe("Key name for press (Enter, Tab, Escape, ...)"),
+        direction: z.enum(["up", "down", "left", "right"]).optional().describe("Scroll direction"),
+        amount: z.number().optional().describe("Scroll amount in pixels"),
+        foreground: z.boolean().optional().describe("Bring the target to the foreground when supported"),
+        sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
+      }
+    },
+    async (args) => {
+      const envelope = await router.act(args.target, {
+        kind: args.kind,
+        ref: args.ref,
+        text: args.text,
+        url: args.url,
+        key: args.key,
+        direction: args.direction,
+        amount: args.amount,
+        foreground: args.foreground,
+        sessionId: args.sessionId
+      });
+      return envelopeToToolResult(envelope);
+    }
+  );
+
+  server.registerTool(
+    "omni_wait",
+    {
+      title: "Wait for a condition",
+      description:
+        "Declaratively wait until text appears, text disappears (gone), or an element becomes enabled. Never use sleep loops; use this instead. Requires at least one of text, gone or enabled.",
+      inputSchema: {
+        target: z.string().describe("Target URI"),
+        text: z.string().optional().describe("Wait until this text appears in the accessibility tree"),
+        gone: z.string().optional().describe("Wait until this text disappears from the accessibility tree"),
+        enabled: z.string().optional().describe("Ref (@eN) or visible text of an element that must become enabled"),
+        timeoutMs: z.number().int().min(0).optional().describe("Timeout in milliseconds (default 5000)"),
+        sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
+      }
+    },
+    async (args) => {
+      const envelope = await router.wait(args.target, {
+        text: args.text,
+        gone: args.gone,
+        enabled: args.enabled,
+        timeoutMs: args.timeoutMs,
+        sessionId: args.sessionId
+      });
+      return envelopeToToolResult(envelope);
+    }
+  );
+
+  server.registerTool(
+    "omni_screenshot",
+    {
+      title: "Screenshot a target",
+      description: "Capture a screenshot of a target and return base64 image data with MIME type and dimensions.",
+      inputSchema: {
+        target: z.string().describe("Target URI"),
+        fullPage: z.boolean().optional().describe("Capture the full scrollable area when supported"),
+        format: z.enum(["png", "jpeg", "webp"]).optional().describe("Image format (default png)"),
+        sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
+      }
+    },
+    async (args) => {
+      const envelope = await router.screenshot(args.target, {
+        fullPage: args.fullPage,
+        format: args.format,
+        sessionId: args.sessionId
+      });
+      return envelopeToToolResult(envelope);
+    }
+  );
+
+  server.registerTool(
+    "omni_session",
+    {
+      title: "Manage target session leases",
+      description:
+        "Coordinate concurrent agents with session leases: acquire a lease on a target (returns sessionId), release it, list active leases, or check status. Operations on a leased target require the owning sessionId.",
+      inputSchema: {
+        op: z.enum(["acquire", "release", "list", "status"]).describe("Lease operation"),
+        target: z.string().optional().describe("Target URI (required for acquire; optional for release/status)"),
+        sessionId: z.string().optional().describe("Existing or requested lease id"),
+        owner: z.string().optional().describe("Human/agent label recorded on the lease"),
+        ttlMs: z.number().int().positive().optional().describe("Lease time-to-live in milliseconds (default 300000)")
+      }
+    },
+    async (args) => {
+      const envelope = await router.session({
+        op: args.op,
+        target: args.target,
+        sessionId: args.sessionId,
+        owner: args.owner,
+        ttlMs: args.ttlMs
+      });
+      return envelopeToToolResult(envelope);
+    }
+  );
+
+  return server;
+}
+
+/** Serve the 6-tool MCP server over stdio (default transport for CLI/agents). */
+export async function startStdioServer(router: OmniRouter): Promise<McpServer> {
+  const server = createOmniMcpServer(router);
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  return server;
+}
+
+export interface OmniHttpHandlerOptions {
+  path?: string;
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buffer.length;
+    if (total > 4 * 1024 * 1024) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(buffer);
+  }
+  if (chunks.length === 0) return undefined;
+  const text = Buffer.concat(chunks).toString("utf8");
+  if (text.trim() === "") return undefined;
+  return JSON.parse(text) as unknown;
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status, { "content-type": "application/json", ...headers });
+  res.end(JSON.stringify(payload));
+}
+
+/**
+ * Create a Streamable HTTP request handler for the MCP server. Each initialized
+ * MCP session gets its own McpServer + StreamableHTTPServerTransport.
+ */
+export function createOmniHttpRequestHandler(
+  router: OmniRouter,
+  options: OmniHttpHandlerOptions = {}
+): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const expectedPath = options.path ?? DEFAULT_HTTP_PATH;
+  const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: McpServer }>();
+
+  return async (req, res) => {
+    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    if (url.pathname !== expectedPath && url.pathname !== "/") {
+      sendJson(res, 404, { error: "Not found", hint: `Use POST ${expectedPath}` });
+      return;
+    }
+    if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {
+      sendJson(
+        res,
+        405,
+        { jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null },
+        { allow: "POST, GET, DELETE" }
+      );
+      return;
+    }
+
+    const rawSessionId = req.headers["mcp-session-id"];
+    const headerSessionId = Array.isArray(rawSessionId) ? rawSessionId[0] : rawSessionId;
+
+    if (headerSessionId !== undefined) {
+      const session = sessions.get(headerSessionId);
+      if (!session) {
+        sendJson(res, 404, {
+          jsonrpc: "2.0",
+          error: { code: -32001, message: "Session not found" },
+          id: null
+        });
+        return;
+      }
+      try {
+        const parsedBody = req.method === "POST" ? await readJsonBody(req) : undefined;
+        await session.transport.handleRequest(req, res, parsedBody);
+      } catch (error) {
+        sendJson(res, 400, {
+          jsonrpc: "2.0",
+          error: { code: -32700, message: error instanceof Error ? error.message : "Invalid request" },
+          id: null
+        });
+      }
+      return;
+    }
+
+    if (req.method !== "POST") {
+      sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "Bad Request: missing mcp-session-id header" },
+        id: null
+      });
+      return;
+    }
+
+    let parsedBody: unknown;
+    try {
+      parsedBody = await readJsonBody(req);
+    } catch (error) {
+      sendJson(res, 400, {
+        jsonrpc: "2.0",
+        error: { code: -32700, message: error instanceof Error ? error.message : "Invalid JSON body" },
+        id: null
+      });
+      return;
+    }
+
+    const server = createOmniMcpServer(router);
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      enableJsonResponse: true,
+      onsessioninitialized: (sessionId) => {
+        sessions.set(sessionId, { transport, server });
+      },
+      onsessionclosed: (sessionId) => {
+        sessions.delete(sessionId);
+      }
+    });
+    const originalOnClose = transport.onclose;
+    transport.onclose = () => {
+      const sid = transport.sessionId;
+      if (sid !== undefined) sessions.delete(sid);
+      if (originalOnClose) originalOnClose();
+    };
+    await server.connect(transport);
+    try {
+      await transport.handleRequest(req, res, parsedBody);
+    } catch (error) {
+      sendJson(res, 500, {
+        jsonrpc: "2.0",
+        error: { code: -32603, message: error instanceof Error ? error.message : "Internal error" },
+        id: null
+      });
+    }
+  };
+}
+
+export interface HttpServerOptions extends OmniHttpHandlerOptions {
+  host?: string;
+  port?: number;
+}
+
+export interface RunningHttpServer {
+  server: http.Server;
+  host: string;
+  port: number;
+  url: string;
+  close(): Promise<void>;
+}
+
+/**
+ * Create the Node HTTP server for MCP Streamable HTTP.
+ * keepAliveTimeout (120s) and headersTimeout (125s) are set explicitly to avoid
+ * 5s idle-connection EOFs from Go net/http clients (e.g. `orca bot tools add`).
+ */
+export function createOmniHttpServer(router: OmniRouter, options: HttpServerOptions = {}): http.Server {
+  const handler = createOmniHttpRequestHandler(router, options);
+  const server = http.createServer((req, res) => {
+    void handler(req, res).catch((error: unknown) => {
+      sendJson(res, 500, {
+        jsonrpc: "2.0",
+        error: { code: -32603, message: error instanceof Error ? error.message : "Internal error" },
+        id: null
+      });
+    });
+  });
+  server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+  return server;
+}
+
+/** Start the MCP Streamable HTTP server and resolve with its bound address. */
+export async function startHttpServer(router: OmniRouter, options: HttpServerOptions = {}): Promise<RunningHttpServer> {
+  const host = options.host ?? DEFAULT_HTTP_HOST;
+  const port = options.port ?? DEFAULT_HTTP_PORT;
+  const server = createOmniHttpServer(router, options);
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error) => {
+      server.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(port, host);
+  });
+  const address = server.address();
+  const boundPort = typeof address === "object" && address !== null ? address.port : port;
+  const path = options.path ?? DEFAULT_HTTP_PATH;
+  const url = `http://${host}:${boundPort}${path}`;
+  return {
+    server,
+    host,
+    port: boundPort,
+    url,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+      })
+  };
+}
