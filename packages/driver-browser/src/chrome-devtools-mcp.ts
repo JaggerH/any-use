@@ -129,7 +129,12 @@ export class ChromeDevtoolsMcpUpstream {
     }); return pages;
   }
 
-  private async listPages(): Promise<ParsedPage[]> { const pages = this.parsePagesResult(await this.tool("list_pages", {})); this.pageIdByTab.clear(); for (const page of pages) this.pageIdByTab.set(page.id, page.pageId); return pages; }
+    private async listPages(): Promise<ParsedPage[]> {
+    const pages = this.parsePagesResult(await this.tool("list_pages", {}));
+    this.pageIdByTab.clear();
+    for (const page of pages) this.pageIdByTab.set(page.id, page.pageId);
+    return pages;
+  }
 
   private async pageIdFor(target: BrowserTarget): Promise<number> {
     if (target.tabId !== undefined) {
@@ -150,7 +155,10 @@ export class ChromeDevtoolsMcpUpstream {
     return selected.pageId;
   }
 
-  private async selectPage(target: BrowserTarget, pageId: number): Promise<void> { if (target.tabId === undefined) return; await this.tool("select_page", { pageId }); }
+    private async selectPage(target: BrowserTarget, pageId: number): Promise<void> {
+    if (target.tabId === undefined) return;
+    await this.tool("select_page", { pageId });
+  }
 
   async targets(): Promise<DriverTargetInfo[]> {
     const pages = await this.listPages(); return pages.map((page) => ({

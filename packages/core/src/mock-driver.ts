@@ -248,9 +248,15 @@ export class MockDriver implements OmniDriver {
     const resolved = this.resolveElement(world, target, req, true) as ResolvedElement;
     if (page.kind === "browser" && page.challenge) throw this.challengeError();
     if (page.kind === "browser" && page.overlayVisible && resolved.key !== "accept-cookies") {
-      throw new OmniError("covered", `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is covered by the "Cookie banner" dialog.`, {
-        retryable: false, sideEffectDelivered: "no", hint: 'Dismiss the cookie banner first, e.g. click the "Accept cookies" button or press Escape.'
-      });
+      throw new OmniError(
+        "covered",
+        `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is covered by the "Cookie banner" dialog.`,
+        {
+          retryable: false,
+          sideEffectDelivered: "no",
+          hint: 'Dismiss the cookie banner first, e.g. click the "Accept cookies" button or press Escape.'
+        }
+      );
     }
     if (resolved.node.disabled === true) {
             throw new OmniError("disabled", `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is disabled.`, {
@@ -263,8 +269,7 @@ export class MockDriver implements OmniDriver {
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
     const kind = req.kind; if (typeof kind !== "string" || !(ACT_KINDS as readonly string[]).includes(kind)) {
-            throw 
-        new OmniError("invalid_argument", `Unsupported action kind "${String(kind)}"`, { hint: `Supported kinds: ${ACT_KINDS.join(", ")}` });
+      throw new OmniError("invalid_argument", `Unsupported action kind "${String(kind)}"`, { hint: `Supported kinds: ${ACT_KINDS.join(", ")}` });
     }
     const world = this.readWorld();
     this.applyDueBrowserEffects(world);
