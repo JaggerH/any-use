@@ -1,10 +1,18 @@
-import { MobileBase, type MobileDeviceInfo, type MobileDriverOptions } from "@omni-use/core";
-
-export {
-  MOBILE_MCP_ARGS, createMobileMcpCaller
+import {
+  MobileBase,
+  compact,
+  type MobileDeviceInfo,
+  type MobileDriverOptions,
 } from "@omni-use/core";
+
+export { MOBILE_MCP_ARGS, createMobileMcpCaller } from "@omni-use/core";
 export type {
-  MobileDeviceInfo, MobileDriverCapabilities, MobileDriverOptions, MobileExecFn, MobileMcpCaller, MobileMcpToolResult
+  MobileDeviceInfo,
+  MobileDriverCapabilities,
+  MobileDriverOptions,
+  MobileExecFn,
+  MobileMcpCaller,
+  MobileMcpToolResult,
 } from "@omni-use/core";
 
 export const MOBILE_MCP_INSTALL_HINT =
@@ -12,13 +20,9 @@ export const MOBILE_MCP_INSTALL_HINT =
 
 export class AndroidDriver extends MobileBase {
   readonly surface = "android" as const;
-  protected hint(): string { return MOBILE_MCP_INSTALL_HINT; }
-  protected format(device: MobileDeviceInfo): { target: string; title?: string } {
-    return {
-      target: `android:${device.id}`,
-      ...(device.name !== undefined ? { title: device.name } : {})
-    };
-  }
+  protected hint = () => MOBILE_MCP_INSTALL_HINT;
+  protected format = (d: MobileDeviceInfo) => compact({ target: `android:${d.id}`, title: d.name });
 }
 
-export function createAndroidDriver(options: MobileDriverOptions = {}): AndroidDriver { return new AndroidDriver(options); }
+export const createAndroidDriver = (options: MobileDriverOptions = {}) =>
+  new AndroidDriver(options);

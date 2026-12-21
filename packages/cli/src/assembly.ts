@@ -1,11 +1,19 @@
+import * as C from "@omni-use/core";
+import { OmniError, badArg, compact, errMsg, intErr, isRecord, str } from "@omni-use/core";
 import {
-  OmniError, type ActRequest, type ActResult, type DriverCapabilities, type DriverTargetInfo, type OmniDriver, type OmniEnvelope, type ParsedTarget, type ScreenshotRequest, type ScreenshotResult, type SnapshotBuildResult, type SnapshotRequestOptions, type Surface, type WaitRequest, type WaitResult
-} from "@omni-use/core";
-import { BROWSER_INSTALL_HINT, createBrowserDriver, type BrowserDriverOptions } from "@omni-use/driver-browser";
+  BROWSER_INSTALL_HINT,
+  createBrowserDriver,
+  type BrowserDriverOptions,
+} from "@omni-use/driver-browser";
 import { DESKTOP_INSTALL_HINTS, DesktopA11yDriver } from "@omni-use/driver-desktop";
 import { MOBILE_MCP_INSTALL_HINT, createAndroidDriver } from "@omni-use/driver-android";
 import { MOBILE_MCP_INSTALL_HINT as IOS_HINT, createIosDriver } from "@omni-use/driver-ios";
-import { RemoteDriverProxy, RemoteRelayClient, envelopeToOmniError, type RunningRelayServer } from "@omni-use/relay";
+import {
+  RemoteDriverProxy,
+  RemoteRelayClient,
+  envelopeToOmniError,
+  type RunningRelayServer,
+} from "@omni-use/relay";
 
 export const OMNI_USE_VERSION = "0.1.0";
 export const REQUIRED_NODE_MAJOR = 20;
@@ -15,196 +23,189 @@ export interface CliRuntimeIO {
   env: NodeJS.ProcessEnv;
   onRelayServer?: (running: RunningRelayServer) => void;
 }
-
-export interface DefaultDrivers {
-  browser: OmniDriver;
-  desktop: OmniDriver;
-  android: OmniDriver;
-  ios: OmniDriver;
+export type DefaultDrivers = Record<C.Surface, C.OmniDriver>;
+export interface RelayEndpointConfig {
+  url: string;
+  token?: string;
 }
-
+export type RelayConfig = Record<string, RelayEndpointConfig>;
 export interface AssemblyOptions {
   cdpUrl?: string;
   browserEngine?: string;
   relayFlags?: string[];
   relays?: RelayConfig;
 }
-
-export interface RelayEndpointConfig {
-  url: string;
-  token?: string;
-}
-export type RelayConfig = Record<string, RelayEndpointConfig>;
-
-const HOST_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-function invalidRelay(message: string, hint?: string): OmniError {
-  return new OmniError(
-    "invalid_argument", message, { hint: hint ?? "Use --relay <host>=<url>[,token=<token>] or set OMNI_USE_RELAYS to a JSON host map." }
-  );
+export interface ParsedRelayFlag {
+  host: string;
+  endpoint: RelayEndpointConfig;
 }
 
-function normalizeRelayUrl(raw: string): string {
-  const trimmed = raw.trim(); if (trimmed === "") throw invalidRelay("Relay URL must not be empty."); let parsed: URL; try {
-    parsed = new URL(trimmed);
+const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const badRelay = (m: string) =>
+  badArg(m, "Use --relay <host>=<url>[,token=<token>] or OMNI_USE_RELAYS.");
+
+function normUrl(raw: string) {
+  const t = raw.trim();
+  let u: URL;
+  try {
+    u = new URL(t);
   } catch {
-    throw invalidRelay(`Invalid relay URL "${raw}"`, "Use an http:// or https:// base URL, e.g. http://cortana:8766");
+    throw badRelay(`Invalid relay URL "${raw}"`);
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw invalidRelay(`Invalid relay URL protocol "${parsed.protocol}"`, "Use an http:// or https:// base URL.");
-  }
-  return trimmed.replace(/\/+$/, "");
+  if (u.protocol !== "http:" && u.protocol !== "https:")
+    throw badRelay(`Invalid protocol "${u.protocol}"`);
+  return t.replace(/\/+$/, "");
 }
 
-export function parseRelayFlag(raw: string): { host: string; endpoint: RelayEndpointConfig } {
-  const trimmed = raw.trim(); const eq = trimmed.indexOf("="); if (eq <= 0) {
-        throw invalidRelay(`Invalid --relay value "${raw}"`, "Use --relay <host>=<url>[,token=<token>], e.g. --relay cortana=http://cortana:8766,token=...");
+export function parseRelayFlag(raw: string): ParsedRelayFlag {
+  const t = raw.trim();
+  const eq = t.indexOf("=");
+  const host = eq > 0 ? t.slice(0, eq).trim() : "";
+  if (!HOST_RE.test(host)) throw badRelay(`Invalid --relay value "${raw}"`);
+  const [urlPart = "", ...rest] = t.slice(eq + 1).split(",");
+  let token: string | undefined;
+  for (const seg of rest) {
+    const p = seg.trim();
+    if (!p) continue;
+    const m = /^token=(.*)$/.exec(p);
+    if (!m) throw badRelay(`Invalid --relay field "${seg}"`);
+    token = m[1]!.trim();
   }
-  const host = trimmed.slice(0, eq).trim();
-  if (!HOST_TOKEN.test(host)) throw invalidRelay(`Invalid relay host "${host}"`, "Relay host must match [A-Za-z0-9][A-Za-z0-9._-]*");
-  const segments = trimmed.slice(eq + 1).split(","); const url = normalizeRelayUrl(segments.shift() ?? ""); let token: string | undefined
-  for (const segment of segments) {
-    const pair = segment.trim(); if (pair === "") continue; const sep = pair.indexOf("=");
-    if (sep <= 0) throw invalidRelay(`Invalid --relay field "${segment}"`, "Only token=<value> is supported after the URL.");
-    const key = pair.slice(0, sep).trim(); const value = pair.slice(sep + 1).trim();
-    if (key !== "token") throw invalidRelay(`Unknown --relay field "${key}"`, "Only token=<value> is supported after the URL.");
-    token = value;
-  }
-  return { host, endpoint: { url, ...(token !== undefined && token !== "" ? { token } : {}) } };
+  return { host, endpoint: compact({ url: normUrl(urlPart), token: token || undefined }) };
 }
 
 export function parseRelayEnv(raw: string | undefined): RelayConfig {
-  const config: RelayConfig = {}; if (raw === undefined || raw.trim() === "") return config; let parsed: unknown; try {
+  const cfg: RelayConfig = {};
+  if (!raw?.trim()) return cfg;
+  let parsed: unknown;
+  try {
     parsed = JSON.parse(raw) as unknown;
-  } catch (error) {
-    throw invalidRelay(
-      `OMNI_USE_RELAYS is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-      'Set OMNI_USE_RELAYS to a JSON map such as {"cortana":{"url":"http://cortana:8766","token":"..."}}'
-    );
+  } catch (e) {
+    throw badRelay(`OMNI_USE_RELAYS invalid JSON: ${errMsg(e)}`);
   }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw invalidRelay("OMNI_USE_RELAYS must be a JSON object mapping host names to relay endpoints.");
-  }
-  for (const [host, value] of Object.entries(parsed as Record<string, unknown>)) {
-    if (!HOST_TOKEN.test(host)) throw invalidRelay(`Invalid relay host "${host}" in OMNI_USE_RELAYS`);
-    if (typeof value === "string") {
-      config[host] = { url: normalizeRelayUrl(value) };
+  if (!isRecord(parsed)) throw badRelay("OMNI_USE_RELAYS must be a JSON object.");
+  for (const [host, val] of Object.entries(parsed)) {
+    if (!HOST_RE.test(host)) throw badRelay(`Invalid relay host "${host}"`);
+    if (typeof val === "string") {
+      cfg[host] = { url: normUrl(val) };
       continue;
     }
-    if (typeof value !== "object" || value === null || Array.isArray(value)) {
-      throw invalidRelay(`OMNI_USE_RELAYS["${host}"] must be a URL string or {"url","token"} object.`);
-    }
-    const record = value as Record<string, unknown>; const urlValue = record.url ?? record.baseUrl;
-    if (typeof urlValue !== "string") throw invalidRelay(`OMNI_USE_RELAYS["${host}"] requires a string "url".`);
-    const token = record.token; if (token !== undefined && typeof token !== "string") {
-      throw invalidRelay(`OMNI_USE_RELAYS["${host}"].token must be a string.`);
-    }
-    config[host] = { url: normalizeRelayUrl(urlValue), ...(typeof token === "string" && token !== "" ? { token } : {}) };
-  }
-  return config;
-}
-
-export function resolveRelayConfig(env: NodeJS.ProcessEnv, relayFlags: string[] = []): RelayConfig {
-  const config = parseRelayEnv(env.OMNI_USE_RELAYS);
-    for (const flag of relayFlags){
-    const { host, endpoint } = parseRelayFlag(flag);
-    const token = endpoint.token ?? config[host]?.token;
-    config[host] = { url: endpoint.url, ...(token !== undefined ? { token } : {}) };
-  }
-  return config;
-}
-
-export function createRelayClient(
-  io: Pick<CliRuntimeIO, "env">, config: RelayConfig, fetchImpl?: typeof fetch
-): RemoteRelayClient {
-  const hosts: Record<string, { baseUrl: string; token?: string }> = {};
-    for (const [host, endpoint] of Object.entries(config)){
-    hosts[host] = { baseUrl: endpoint.url, ...(endpoint.token !== undefined ? { token: endpoint.token } : {}) };
-  }
-  return new RemoteRelayClient({ hosts, env: io.env, ...(fetchImpl !== undefined ? { fetch: fetchImpl } : {}) });
-}
-
-export function resolveBrowserDriverOptions(
-  io: Pick<CliRuntimeIO, "env">, options: AssemblyOptions = {}
-): BrowserDriverOptions {
-  const explicit = options.browserEngine?.trim();
-  const engine = explicit !== undefined && explicit !== "" ? explicit : io.env.OMNI_USE_BROWSER_ENGINE?.trim();
-  if (engine !== undefined && engine !== "" && engine !== "agent-browser" && engine !== "chrome-devtools-mcp") {
-    throw new OmniError("invalid_argument", `Invalid browser upstream engine "${engine}".`, {
-      hint: "Set OMNI_USE_BROWSER_ENGINE to agent-browser or chrome-devtools-mcp."
+    const u = isRecord(val) ? (val.url ?? val.baseUrl) : undefined;
+    if (typeof u !== "string") throw badRelay(`OMNI_USE_RELAYS["${host}"] needs string url.`);
+    if (isRecord(val) && val.token != null && typeof val.token !== "string")
+      throw badRelay(`OMNI_USE_RELAYS["${host}"].token must be string.`);
+    cfg[host] = compact({
+      url: normUrl(u),
+      token: (isRecord(val) ? str(val.token) : undefined) || undefined,
     });
   }
-  const cdpUrl = options.cdpUrl?.trim() || io.env.OMNI_USE_CDP_URL?.trim(); return {
-    ...(engine === "agent-browser" || engine === "chrome-devtools-mcp" ? { upstream: engine } : {}), ...(cdpUrl !== undefined && cdpUrl !== "" ? { cdpUrl } : {})
-  };
+  return cfg;
 }
 
-export function createDefaultDrivers(io: Pick<CliRuntimeIO, "env">, options: AssemblyOptions = {}): DefaultDrivers {
-  return {
-    browser: createBrowserDriver(resolveBrowserDriverOptions(io, options)), desktop: new DesktopA11yDriver({ env: io.env }), android: createAndroidDriver(), ios: createIosDriver()
-  };
+export function resolveRelayConfig(env: NodeJS.ProcessEnv, flags: string[] = []): RelayConfig {
+  const cfg = parseRelayEnv(env.OMNI_USE_RELAYS);
+  for (const flag of flags) {
+    const { host, endpoint } = parseRelayFlag(flag);
+    cfg[host] = compact({ url: endpoint.url, token: endpoint.token ?? cfg[host]?.token });
+  }
+  return cfg;
 }
 
-/** Wrap a local driver so remote:<host>/<innerTarget> requests use the relay client. */
-export class RemoteAwareDriver implements OmniDriver {
-  constructor(private readonly local: OmniDriver, private readonly remote: RemoteDriverProxy) {}
-  get surface(): Surface { return this.local.surface; }
-  get name(): string | undefined { return "remote-aware"; }
-  async capabilities(): Promise<DriverCapabilities> { return { ...(await this.local.capabilities()), snapshot: true, act: true, wait: true, screenshot: true, targets: true }; }
-  targets(): DriverTargetInfo[] | Promise<DriverTargetInfo[]> { return this.local.targets(); }
-  async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
-    if (target.remote === undefined) return this.local.snapshot(target, opts);
-    const { previous: _previous, ...forward } = opts;
-    const envelope = await this.remote.snapshot(target, forward);
-    if (!envelope.ok) throw remoteEnvelopeError(envelope);
-    if (envelope.snapshot === undefined) throw new OmniError("internal_error", "Remote relay snapshot response is missing the snapshot view.");
-    return { ...envelope.snapshot, state: { version: 1, entries: [] }, hiddenCount: 0 };
-  }
-  async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
-    if (target.remote === undefined) return this.local.act(target, req); const envelope = await this.remote.act(target, req);
-    if (!envelope.ok) throw remoteEnvelopeError(envelope); if (envelope.data === undefined) {
-      throw new OmniError("internal_error", `Remote relay act "${req.kind}" response has no result data.`);
-    }
-    return envelope.data;
-  }
-  async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
-    if (target.remote === undefined) return this.local.wait(target, req);
-    const envelope = await this.remote.wait(target, req);
-    if (!envelope.ok) throw remoteEnvelopeError(envelope);
-    if (envelope.data === undefined) throw new OmniError("internal_error", "Remote relay wait response has no result data.");
-    return envelope.data;
-  }
-  async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
-    if (target.remote === undefined) return this.local.screenshot(target, req);
-    const envelope = await this.remote.screenshot(target, req);
-    if (!envelope.ok) throw remoteEnvelopeError(envelope);
-    if (envelope.data === undefined) throw new OmniError("internal_error", "Remote relay screenshot response has no result data.");
-    return envelope.data;
-  }
-  async close(): Promise<void> { await this.local.close?.(); }
+export const createRelayClient = (
+  io: Pick<CliRuntimeIO, "env">,
+  config: RelayConfig,
+  fetchImpl?: typeof fetch,
+) =>
+  new RemoteRelayClient(
+    compact({
+      hosts: Object.fromEntries(
+        Object.entries(config).map(([h, e]) => [h, compact({ baseUrl: e.url, token: e.token })]),
+      ),
+      env: io.env,
+      fetch: fetchImpl,
+    }),
+  );
+
+export function resolveBrowserDriverOptions(
+  io: Pick<CliRuntimeIO, "env">,
+  opts: AssemblyOptions = {},
+): BrowserDriverOptions {
+  const engine = opts.browserEngine?.trim() || io.env.OMNI_USE_BROWSER_ENGINE?.trim();
+  if (engine && engine !== "agent-browser" && engine !== "chrome-devtools-mcp")
+    throw badArg(`Invalid browser engine "${engine}".`);
+  return compact({
+    upstream: (engine || undefined) as BrowserDriverOptions["upstream"],
+    cdpUrl: opts.cdpUrl?.trim() || io.env.OMNI_USE_CDP_URL?.trim() || undefined,
+  });
 }
 
-function remoteEnvelopeError(envelope: OmniEnvelope<unknown>): OmniError {
-    if (!envelope.ok) {
-    const error = envelopeToOmniError(envelope);
-    if (error !== null) return error;
-    return new OmniError("internal_error", envelope.error.message);
+export const createDefaultDrivers = (
+  io: Pick<CliRuntimeIO, "env">,
+  opts: AssemblyOptions = {},
+): DefaultDrivers => ({
+  browser: createBrowserDriver(resolveBrowserDriverOptions(io, opts)),
+  desktop: new DesktopA11yDriver({ env: io.env }),
+  android: createAndroidDriver(),
+  ios: createIosDriver(),
+});
+
+export class RemoteAwareDriver implements C.OmniDriver {
+  readonly name = "remote-aware";
+  constructor(
+    private local: C.OmniDriver,
+    private remote: RemoteDriverProxy,
+  ) {}
+  get surface() {
+    return this.local.surface;
   }
-  return new OmniError("internal_error", "Unexpected remote relay failure.");
+  capabilities = async () => ({
+    ...(await this.local.capabilities()),
+    snapshot: true,
+    act: true,
+    wait: true,
+    screenshot: true,
+    targets: true,
+  });
+  targets = () => this.local.targets();
+  private unwrap<T>(env: C.OmniEnvelope<T>, label: string): T {
+    if (!env.ok) throw envelopeToOmniError(env) ?? intErr(env.error.message);
+    if (env.data === undefined) throw intErr(`Remote ${label} missing data.`);
+    return env.data;
+  }
+  async snapshot(target: C.ParsedTarget, opts: C.SnapshotRequestOptions = {}) {
+    if (!target.remote) return this.local.snapshot(target, opts);
+    const { previous: _p, ...rest } = opts;
+    const env = await this.remote.snapshot(target, rest);
+    if (!env.ok) throw envelopeToOmniError(env) ?? intErr(env.error.message);
+    if (!env.snapshot) throw intErr("Remote snapshot missing view.");
+    return { ...env.snapshot, state: { version: 1 as const, entries: [] }, hiddenCount: 0 };
+  }
+  act = async (t: C.ParsedTarget, req: C.ActRequest) =>
+    t.remote ? this.unwrap(await this.remote.act(t, req), "act") : this.local.act(t, req);
+  wait = async (t: C.ParsedTarget, req: C.WaitRequest) =>
+    t.remote ? this.unwrap(await this.remote.wait(t, req), "wait") : this.local.wait(t, req);
+  screenshot = async (t: C.ParsedTarget, req: C.ScreenshotRequest = {}) =>
+    t.remote
+      ? this.unwrap(await this.remote.screenshot(t, req), "screenshot")
+      : this.local.screenshot(t, req);
+  close = async () => void (await this.local.close?.());
 }
 
-export interface DefaultRouterLike { registerDriver(driver: OmniDriver): unknown; }
-
-export function registerDefaultDrivers(router: DefaultRouterLike, io: Pick<CliRuntimeIO, "env">, options: AssemblyOptions = {}): DefaultDrivers {
-  const drivers = createDefaultDrivers(io, options);
-  const relays = options.relays ?? resolveRelayConfig(io.env, options.relayFlags ?? []);
-  const proxy = new RemoteDriverProxy(createRelayClient(io, relays));
-  for (const driver of [drivers.browser, drivers.desktop, drivers.android, drivers.ios]) router.registerDriver(new RemoteAwareDriver(driver, proxy));
+export function registerDefaultDrivers(
+  router: { registerDriver(driver: C.OmniDriver): unknown },
+  io: Pick<CliRuntimeIO, "env">,
+  opts: AssemblyOptions = {},
+): DefaultDrivers {
+  const drivers = createDefaultDrivers(io, opts);
+  const proxy = new RemoteDriverProxy(
+    createRelayClient(io, opts.relays ?? resolveRelayConfig(io.env, opts.relayFlags ?? [])),
+  );
+  for (const d of Object.values(drivers)) router.registerDriver(new RemoteAwareDriver(d, proxy));
   return drivers;
 }
 
 export interface DoctorSurfaceReport {
-  surface: Surface;
+  surface: C.Surface;
   status: "Ready" | "Not Installed";
   ready: boolean;
   installed: boolean;
@@ -223,14 +224,19 @@ export interface DoctorRelayReport {
   ok: boolean;
   status: "Healthy" | "Offline";
   version?: string;
-  surfaces?: Surface[];
+  surfaces?: C.Surface[];
   code?: string;
   error?: string;
 }
+export interface DoctorNodeInfo {
+  version: string;
+  required: string;
+  ok: boolean;
+}
 export interface DoctorReportData {
   version: string;
-  node: { version: string; required: string; ok: boolean; };
-  surfaces: Record<Surface, DoctorSurfaceReport>;
+  node: DoctorNodeInfo;
+  surfaces: Record<C.Surface, DoctorSurfaceReport>;
   relays: Record<string, DoctorRelayReport>;
   allReady: boolean;
 }
@@ -240,62 +246,110 @@ export interface DoctorOptions {
   assembly?: AssemblyOptions;
   nodeVersion?: string;
   fetch?: typeof fetch;
-  installHintOverrides?: { browser?: string; desktop?: string; android?: string; ios?: string };
+  installHintOverrides?: Partial<Record<C.Surface, string>>;
 }
 
-function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }
+const DEF_HINTS: Record<C.Surface, string> = {
+  browser: BROWSER_INSTALL_HINT,
+  desktop: DESKTOP_INSTALL_HINTS.join(" "),
+  android: MOBILE_MCP_INSTALL_HINT,
+  ios: IOS_HINT,
+};
 
-function prepareSurfaceReport(surface: Surface, caps: DriverCapabilities | undefined, error: unknown, installCommand: string): DoctorSurfaceReport {
-  const record = (caps ?? {}) as DriverCapabilities & Record<string, unknown>;
-  const installed = record.installed === true;
-  const permissionsRaw = record.permissions;
-  const permissions =
-    typeof permissionsRaw === "object" && permissionsRaw !== null && !Array.isArray(permissionsRaw)
-      ? Object.fromEntries(Object.entries(permissionsRaw as Record<string, unknown>).filter((e): e is [string, boolean] => typeof e[1] === "boolean"))
-      : undefined
-  const isDesktop = surface === "desktop";
-  const upstream = typeof record.upstream === "string" ? record.upstream : surface === "browser" ? "agent-browser" : MOBILE_MCP_UPSTREAM;
-  const backend = typeof record.backend === "string" ? record.backend : "none";
-  const ready = installed
-    &&(!isDesktop || backend !== "none")
-    &&record.snapshot !== false
-    &&record.act !== false
-    &&(isDesktop || record.targets !== false);
-  const report: DoctorSurfaceReport = {
-    surface, status: ready ? "Ready" : "Not Installed", ready, installed, engine: ready ? (isDesktop ? backend : upstream) : "none", ...(isDesktop ? { backend, ...(typeof record.platform === "string" ? { platform: record.platform } : {}) } : { upstream }),
-    ...(permissions !== undefined ? { permissions } : {}), ...(!ready ? { installCommand } : {}), ...(typeof record.notes === "string" ? { notes: record.notes } : {}), ...(error !== undefined ? { error: errorMessage(error) } : {})
-  }; return report;
-}
-
-export async function buildDoctorReport(io: Pick<CliRuntimeIO, "env">, options: DoctorOptions = {}): Promise<OmniEnvelope<DoctorReportData>> {
-  const drivers = options.drivers ?? createDefaultDrivers(io, options.assembly ?? {});
-  const relayConfig = options.assembly?.relays ?? resolveRelayConfig(io.env, options.assembly?.relayFlags ?? []);
-  const relays: Record<string, DoctorRelayReport> = {}; const safeCaps = async (driver: OmniDriver) => {
-    try {
-      return { caps: await driver.capabilities() };
-    } catch (error) { return { error }; }
-  }; const capPromise = Promise.all([
-    safeCaps(drivers.browser), safeCaps(drivers.desktop), safeCaps(drivers.android), safeCaps(drivers.ios)
-  ]); const relayPromise = Promise.all(
-    Object.entries(relayConfig).map(async ([host, endpoint]) => {
-      try {
-        const health = await createRelayClient(io, { [host]: endpoint }, options.fetch).health(host);
-        relays[host] = { host, url: endpoint.url, ok: true, status: "Healthy", version: health.version, surfaces: health.surfaces };
-      } catch (error) { const omni = error instanceof OmniError ? error : new OmniError("internal_error", errorMessage(error));
-      relays[host] = { host, url: endpoint.url, ok: false, status: "Offline", code: omni.code, error: omni.message };
-      }
-    })
-  ); const [browserCaps, desktopCaps, androidCaps, iosCaps] = await capPromise; const hints = {
-    browser: options.installHintOverrides?.browser ?? BROWSER_INSTALL_HINT, desktop: options.installHintOverrides?.desktop ?? DESKTOP_INSTALL_HINTS.join(" "), android: options.installHintOverrides?.android ?? MOBILE_MCP_INSTALL_HINT, ios: options.installHintOverrides?.ios ?? IOS_HINT
-  }; const surfaces: Record<Surface, DoctorSurfaceReport> = {
-    browser: prepareSurfaceReport("browser", browserCaps.caps, browserCaps.error, hints.browser), desktop: prepareSurfaceReport("desktop", desktopCaps.caps, desktopCaps.error, hints.desktop),
-    android: prepareSurfaceReport("android", androidCaps.caps, androidCaps.error, hints.android), ios: prepareSurfaceReport("ios", iosCaps.caps, iosCaps.error, hints.ios)
-  }; const nodeVersion = options.nodeVersion ?? process.versions.node; const major = Number.parseInt(nodeVersion.split(".")[0] ?? "", 10);
-  const node = { version: nodeVersion, required: `>=${REQUIRED_NODE_MAJOR}`, ok: Number.isFinite(major) && major >= REQUIRED_NODE_MAJOR };
-  await relayPromise; return {
+export async function buildDoctorReport(
+  io: Pick<CliRuntimeIO, "env">,
+  opts: DoctorOptions = {},
+): Promise<C.OmniEnvelope<DoctorReportData>> {
+  const drivers = opts.drivers ?? createDefaultDrivers(io, opts.assembly ?? {});
+  const relayCfg =
+    opts.assembly?.relays ?? resolveRelayConfig(io.env, opts.assembly?.relayFlags ?? []);
+  const [surfaceEntries, relayEntries] = await Promise.all([
+    Promise.all(
+      C.SURFACES.map(async (surface): Promise<[C.Surface, DoctorSurfaceReport]> => {
+        let r: Record<string, unknown> = {};
+        let error: string | undefined;
+        try {
+          r = (await drivers[surface].capabilities()) as unknown as Record<string, unknown>;
+        } catch (e) {
+          error = errMsg(e);
+        }
+        const installed = r.installed === true;
+        const isD = surface === "desktop";
+        const upstream =
+          str(r.upstream) ?? (surface === "browser" ? "agent-browser" : MOBILE_MCP_UPSTREAM);
+        const backend = str(r.backend) ?? "none";
+        const ready =
+          installed &&
+          (!isD || backend !== "none") &&
+          r.snapshot !== false &&
+          r.act !== false &&
+          (isD || r.targets !== false);
+        const permissions = isRecord(r.permissions)
+          ? Object.fromEntries(
+              Object.entries(r.permissions).filter(
+                (e): e is [string, boolean] => typeof e[1] === "boolean",
+              ),
+            )
+          : undefined;
+        return [
+          surface,
+          compact({
+            surface,
+            status: (ready ? "Ready" : "Not Installed") as "Ready" | "Not Installed",
+            ready,
+            installed,
+            engine: ready ? (isD ? backend : upstream) : "none",
+            ...(isD ? { backend, platform: str(r.platform) } : { upstream }),
+            permissions,
+            installCommand: ready
+              ? undefined
+              : (opts.installHintOverrides?.[surface] ?? DEF_HINTS[surface]),
+            notes: str(r.notes),
+            error,
+          }),
+        ];
+      }),
+    ),
+    Promise.all(
+      Object.entries(relayCfg).map(async ([host, ep]): Promise<[string, DoctorRelayReport]> => {
+        try {
+          const h = await createRelayClient(io, { [host]: ep }, opts.fetch).health(host);
+          return [
+            host,
+            {
+              host,
+              url: ep.url,
+              ok: true,
+              status: "Healthy",
+              version: h.version,
+              surfaces: h.surfaces,
+            },
+          ];
+        } catch (e) {
+          const o = e instanceof OmniError ? e : C.normalizeError(e);
+          return [
+            host,
+            { host, url: ep.url, ok: false, status: "Offline", code: o.code, error: o.message },
+          ];
+        }
+      }),
+    ),
+  ]);
+  const surfaces = Object.fromEntries(surfaceEntries) as Record<C.Surface, DoctorSurfaceReport>;
+  const version = opts.nodeVersion ?? process.versions.node;
+  const node: DoctorNodeInfo = {
+    version,
+    required: `>=${REQUIRED_NODE_MAJOR}`,
+    ok: parseInt(version, 10) >= REQUIRED_NODE_MAJOR,
+  };
+  return {
     ok: true,
     data: {
-      version: options.version ?? OMNI_USE_VERSION, node, surfaces, relays, allReady: node.ok && Object.values(surfaces).every((surface) => surface.ready)
-    }
+      version: opts.version ?? OMNI_USE_VERSION,
+      node,
+      surfaces,
+      relays: Object.fromEntries(relayEntries),
+      allReady: node.ok && Object.values(surfaces).every((s) => s.ready),
+    },
   };
 }

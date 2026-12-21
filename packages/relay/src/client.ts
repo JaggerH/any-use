@@ -1,14 +1,13 @@
-import {
-  OMNI_ERROR_CODES, OmniError, formatTarget, isOmniErrorCode, isSideEffectDelivered, parseTarget, toErrorEnvelope, type ActRequest, type ActResult, type OmniEnvelope,
-  type OmniErrorCode, type OmniErrorOptions, type ParsedTarget, type ScreenshotRequest, type ScreenshotResult, type SessionData, type SessionRequest, type SnapshotEnvelopeData, type SnapshotRequestOptions, type Surface, type TargetsData, type TargetsOptions, type WaitRequest, type WaitResult
-} from "@omni-use/core";
+import * as C from "@omni-use/core";
+import { OmniError, badArg, compact, errMsg, intErr, isRecord, omniErr, str } from "@omni-use/core";
 import { RELAY_DEFAULT_PORT, RELAY_TOKEN_ENV, type RelayHealth } from "./server.js";
+
+export { isOmniErrorCode } from "@omni-use/core";
 
 export interface RemoteRelayEndpoint {
   baseUrl: string;
   token?: string;
 }
-
 export interface RemoteRelayClientOptions {
   baseUrl?: string;
   token?: string;
@@ -20,283 +19,270 @@ export interface RemoteRelayClientOptions {
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
 }
-
 export interface RemoteCallOptions {
   token?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
 }
-
-export interface RemoteDriverProxyOptions { host?: string; }
-
-const DEFAULT_TIMEOUT_MS = 30_000;
-
-function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object"
-  &&value !== null
-  &&!Array.isArray(value); }
-
-export { isOmniErrorCode };
-
-function isEnvelopePayload(value: unknown): value is OmniEnvelope<unknown> { if (!isRecord(value)) return false; if (value.ok === true) return true; return value.ok === false
-  &&isRecord(value.error)
-  &&typeof value.error.message === "string"; }
-
-/** Normalize an untrusted remote failure envelope into the canonical 16-code taxonomy. */
-function normalizeEnvelope<T>(payload: OmniEnvelope<T>): OmniEnvelope<T> {
-  if (payload.ok) return payload;
-  const raw = payload.error as unknown as Record<string, unknown>;
-  const code: OmniErrorCode = isOmniErrorCode(raw.code) ? raw.code : "internal_error";
-  const options: OmniErrorOptions = {};
-  if (typeof raw.retryable === "boolean") options.retryable = raw.retryable;
-  if (isSideEffectDelivered(raw.sideEffectDelivered)) options.sideEffectDelivered = raw.sideEffectDelivered;
-  if (typeof raw.hint === "string") options.hint = raw.hint;
-    const error = 
-    new OmniError(code, typeof raw.message === "string" && raw.message !== "" ? raw.message : "Remote relay error", options).toPayload();
-  return { ...payload, ok: false, error };
+export interface RemoteDriverProxyOptions {
+  host?: string;
+}
+export interface RemoteTargetsOptions extends C.TargetsOptions {
+  host?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
-/** Rebuild a structured OmniError from a failure envelope without losing fields. */
-export function envelopeToOmniError(envelope: OmniEnvelope<unknown>): OmniError | null {
-  if (envelope.ok) return null;
-  const normalized = normalizeEnvelope(envelope);
-  if (normalized.ok) return null;
-  const payload = normalized.error;
-  const options: OmniErrorOptions = {
-    retryable: payload.retryable, sideEffectDelivered: payload.sideEffectDelivered
-  }; if (payload.hint !== undefined) options.hint = payload.hint; return new OmniError(payload.code, payload.message, options);
-}
+const isEnv = (v: unknown): v is C.OmniEnvelope<unknown> =>
+  isRecord(v) &&
+  (v.ok === true || (v.ok === false && isRecord(v.error) && typeof v.error.message === "string"));
 
-/** HTTP client for a remote omni-use relay. Server envelopes pass through (normalized); transport failures raise target_offline. */
+const toErr = (r: Record<string, unknown>) =>
+  new OmniError(
+    C.isOmniErrorCode(r.code) ? r.code : "internal_error",
+    str(r.message) ?? "Remote relay error",
+    compact({
+      retryable: typeof r.retryable === "boolean" ? r.retryable : undefined,
+      sideEffectDelivered: C.isSideEffectDelivered(r.sideEffectDelivered)
+        ? r.sideEffectDelivered
+        : undefined,
+      hint: str(r.hint),
+    }),
+  );
+
+const normEnv = <T>(p: C.OmniEnvelope<T>): C.OmniEnvelope<T> =>
+  p.ok
+    ? p
+    : { ...p, ok: false, error: toErr(p.error as unknown as Record<string, unknown>).toPayload() };
+
+export const envelopeToOmniError = (env: C.OmniEnvelope<unknown>) =>
+  env.ok ? null : toErr(env.error as unknown as Record<string, unknown>);
+
+const httpErr = (host: string, status: number, detail: string) => {
+  const denied = status === 401 || status === 403;
+  return new OmniError(
+    denied ? "permission_denied" : "internal_error",
+    `Relay "${host}" HTTP ${status} ${detail}`,
+    compact({
+      retryable: false,
+      sideEffectDelivered: "no" as const,
+      hint: denied ? "Check bearer token." : undefined,
+    }),
+  );
+};
+
 export class RemoteRelayClient {
-  private readonly options: RemoteRelayClientOptions;
-  private readonly fetchImpl: typeof fetch;
-  private readonly defaultToken: string | undefined
-  private readonly timeoutMs: number;
+  private fetchFn: typeof fetch;
+  private defaultToken?: string;
+  private timeoutMs: number;
 
-  constructor(options: RemoteRelayClientOptions = {}) {
-    this.options = options;
-    const fetchSource = options.fetch ?? globalThis.fetch;
-    this.fetchImpl = (input, init) => fetchSource(input, init);
-    const token = options.token ?? options.env?.[RELAY_TOKEN_ENV] ?? process.env[RELAY_TOKEN_ENV];
-    this.defaultToken = token !== undefined && token !== "" ? token : undefined
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  constructor(private opts: RemoteRelayClientOptions = {}) {
+    const src = opts.fetch ?? globalThis.fetch;
+    this.fetchFn = (input, init) => src(input, init);
+    this.defaultToken =
+      (opts.token ?? opts.env?.[RELAY_TOKEN_ENV] ?? process.env[RELAY_TOKEN_ENV]) || undefined;
+    this.timeoutMs = opts.timeoutMs ?? 30_000;
   }
 
-  private endpointFor(host: string, call?: RemoteCallOptions): RemoteRelayEndpoint {
-    const entry = this.options.hosts?.[host];
-    let baseUrl = this.options.baseUrl;
-    let token = this.defaultToken;
-    if (typeof entry === "string") baseUrl = entry;
-    else if (entry !== undefined) { baseUrl = entry.baseUrl; if (entry.token !== undefined && entry.token !== "") token = entry.token; }
-    if (baseUrl === undefined) {
-      const safeHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-      baseUrl = `${this.options.protocol ?? "http"}://${safeHost}:${this.options.defaultPort ?? RELAY_DEFAULT_PORT}`;
+  private epFor(host: string, call?: RemoteCallOptions): RemoteRelayEndpoint {
+    const e = this.opts.hosts?.[host];
+    let baseUrl = typeof e === "string" ? e : (e?.baseUrl ?? this.opts.baseUrl);
+    const token = call?.token ?? (typeof e === "object" && e.token ? e.token : this.defaultToken);
+    if (!baseUrl) {
+      const h = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+      baseUrl = `${this.opts.protocol ?? "http"}://${h}:${this.opts.defaultPort ?? RELAY_DEFAULT_PORT}`;
     }
-    if (call?.token !== undefined) token = call.token;
-    const normalized = baseUrl.replace(/\/+$/, "");
-    return { baseUrl: normalized, ...(token !== undefined ? { token } : {}) };
+    return compact({ baseUrl: baseUrl.replace(/\/+$/, ""), token });
   }
 
-  private async requestRaw(
-    host: string, method: "GET" | "POST", path: string, body?: unknown, call?: RemoteCallOptions
-  ): Promise<{ status: number; ok: boolean; payload: unknown }> {
-    const endpoint = this.endpointFor(host, call);
-    const url = `${endpoint.baseUrl}${path}`;
-    const timeoutMs = call?.timeoutMs ?? this.timeoutMs;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs > 0) timer = setTimeout(() => controller.abort(), timeoutMs);
-    const onExternalAbort = (): void => controller.abort();
-    if (call?.signal !== undefined) {
-      if (call.signal.aborted) controller.abort();
-      else call.signal.addEventListener("abort", onExternalAbort, { once: true });
-    }
-    const headers: Record<string, string> = {
-      Accept: "application/json", ...(this.options.headers ?? {}), ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      ...(endpoint.token !== undefined ? { Authorization: `Bearer ${endpoint.token}` } : {})
-    }; let response: Response; let text: string; try {
-      response = await this.fetchImpl(url, {
-        method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), signal: controller.signal
-      }); text = await response.text();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new OmniError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
-        retryable: true, sideEffectDelivered: "no", hint: "Check that the remote omni-use relay is running, the host address is reachable, then retry.", cause: error
+  private async reqRaw(
+    host: string,
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    call?: RemoteCallOptions,
+  ): Promise<[number, boolean, unknown]> {
+    const ep = this.epFor(host, call);
+    const ms = call?.timeoutMs ?? this.timeoutMs;
+    const ctrl = new AbortController();
+    const timer = ms > 0 ? setTimeout(() => ctrl.abort(), ms) : undefined;
+    const onAbort = () => ctrl.abort();
+    if (call?.signal)
+      call.signal.aborted
+        ? ctrl.abort()
+        : call.signal.addEventListener("abort", onAbort, { once: true });
+    let res: Response;
+    let text: string;
+    try {
+      const headers = compact({
+        Accept: "application/json",
+        ...this.opts.headers,
+        ...(body != null ? { "Content-Type": "application/json" } : {}),
+        ...(ep.token ? { Authorization: `Bearer ${ep.token}` } : {}),
+      }) as Record<string, string>;
+      res = await this.fetchFn(`${ep.baseUrl}${path}`, {
+        method,
+        headers,
+        signal: ctrl.signal,
+        ...(body != null ? { body: JSON.stringify(body) } : {}),
       });
+      text = await res.text();
+    } catch (cause) {
+      throw new OmniError(
+        "target_offline",
+        `Relay "${host}" unreachable at ${ep.baseUrl}: ${errMsg(cause)}`,
+        { hint: "Check remote relay.", cause },
+      );
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      call?.signal?.removeEventListener("abort", onExternalAbort);
+      if (timer) clearTimeout(timer);
+      call?.signal?.removeEventListener("abort", onAbort);
     }
-    let payload: unknown = undefined
-    if (text.trim() !== "") {
-      try {
-        payload = JSON.parse(text) as unknown;
-      } catch {
-        if (!response.ok) {
-          const code: OmniErrorCode = response.status === 401 || response.status === 403 ? "permission_denied" : "internal_error";
-          const options: OmniErrorOptions = {
-            retryable: false, sideEffectDelivered: "no", ...(code === "permission_denied" ? { hint: "Configure the correct bearer token for this relay host." } : {})
-          };
-          throw new OmniError(code, `Relay host "${host}" returned HTTP ${response.status} with a non-JSON body.`, options);
-        }
-        throw new OmniError("internal_error", `Relay host "${host}" returned invalid JSON: ${text.slice(0, 200)}`);
-      }
+    if (!text.trim()) return [res.status, res.ok, undefined];
+    try {
+      return [res.status, res.ok, JSON.parse(text) as unknown];
+    } catch {
+      if (!res.ok) throw httpErr(host, res.status, "non-JSON body");
+      throw intErr(`Relay "${host}" invalid JSON: ${text.slice(0, 200)}`);
     }
-    return { status: response.status, ok: response.ok, payload };
   }
 
-  private async requestEnvelope<T>(
-    host: string, path: string, body: Record<string, unknown>, call?: RemoteCallOptions
-  ): Promise<OmniEnvelope<T>> {
-    const { status, ok, payload } = await this.requestRaw(host, "POST", path, body, call);
-    if (isEnvelopePayload(payload)) return normalizeEnvelope(payload as OmniEnvelope<T>); if (!ok) {
-      const code: OmniErrorCode = status === 401 || status === 403 ? "permission_denied" : "internal_error";
-      const options: OmniErrorOptions = {
-        retryable: false, sideEffectDelivered: "no", ...(code === "permission_denied" ? { hint: "Configure the correct bearer token for this relay host." } : {})
-      };
-      throw new OmniError(code, `Relay host "${host}" returned HTTP ${status} without an OmniEnvelope.`, options);
-    }
-    throw new OmniError("internal_error", `Relay host "${host}" returned a non-envelope JSON response.`);
-  }
-
-  private callOptions(options: RemoteCallOptions): RemoteCallOptions {
-    return {
-      ...(options.token !== undefined ? { token: options.token } : {}), ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}), ...(options.signal !== undefined ? { signal: options.signal } : {})
-    };
+  private async post<T>(
+    host: string,
+    path: string,
+    opts: object,
+    target?: string,
+  ): Promise<C.OmniEnvelope<T>> {
+    const { token, timeoutMs, signal, ...body } = opts as Record<string, unknown> &
+      RemoteCallOptions;
+    const [status, ok, payload] = await this.reqRaw(
+      host,
+      "POST",
+      path,
+      target != null ? { ...body, target } : body,
+      compact({ token, timeoutMs, signal }),
+    );
+    if (isEnv(payload)) return normEnv(payload as C.OmniEnvelope<T>);
+    if (!ok) throw httpErr(host, status, "no OmniEnvelope");
+    throw intErr(`Relay "${host}" non-envelope response.`);
   }
 
   async health(host = "localhost", call?: RemoteCallOptions): Promise<RelayHealth> {
-    const { ok, payload } = await this.requestRaw(host, "GET", "/health", undefined, call);
-    if (!ok || !isRecord(payload) || payload.ok !== true) {
-      throw new OmniError("target_offline", `Relay host "${host}" failed its health check.`, {
-        retryable: true, sideEffectDelivered: "no", hint: "Check that the remote omni-use relay is running and healthy."
-      });
-    }
+    const [, ok, p] = await this.reqRaw(host, "GET", "/health", undefined, call);
+    if (!ok || !isRecord(p) || p.ok !== true)
+      throw omniErr(
+        "target_offline",
+        `Relay "${host}" failed health check.`,
+        "Check relay health.",
+      );
     return {
-      ok: true, host: typeof payload.host === "string" ? payload.host : "", surfaces: Array.isArray(payload.surfaces) ? (payload.surfaces as Surface[]) : [], version: typeof payload.version === "string" ? payload.version : ""
+      ok: true,
+      host: str(p.host) ?? "",
+      surfaces: Array.isArray(p.surfaces) ? (p.surfaces as C.Surface[]) : [],
+      version: str(p.version) ?? "",
     };
   }
 
-  async targets(host: string, options: TargetsOptions & RemoteCallOptions = {}): Promise<OmniEnvelope<TargetsData>> {
-    const { token, timeoutMs, signal, ...protocol } = options;
-    const body: Record<string, unknown> = {};
-    if (protocol.surface !== undefined) body.surface = protocol.surface;
-    if (protocol.includeCapabilities !== undefined) body.includeCapabilities = protocol.includeCapabilities;
-    return this.requestEnvelope<TargetsData>(host, "/v1/targets", body, this.callOptions({ token, timeoutMs, signal }));
-  }
-
-  async snapshot(host: string, target: string, options: SnapshotRequestOptions & { sessionId?: string } & RemoteCallOptions = {}): Promise<OmniEnvelope<SnapshotEnvelopeData>> {
-    const { token, timeoutMs, signal, ...protocol } = options;
-    return this.requestEnvelope<SnapshotEnvelopeData>(host, "/v1/snapshot", { ...protocol, target }, this.callOptions({ token, timeoutMs, signal }));
-  }
-
-  async act(host: string, target: string, req: ActRequest & { sessionId?: string } & RemoteCallOptions): Promise<OmniEnvelope<ActResult>> {
-    const { token, timeoutMs, signal, ...protocol } = req;
-    return this.requestEnvelope<ActResult>(host, "/v1/act", { ...protocol, target }, this.callOptions({ token, timeoutMs, signal }));
-  }
-
-  async wait(host: string, target: string, req: WaitRequest & { sessionId?: string } & RemoteCallOptions): Promise<OmniEnvelope<WaitResult>> {
-    const { token, timeoutMs, signal, ...protocol } = req;
-    return this.requestEnvelope<WaitResult>(host, "/v1/wait", { ...protocol, target }, this.callOptions({ token, timeoutMs, signal }));
-  }
-
-  async screenshot(host: string, target: string, req: ScreenshotRequest & { sessionId?: string } & RemoteCallOptions = {}): Promise<OmniEnvelope<ScreenshotResult>> {
-    const { token, timeoutMs, signal, ...protocol } = req;
-    return this.requestEnvelope<ScreenshotResult>(host, "/v1/screenshot", { ...protocol, target }, this.callOptions({ token, timeoutMs, signal }));
-  }
-
-  async session(host: string, req: SessionRequest & RemoteCallOptions): Promise<OmniEnvelope<SessionData>> { const { token, timeoutMs, signal, ...protocol } = req; return this.requestEnvelope<SessionData>(host, "/v1/session", { ...protocol }, this.callOptions({ token, timeoutMs, signal })); }
+  targets = (h: string, o: C.TargetsOptions & RemoteCallOptions = {}) =>
+    this.post<C.TargetsData>(h, "/v1/targets", o);
+  snapshot = (
+    h: string,
+    t: string,
+    o: C.SnapshotRequestOptions & { sessionId?: string } & RemoteCallOptions = {},
+  ) => this.post<C.SnapshotEnvelopeData>(h, "/v1/snapshot", o, t);
+  act = (h: string, t: string, r: C.ActRequest & { sessionId?: string } & RemoteCallOptions) =>
+    this.post<C.ActResult>(h, "/v1/act", r, t);
+  wait = (h: string, t: string, r: C.WaitRequest & { sessionId?: string } & RemoteCallOptions) =>
+    this.post<C.WaitResult>(h, "/v1/wait", r, t);
+  screenshot = (
+    h: string,
+    t: string,
+    r: C.ScreenshotRequest & { sessionId?: string } & RemoteCallOptions = {},
+  ) => this.post<C.ScreenshotResult>(h, "/v1/screenshot", r, t);
+  session = (h: string, r: C.SessionRequest & RemoteCallOptions) =>
+    this.post<C.SessionData>(h, "/v1/session", r);
 }
 
-interface RemoteTargetParts {
-  host: string;
-  innerTarget: string;
-  remoteTarget: string;
+function splitRemote(target: string | C.ParsedTarget): [string, string, string] {
+  const parsed = typeof target === "string" ? C.parseTarget(target) : target;
+  const full = C.formatTarget(parsed);
+  if (!parsed.remote) throw badArg(`Target "${full}" is not remote.`);
+  const inner = { ...parsed } as C.ParsedTarget & { remote?: string };
+  delete inner.remote;
+  return [parsed.remote, C.formatTarget(inner), full];
 }
 
-function splitRemoteTarget(target: string | ParsedTarget): RemoteTargetParts {
-  const parsed = typeof target === "string" ? parseTarget(target) : target;
-  const remoteTarget = formatTarget(parsed);
-  if (parsed.remote === undefined) {
-    throw new OmniError("invalid_argument", `Target "${remoteTarget}" is not remote; expected remote:<host>/<innerTarget>.`, {
-      hint: `Prefix the target with remote:<host>/, e.g. remote:cortana/${remoteTarget}.`
-    });
-  }
-  const host = parsed.remote; const innerParsed = { ...parsed } as ParsedTarget & { remote?: string };
-  delete innerParsed.remote; return { host, innerTarget: formatTarget(innerParsed), remoteTarget };
-}
-
-function rawTargetForError(target: string | ParsedTarget): string | undefined {
-  if (typeof target === "string") return target; try {
-    return formatTarget(target);
-  } catch {
-    return undefined
-  }
-}
-
-/** Router-shaped proxy rewriting `remote:<host>/<innerTarget>` requests to the target host relay. */
 export class RemoteDriverProxy {
   constructor(
-    private readonly client: RemoteRelayClient, private readonly options: RemoteDriverProxyOptions = {}
+    private client: RemoteRelayClient,
+    private opts: RemoteDriverProxyOptions = {},
   ) {}
 
-  private async forward<T>(
-    target: string | ParsedTarget, call: (parts: RemoteTargetParts) => Promise<OmniEnvelope<T>>
-  ): Promise<OmniEnvelope<T>> {
-    let parts: RemoteTargetParts; try {
-      parts = splitRemoteTarget(target);
-    } catch (error) { return toErrorEnvelope(error, rawTargetForError(target)); }
+  private async fwd<T>(
+    t: string | C.ParsedTarget,
+    fn: (h: string, i: string) => Promise<C.OmniEnvelope<T>>,
+  ) {
+    let errTarget: string | undefined;
     try {
-      return await call(parts);
-    } catch (error) { return toErrorEnvelope(error, parts.remoteTarget); }
+      const [h, inner, full] = splitRemote(t);
+      errTarget = full;
+      return await fn(h, inner);
+    } catch (e) {
+      if (!errTarget) {
+        try {
+          errTarget = typeof t === "string" ? t : C.formatTarget(t);
+        } catch {}
+      }
+      return C.toErrorEnvelope(e, errTarget);
+    }
   }
 
-  async targets(options: TargetsOptions & { host?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<OmniEnvelope<TargetsData>> {
-    const { host: explicitHost, ...rest } = options; const host = explicitHost ?? this.options.host; if (host === undefined) {
-      return toErrorEnvelope(
-        new OmniError("invalid_argument", "Remote targets() requires a host.", {
-          hint: "Pass { host } or configure RemoteDriverProxy(client, { host })."
-        })
-      );
-    }
+  async targets(opts: RemoteTargetsOptions = {}): Promise<C.OmniEnvelope<C.TargetsData>> {
+    const { host = this.opts.host, ...rest } = opts;
+    if (!host) return C.toErrorEnvelope(badArg("Remote targets() requires host."));
     try {
       return await this.client.targets(host, rest);
-    } catch (error) { return toErrorEnvelope(error); }
+    } catch (e) {
+      return C.toErrorEnvelope(e);
+    }
   }
 
-  snapshot(target: string | ParsedTarget, opts: SnapshotRequestOptions & { sessionId?: string } = {}): Promise<OmniEnvelope<SnapshotEnvelopeData>> { return this.forward(target, (p) => this.client.snapshot(p.host, p.innerTarget, opts)); }
+  snapshot = (
+    t: string | C.ParsedTarget,
+    o: C.SnapshotRequestOptions & { sessionId?: string } = {},
+  ) => this.fwd(t, (h, i) => this.client.snapshot(h, i, o));
+  act = (t: string | C.ParsedTarget, r: C.ActRequest & { sessionId?: string }) =>
+    this.fwd(t, (h, i) => this.client.act(h, i, r));
+  wait = (t: string | C.ParsedTarget, r: C.WaitRequest & { sessionId?: string }) =>
+    this.fwd(t, (h, i) => this.client.wait(h, i, r));
+  screenshot = (t: string | C.ParsedTarget, r: C.ScreenshotRequest & { sessionId?: string } = {}) =>
+    this.fwd(t, (h, i) => this.client.screenshot(h, i, r));
 
-    act(target: string | ParsedTarget, req: ActRequest & { sessionId?: string }): Promise<OmniEnvelope<ActResult>> {
-    return this.forward(target, (p) => this.client.act(p.host, p.innerTarget, req));
-  }
-
-    wait(target: string | ParsedTarget, req: WaitRequest & { sessionId?: string }): Promise<OmniEnvelope<WaitResult>> {
-    return this.forward(target, (p) => this.client.wait(p.host, p.innerTarget, req));
-  }
-
-  screenshot(target: string | ParsedTarget, req: ScreenshotRequest & { sessionId?: string } = {}): Promise<OmniEnvelope<ScreenshotResult>> { return this.forward(target, (p) => this.client.screenshot(p.host, p.innerTarget, req)); }
-
-  async session(req: SessionRequest & { host?: string }): Promise<OmniEnvelope<SessionData>> {
-    const { host: explicitHost, ...sessionReq } = req; let host = explicitHost ?? this.options.host; let targetForError: string | undefined
-    const request = { ...sessionReq } as SessionRequest; if (request.target !== undefined) {
+  async session(req: C.SessionRequest & { host?: string }): Promise<C.OmniEnvelope<C.SessionData>> {
+    const { host: explicit, ...rest } = req;
+    let host = explicit ?? this.opts.host;
+    let errTarget: string | undefined;
+    const request = { ...rest } as C.SessionRequest;
+    if (request.target != null) {
       try {
-        const parts = splitRemoteTarget(request.target);
-        host = parts.host;
-        request.target = parts.innerTarget;
-        targetForError = parts.remoteTarget;
-      } catch (error) { if (host === undefined) return toErrorEnvelope(error, request.target); targetForError = request.target; }
+        const [h, inner, full] = splitRemote(request.target);
+        host = h;
+        request.target = inner;
+        errTarget = full;
+      } catch (e) {
+        if (!host) return C.toErrorEnvelope(e, request.target);
+        errTarget = request.target;
+      }
     }
-    if (host === undefined) {
-      return toErrorEnvelope(
-        new OmniError("invalid_argument", "Remote session() requires a remote target or host.", {
-          hint: "Pass a remote:<host>/<innerTarget> target, { host }, or configure RemoteDriverProxy(client, { host })."
-        }), targetForError
-      );
-    }
+    if (!host) return C.toErrorEnvelope(badArg("Remote session() requires host."), errTarget);
     try {
       return await this.client.session(host, request);
-    } catch (error) { return toErrorEnvelope(error, targetForError); }
+    } catch (e) {
+      return C.toErrorEnvelope(e, errTarget);
+    }
   }
 }
 
-export function createRemoteDriverProxy(client: RemoteRelayClient, options: RemoteDriverProxyOptions = {}): RemoteDriverProxy { return new RemoteDriverProxy(client, options); }
+export const createRemoteDriverProxy = (
+  client: RemoteRelayClient,
+  opts: RemoteDriverProxyOptions = {},
+) => new RemoteDriverProxy(client, opts);

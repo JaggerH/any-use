@@ -1,282 +1,191 @@
-import {
-  OmniError, assertNoChallengeDeep, buildSnapshot, cachedExecProbe, createStdioMcpCaller, findField, imageDimensions, isRecord, mapUpstreamError, mcpData, mcpText,
-  mimeForFormat, nodesFromAny, normalizeFormat, num, stripDataUrl, str, waitConditions, waitForSnapshot, type A11yNode, type ActRequest, type ActResult,
-  type BrowserTarget, type DriverTargetInfo, type ExecCommandFn, type McpToolCaller, type McpToolResult, type ScreenshotRequest, type ScreenshotResult, type SnapshotBuildResult, type SnapshotRequestOptions, type WaitClock, type WaitRequest, type WaitResult
-} from "@omni-use/core";
+import * as C from "@omni-use/core";
+import { compact, isRecord, num, omniErr, str, unsupErr } from "@omni-use/core";
+import { browserActResult, browserTargetInfo, needBrowserArg } from "./common.js";
 
 export interface ChromeDevtoolsMcpCallerOptions {
   command?: string;
   args?: string[];
 }
-
-/** Default stdio MCP client for official Google `chrome-devtools-mcp`. */
-export async function createChromeDevtoolsMcpCaller(
-  options: ChromeDevtoolsMcpCallerOptions = {}
-): Promise<McpToolCaller & { close(): Promise<void> }> {
-  return createStdioMcpCaller({
-    command: options.command ?? "npx", args: options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"], name: "omni-use-driver-browser"
+export const createChromeDevtoolsMcpCaller = (opts: ChromeDevtoolsMcpCallerOptions = {}) =>
+  C.createStdioMcpCaller({
+    command: opts.command ?? "npx",
+    args: opts.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"],
+    name: "omni-use-driver-browser",
   });
-}
 
 export interface ChromeDevtoolsMcpOptions {
   browser: "chrome" | "edge";
-  caller?: McpToolCaller;
+  caller?: C.McpToolCaller;
   command: string;
   args: string[];
-  exec: ExecCommandFn;
+  exec: C.ExecCommandFn;
   timeoutMs: number;
 }
-
-interface ParsedPage {
-  pageId: number;
-  id: string;
-  title?: string;
-  url?: string;
-  selected: boolean;
+export interface BrowserSnapshotOutput {
+  result: C.SnapshotBuildResult;
+  nodes: C.A11yNode[];
 }
 
-function parsePagesText(text: string): Array<Record<string, unknown>> {
-  const pages: Array<Record<string, unknown>> = []; for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
-    const match = /^(\d+)[:.)]?\s+(.*)$/.exec(trimmed);
-    if (match === null) continue;
-    const pageId = Number.parseInt(match[1] as string, 10);
-    let rest = (match[2] as string).trim();
-    const selected = /\[selected\]|\(selected\)|\bselected\b/i.test(rest);
-    rest = rest.replace(/\[selected\]|\(selected\)/gi, "").replace(/\s*isolatedContext=\S+/g, "").trim(); let title: string | undefined
-    let url: string | undefined
-    const titledWithUrl = /^(.*?)\s*\((https?:\/\/[^)]*)\)/.exec(rest); if (titledWithUrl !== null) {
-      title = (titledWithUrl[1] as string).trim() || undefined
-      url = (titledWithUrl[2] as string).trim();
-    } else {
-      const urlMatch = /(https?:\/\/\S+)/.exec(rest);
-      url = urlMatch?.[1];
-      const withoutUrl = urlMatch !== null ? rest.replace(urlMatch[0], "").trim() : rest;
-      title = withoutUrl !== "" ? withoutUrl : undefined
-    }
-    const page: Record<string, unknown> = { id: pageId, pageId, selected };
-    if (title !== undefined) page.title = title;
-    if (url !== undefined) page.url = url;
-    pages.push(page);
-  }
-  return pages;
+function parsePagesText(text: string): Record<string, unknown>[] {
+  return text.split(/\r?\n/).flatMap((line) => {
+    const m = /^(\d+)[:.)]?\s+(.*)$/.exec(line.trim());
+    if (!m) return [];
+    const pageId = +m[1]!;
+    const selected = /\[selected\]|\(selected\)|\bselected\b/i.test(m[2]!);
+    const rest = m[2]!
+      .replace(/\[selected\]|\(selected\)/gi, "")
+      .replace(/\s*isolatedContext=\S+/g, "")
+      .trim();
+    const titled = /^(.*?)\s*\((https?:\/\/[^)]*)\)/.exec(rest);
+    const um = titled ? null : /(https?:\/\/\S+)/.exec(rest);
+    const url = titled ? titled[2]!.trim() : um?.[1];
+    const title = (titled ? titled[1]! : um ? rest.replace(um[0], "") : rest).trim() || undefined;
+    return [compact({ id: pageId, pageId, selected, title, url })];
+  });
 }
 
-/**
- * Thin wrapper around official Google `chrome-devtools-mcp` (v1.17.0):
- * page-scoped tools require numeric `pageId`, `wait_for.text` is string[],
- * `click` has no right-click button argument.
- */
 export class ChromeDevtoolsMcpUpstream {
-  private caller: McpToolCaller | undefined
-  private ownedCaller: (McpToolCaller & { close(): Promise<void> }) | undefined
-  private readonly pageIdByTab = new Map<string, number>();
+  private readonly mcp: C.LazyMcpClient;
+  private readonly pageIds = new Map<string, number>();
 
-  constructor(private readonly opts: ChromeDevtoolsMcpOptions) { this.caller = opts.caller; }
-
-  async available(): Promise<boolean> {
-    if (this.opts.caller !== undefined) return true; return cachedExecProbe(this.opts.exec, "chrome-devtools-mcp:--version", async () =>
-      (
-        await this.opts.exec("npx", ["--no-install", "chrome-devtools-mcp", "--version"], {
-          timeoutMs: 5000
-        })
-      ).exitCode === 0
+  constructor(private readonly opts: ChromeDevtoolsMcpOptions) {
+    this.mcp = new C.LazyMcpClient(opts.caller, () =>
+      createChromeDevtoolsMcpCaller({ command: opts.command, args: opts.args }),
     );
   }
 
-  async close(): Promise<void> {
-    if (this.ownedCaller !== undefined) {
-      await this.ownedCaller.close(); this.ownedCaller = undefined
-      this.caller = undefined
-    }
-  }
+  available = () =>
+    this.opts.caller
+      ? Promise.resolve(true)
+      : C.cachedExecProbe(
+          this.opts.exec,
+          "chrome-devtools-mcp:--version",
+          async () =>
+            (
+              await this.opts.exec("npx", ["--no-install", "chrome-devtools-mcp", "--version"], {
+                timeoutMs: 5000,
+              })
+            ).exitCode === 0,
+        );
+  close = () => this.mcp.close();
 
-  private async tool(name: string, args: Record<string, unknown> = {}): Promise<McpToolResult> {
-        if (this.caller === undefined) {
-      this.ownedCaller = await createChromeDevtoolsMcpCaller({ command: this.opts.command, args: this.opts.args });
-      this.caller = this.ownedCaller;
-    }
-    try {
-      const result = await this.caller(name, args); if (result.isError === true) {
-        throw mapUpstreamError(mcpText(result) || `chrome-devtools-mcp tool ${name} failed`);
-      }
-      return result;
-    } catch (error) { throw mapUpstreamError(error); }
-  }
-
-  private parsePagesResult(result: McpToolResult): ParsedPage[] {
-    const data = mcpData(result); let raw: unknown = data; if (isRecord(data)) {
-      for (const key of ["pages", "result", "items"]) {
-        if (Array.isArray(data[key])) {
-          raw = data[key];
-          break;
-        }
-      }
-    }
+  private async listPages() {
+    const res = await this.mcp.call("list_pages", {});
+    const data = C.mcpData(res);
+    let raw: unknown = isRecord(data) ? (data.pages ?? data.result ?? data.items ?? data) : data;
     if (typeof raw === "string") raw = parsePagesText(raw);
-    if (!Array.isArray(raw)) { const text = mcpText(result); raw = text.trim() !== "" ? parsePagesText(text) : []; }
-    if (!Array.isArray(raw)) return []; const pages: ParsedPage[] = []; raw.forEach((entry, index) => {
-      if (!isRecord(entry)) return;
-      const numericId = num(entry.id) ?? num(entry.pageId) ?? num(entry.__pageId);
-      const pageId = numericId ?? index + 1;
-      const id = str(entry.id) ?? str(entry.pageId) ?? String(pageId);
-      const title = str(entry.title) ?? str(entry.name);
-      const url = str(entry.url);
-      pages.push({
-        pageId, id, ...(title !== undefined ? { title } : {}), ...(url !== undefined ? { url } : {}), selected: entry.selected === true || entry.active === true
-      });
-    }); return pages;
+    if (!Array.isArray(raw)) raw = parsePagesText(C.mcpText(res));
+    this.pageIds.clear();
+    return (raw as unknown[]).filter(isRecord).map((e, i) => {
+      const pageId = num(e.id) ?? num(e.pageId) ?? num(e.__pageId) ?? i + 1;
+      const id = str(e.id) ?? str(e.pageId) ?? String(pageId);
+      this.pageIds.set(id, pageId);
+      return {
+        pageId,
+        id,
+        title: str(e.title) ?? str(e.name),
+        url: str(e.url),
+        selected: e.selected === true || e.active === true,
+      };
+    });
   }
 
-    private async listPages(): Promise<ParsedPage[]> {
-    const pages = this.parsePagesResult(await this.tool("list_pages", {}));
-    this.pageIdByTab.clear();
-    for (const page of pages) this.pageIdByTab.set(page.id, page.pageId);
-    return pages;
-  }
-
-  private async pageIdFor(target: BrowserTarget): Promise<number> {
-    if (target.tabId !== undefined) {
-      let pageId = this.pageIdByTab.get(target.tabId);
-      if (pageId === undefined) { await this.listPages(); pageId = this.pageIdByTab.get(target.tabId); }
-      if (pageId === undefined) {
-        throw new OmniError("not_found", `Unknown browser page "${target.tabId}".`, {
-          hint: "Call targets to list pages from chrome-devtools-mcp."
-        });
-      }
-      return pageId;
+  private async pageId(t: C.BrowserTarget) {
+    if (t.tabId != null) {
+      let id = this.pageIds.get(t.tabId);
+      if (id == null) (await this.listPages(), (id = this.pageIds.get(t.tabId)));
+      if (id == null) throw omniErr("not_found", `Unknown page "${t.tabId}".`);
+      await this.mcp.call("select_page", { pageId: id });
+      return id;
     }
-    const pages = await this.listPages(); const selected = pages.find((page) => page.selected) ?? pages[0]; if (selected === undefined) {
-      throw new OmniError("not_found", "chrome-devtools-mcp reported no open pages.", {
-        hint: "Open a page in Chrome, then call targets."
-      });
-    }
-    return selected.pageId;
+    const pages = await this.listPages();
+    const sel = pages.find((p) => p.selected) ?? pages[0];
+    if (!sel) throw omniErr("not_found", "No open pages.");
+    return sel.pageId;
   }
 
-    private async selectPage(target: BrowserTarget, pageId: number): Promise<void> {
-    if (target.tabId === undefined) return;
-    await this.tool("select_page", { pageId });
-  }
-
-  async targets(): Promise<DriverTargetInfo[]> {
-    const pages = await this.listPages(); return pages.map((page) => ({
-      target: `browser:${this.opts.browser}:${page.id}`,
-      surface: "browser" as const, active: page.selected, meta: { pageId: page.pageId, upstream: "chrome-devtools-mcp" }, ...(page.title !== undefined ? { title: page.title } : {}), ...(page.url !== undefined ? { url: page.url } : {})
-    }));
-  }
+  targets = async () =>
+    (await this.listPages()).map((p) =>
+      browserTargetInfo(
+        this.opts.browser,
+        p.id,
+        p.selected,
+        { pageId: p.pageId, upstream: "chrome-devtools-mcp" },
+        p.title,
+        p.url,
+      ),
+    );
 
   async snapshot(
-    target: BrowserTarget, opts: SnapshotRequestOptions
-  ): Promise<{ result: SnapshotBuildResult; nodes: A11yNode[] }> {
-    const pageId = await this.pageIdFor(target);
-    await this.selectPage(target, pageId);
-    const result = await this.tool("take_snapshot", { pageId });
-    const data = mcpData(result);
-    const text = mcpText(result);
-    assertNoChallengeDeep(text, data);
-    const nodes = nodesFromAny(data ?? text);
-    return { result: buildSnapshot(nodes, opts), nodes };
+    target: C.BrowserTarget,
+    opts: C.SnapshotRequestOptions,
+  ): Promise<BrowserSnapshotOutput> {
+    const res = await this.mcp.call("take_snapshot", { pageId: await this.pageId(target) });
+    const data = C.mcpData(res);
+    const text = C.mcpText(res);
+    C.assertNoChallengeDeep(text, data);
+    const nodes = C.nodesFromAny(data ?? text);
+    return { result: C.buildSnapshot(nodes, opts), nodes };
   }
 
-  async act(
-    target: BrowserTarget, req: ActRequest, upstreamRef: string | undefined
-  ): Promise<ActResult> {
-    const pageId = await this.pageIdFor(target); await this.selectPage(target, pageId); const uid =
-      upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
-    const requireUid = (): string => {
-      if (uid === undefined) {
-        throw new OmniError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot.`, {
-          hint: "Run snapshot first and pass one of its @eN refs."
-        });
-      }
-      return uid;
-    }; let tool: string; let args: Record<string, unknown>; switch (req.kind) {
-      case "click": tool = "click"; args = { pageId, uid: requireUid() };
-        break;
-      case "right-click":
-        throw new OmniError(
-          "unsupported_capability", "chrome-devtools-mcp click has no right-click/button argument.",
-          {
-            retryable: false, sideEffectDelivered: "no",
-            hint: "Set OMNI_USE_BROWSER_ENGINE=agent-browser to use `agent-browser click <ref> --button right`."
-          }
-        );
-      case "fill": case "type": tool = "fill"; args = { pageId, uid: requireUid(), value: req.text ?? "" };
-        break;
-      case "press":
-      case "key": {
-        const key = req.key ?? req.text;
-        if (key === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --key.`);
-        tool = "press_key"; args = { pageId, key };
-        break;
-      }
-      case "scroll":
-        if (req.direction === "left" || req.direction === "right") {
-          throw new OmniError("unsupported_capability", "chrome-devtools-mcp has no horizontal scroll tool.", {
-            hint: "Use vertical scroll (PageDown/PageUp) or switch to the agent-browser upstream."
-          });
-        }
-        tool = "press_key"; args = { pageId, key: req.direction === "up" ? "PageUp" : "PageDown" };
-        break;
-      case "navigate":
-      case "goto": {
-        const url = req.url ?? req.text;
-        if (url === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --url.`);
-        tool = "navigate_page"; args = { pageId, type: "url", url };
-        break;
-      }
-      case "open": {
-        const url = req.url ?? req.text;
-        if (url === undefined) throw new OmniError("invalid_argument", 'act "open" requires --url.');
-        tool = "new_page";
-        args = { url };
-        break;
-      }
-      case "hover": tool = "hover"; args = { pageId, uid: requireUid() };
-        break;
-      default:
-        throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to chrome-devtools-mcp.`, {
-          hint: "click, right-click (unsupported upstream), type, fill, press, key, scroll (up/down), navigate, goto, open and hover are mapped; use agent-browser for focus."
-        });
-    }
-    const result = await this.tool(tool, args); assertNoChallengeDeep(result); return {
-      kind: req.kind, sideEffectDelivered: "yes",
-      message: `chrome-devtools-mcp ${tool} completed`,
-      data: { upstream: "chrome-devtools-mcp", tool }, ...(req.ref !== undefined ? { ref: req.ref } : {})
-    };
+  async act(target: C.BrowserTarget, req: C.ActRequest, upRef?: string) {
+    const pageId = await this.pageId(target);
+    const k = req.kind;
+    const uid = () => needBrowserArg(upRef ?? req.ref?.replace(/^@/, ""), k, "ref");
+    let tool: string;
+    let args: Record<string, unknown>;
+    if (k === "click" || k === "hover") [tool, args] = [k, { pageId, uid: uid() }];
+    else if (k === "right-click")
+      throw unsupErr(
+        "chrome-devtools-mcp has no right-click.",
+        "Set OMNI_USE_BROWSER_ENGINE=agent-browser for right-click.",
+      );
+    else if (k === "fill" || k === "type")
+      [tool, args] = ["fill", { pageId, uid: uid(), value: req.text ?? "" }];
+    else if (k === "press" || k === "key")
+      [tool, args] = ["press_key", { pageId, key: needBrowserArg(req.key ?? req.text, k, "key") }];
+    else if (k === "scroll") {
+      if (req.direction === "left" || req.direction === "right")
+        throw unsupErr("No horizontal scroll tool.");
+      [tool, args] = ["press_key", { pageId, key: req.direction === "up" ? "PageUp" : "PageDown" }];
+    } else if (k === "navigate" || k === "goto" || k === "open") {
+      const url = needBrowserArg(req.url ?? req.text, k, "url");
+      [tool, args] =
+        k === "open" ? ["new_page", { url }] : ["navigate_page", { pageId, type: "url", url }];
+    } else throw unsupErr(`Action "${k}" unsupported by chrome-devtools-mcp.`);
+    C.assertNoChallengeDeep(await this.mcp.call(tool, args));
+    return browserActResult(req, "chrome-devtools-mcp", tool);
   }
 
-  async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
-    const conditions = waitConditions(req);
-    if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
-    if (req.text !== undefined && req.gone === undefined && req.enabled === undefined) {
-      const pageId = await this.pageIdFor(target);
-      await this.selectPage(target, pageId);
-      const start = clock.now();
-      await this.tool("wait_for", {
-        pageId, text: [req.text], ...(req.timeoutMs !== undefined ? { timeout: req.timeoutMs } : {})
-      }); return { satisfied: true, elapsedMs: clock.now() - start, conditions, matched: { text: req.text } };
-    }
-    return waitForSnapshot(() => this.snapshot(target, { fullTree: true }).then((out) => out.result), req, clock);
-  }
+  wait = (target: C.BrowserTarget, req: C.WaitRequest, clock: C.WaitClock) =>
+    C.waitFastOrPoll(
+      req,
+      clock,
+      async (text) =>
+        void (await this.mcp.call(
+          "wait_for",
+          compact({ pageId: await this.pageId(target), text: [text], timeout: req.timeoutMs }),
+        )),
+      () => this.snapshot(target, { fullTree: true }).then((o) => o.result),
+    );
 
-  async screenshot(target: BrowserTarget, req: ScreenshotRequest): Promise<ScreenshotResult> {
-    const pageId = await this.pageIdFor(target); await this.selectPage(target, pageId); const format = normalizeFormat(req.format);
-    const result = await this.tool("take_screenshot", {
-      pageId, format, ...(req.fullPage === true ? { fullPage: true } : {})
-    }); assertNoChallengeDeep(result); const image = (result.content ?? []).find((item) => item.type === "image" && typeof item.data === "string");
-    let base64 = image?.data; let mimeType = image?.mimeType; if (base64 === undefined) {
-      const data = mcpData(result); if (isRecord(data)) {
-        base64 = str(findField(data, ["data", "base64", "image"])); mimeType = str(findField(data, ["mimeType", "mime"])) ?? mimeType;
-      } else if (typeof data === "string") { base64 = data; }
-    }
-    if (base64 === undefined) throw new OmniError("internal_error", "chrome-devtools-mcp take_screenshot returned no image data.");
-    base64 = stripDataUrl(base64);
-    const detectedFormat = mimeType?.includes("jpeg") ? "jpeg" : mimeType?.includes("webp") ? "webp" : format;
-    const data = mcpData(result); const dims = imageDimensions(base64); return {
-      data: base64, mimeType: mimeType ?? mimeForFormat(detectedFormat), format: detectedFormat, width: (isRecord(data) ? num(findField(data, ["width"])) : undefined) ?? dims.width, height: (isRecord(data) ? num(findField(data, ["height"])) : undefined) ?? dims.height
-    };
+  async screenshot(target: C.BrowserTarget, req: C.ScreenshotRequest) {
+    const fmt = C.normalizeFormat(req.format);
+    const res = await this.mcp.call(
+      "take_screenshot",
+      compact({
+        pageId: await this.pageId(target),
+        format: fmt,
+        fullPage: req.fullPage === true ? true : undefined,
+      }),
+    );
+    C.assertNoChallengeDeep(res);
+    const img = C.mcpImage(res);
+    const data = C.mcpData(res);
+    return C.normalizeScreenshotResult(
+      img ? { ...(isRecord(data) ? data : {}), ...img } : data,
+      fmt,
+      "chrome-devtools-mcp screenshot",
+    );
   }
 }

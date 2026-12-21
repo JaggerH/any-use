@@ -1,16 +1,22 @@
+import * as C from "@omni-use/core";
+import { badArg, compact, omniErr, unsupErr } from "@omni-use/core";
 import {
-  ACT_KINDS, INTERACTIVE_ROLES, OmniError, buildSnapshot, formatTarget, parseTarget, type A11yNode, type ActRequest, type ActResult, type DesktopTarget,
-  type DriverCapabilities, type DriverTargetInfo, type OmniDriver, type ParsedTarget, type ScreenshotRequest, type ScreenshotResult, type SnapshotBuildResult, type SnapshotRequestOptions, type SnapshotState, type WaitRequest, type WaitResult
-} from "@omni-use/core";
-import {
-  DESKTOP_INSTALL_HINTS, UNSUPPORTED_ENGINE_HINT, detectDesktopBackend, normalizeDesktopPlatform, unsupportedDesktopEngineError, type DesktopBackend, type DesktopBackendKind, type DesktopPlatform, type DesktopPermissions, type ExecCommandFn
+  DESKTOP_INSTALL_HINTS,
+  UNSUPPORTED_ENGINE_HINT,
+  detectDesktopBackend,
+  normalizeDesktopPlatform,
+  unsupportedDesktopEngineError,
+  type DesktopBackend,
+  type DesktopBackendDetectOptions,
+  type DesktopBackendKind,
+  type DesktopPermissions,
+  type DesktopPlatform,
 } from "./backend.js";
 
-export const SUPPORTED_DESKTOP_ACTIONS = [
-  "click", "right-click", "type", "fill", "press", "key", "scroll", "focus", "open"
-] as const;
+const ACTIONS = "click right-click type fill press key scroll focus open".split(" ");
+export const SUPPORTED_DESKTOP_ACTIONS = ACTIONS as readonly string[];
 
-export interface DesktopDriverCapabilities extends DriverCapabilities {
+export interface DesktopDriverCapabilities extends C.DriverCapabilities {
   platform: DesktopPlatform;
   backend: DesktopBackendKind | "none";
   installed: boolean;
@@ -18,353 +24,167 @@ export interface DesktopDriverCapabilities extends DriverCapabilities {
   actions: string[];
   installHints?: string[];
 }
-
-export interface DesktopA11yDriverOptions {
+export interface DesktopA11yDriverOptions extends DesktopBackendDetectOptions {
   backend?: DesktopBackend;
-  exec?: ExecCommandFn;
-  platform?: NodeJS.Platform | string;
-  env?: NodeJS.ProcessEnv;
-  timeoutMs?: number;
   now?: () => number;
   defaultWaitTimeoutMs?: number;
   defaultPollIntervalMs?: number;
 }
-
-interface StoredSnapshot {
-  state: SnapshotState;
-  refNodes: Map<string, A11yNode>;
+export interface DesktopBackendInfo {
+  kind: DesktopBackendKind | "none";
+  platform: DesktopPlatform;
+  installed: boolean;
 }
 
-const REF_PATTERN = /^@?e[0-9]+$/;
+const asDesktop = (t: C.ParsedTarget): C.DesktopTarget => {
+  if (t.surface !== "desktop") throw badArg(`Cannot handle ${t.surface} target`);
+  return t;
+};
 
-function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
-
-function normalizeRef(ref: string): string {
-  const trimmed = ref.trim(); if (!REF_PATTERN.test(trimmed)) {
-    throw new OmniError("invalid_argument", `Invalid ref "${ref}"`, {
-      hint: "Refs come from snapshot output and look like @e1, @e2, ..."
-    });
-  }
-  return trimmed.startsWith("@") ? trimmed : `@${trimmed}`;
-}
-
-function requireDesktopTarget(target: ParsedTarget): DesktopTarget {
-  if (target.surface !== "desktop") {
-    throw new OmniError("invalid_argument", `Desktop driver cannot handle ${target.surface} target`, {
-      hint: "Use desktop:app/<name> or desktop:window/<id>."
-    });
-  }
-  return target;
-}
-
-function nodeIsInteractive(node: A11yNode): boolean { if (typeof node.interactive === "boolean") return node.interactive; return INTERACTIVE_ROLES.has(node.role.toLowerCase()); }
-
-/** Mirror core buildSnapshot's pre-order ref assignment so refs map to live nodes. */
-function collectInteractiveRefs(nodes: A11yNode[]): Map<string, A11yNode> {
-  const map = new Map<string, A11yNode>(); let counter = 0; const stack: A11yNode[] = [...nodes].reverse(); while (stack.length > 0) {
-    const node = stack.pop() as A11yNode; if (nodeIsInteractive(node)) {
-      counter += 1;
-      map.set(`@e${counter}`, node);
-    }
-    if (node.children !== undefined) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i] as A11yNode);
-  }
-  return map;
-}
-
-function collectAllNodes(nodes: A11yNode[]): A11yNode[] {
-  const out: A11yNode[] = [];
-  const stack: A11yNode[] = [...nodes].reverse();
-    while (stack.length > 0) {
-    const node = stack.pop() as A11yNode;
-    out.push(node);
-    if (node.children !== undefined) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i] as A11yNode);
-  }
-  return out;
-}
-
-function findNodeByKey(nodes: A11yNode[], key: string): A11yNode | undefined {
-  const stack: A11yNode[] = [...nodes].reverse();
-    while (stack.length > 0) {
-    const node = stack.pop() as A11yNode;
-    if (node.key === key) return node;
-    if (node.children !== undefined) for (let i = node.children.length - 1; i >= 0; i -= 1) stack.push(node.children[i] as A11yNode);
-  }
-  return undefined
-}
-
-/**
- * Desktop accessibility driver implementing OmniDriver for
- * `desktop:app/<name>` and `desktop:window/<id>` targets.
- */
-export class DesktopA11yDriver implements OmniDriver {
+export class DesktopA11yDriver implements C.OmniDriver {
   readonly surface = "desktop" as const;
   readonly name = "desktop-a11y";
-  private readonly options: DesktopA11yDriverOptions;
-  private backendPromise?: Promise<DesktopBackend | null>;
-  private readonly lastSnapshots = new Map<string, StoredSnapshot>();
-  private readonly now: () => number;
+  private backendP?: Promise<DesktopBackend | null>;
+  private snaps = new Map<string, [C.SnapshotState, Map<string, C.A11yNode>]>();
 
-  constructor(options: DesktopA11yDriverOptions = {}) { this.options = options; this.now = options.now ?? (() => Date.now()); }
+  constructor(private opts: DesktopA11yDriverOptions = {}) {}
 
-  private getPlatform(): DesktopPlatform { return normalizeDesktopPlatform(this.options.platform ?? process.platform); }
-
-  private async getBackend(): Promise<DesktopBackend | null> {
-    if (this.backendPromise === undefined) {
-      if (this.options.backend !== undefined) {
-        this.backendPromise = Promise.resolve(this.options.backend);
-      } else {
-        this.backendPromise = detectDesktopBackend({
-          ...(this.options.exec !== undefined ? { exec: this.options.exec } : {}), ...(this.options.platform !== undefined ? { platform: this.options.platform } : {}),
-          ...(this.options.env !== undefined ? { env: this.options.env } : {}), ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {})
-        });
-      }
-    }
-    return this.backendPromise;
+  private getBackend() {
+    return (this.backendP ??=
+      this.opts.backend != null
+        ? Promise.resolve(this.opts.backend)
+        : detectDesktopBackend(
+            compact({
+              exec: this.opts.exec,
+              platform: this.opts.platform,
+              env: this.opts.env,
+              timeoutMs: this.opts.timeoutMs,
+            }),
+          ));
   }
 
-  private async requireBackend(): Promise<DesktopBackend> { const backend = await this.getBackend(); if (backend === null) throw unsupportedDesktopEngineError(); return backend; }
+  private async reqBackend() {
+    const b = await this.getBackend();
+    if (!b) throw unsupportedDesktopEngineError();
+    return b;
+  }
 
-  async backendInfo(): Promise<{ kind: DesktopBackendKind | "none"; platform: DesktopPlatform; installed: boolean; }> {
-    const backend = await this.getBackend(); return {
-      kind: backend?.kind ?? "none", platform: backend?.platform ?? this.getPlatform(), installed: backend !== null
+  async backendInfo(): Promise<DesktopBackendInfo> {
+    const b = await this.getBackend();
+    return {
+      kind: b?.kind ?? "none",
+      platform: b?.platform ?? normalizeDesktopPlatform(this.opts.platform ?? process.platform),
+      installed: b !== null,
     };
   }
 
   async capabilities(): Promise<DesktopDriverCapabilities> {
-    const backend = await this.getBackend(); if (backend === null) {
-      const platform = this.getPlatform(); return {
-        snapshot: false, act: false, wait: false, screenshot: false, targets: false, actions: [...SUPPORTED_DESKTOP_ACTIONS], permissions: { accessibility: false, screenRecording: false }, platform, backend: "none", installed: false, installHints: [...DESKTOP_INSTALL_HINTS],
-        notes: `No official desktop engine installed. ${UNSUPPORTED_ENGINE_HINT} ${DESKTOP_INSTALL_HINTS.join(" ")}`
-      };
-    }
-    const permissions = await backend.permissions(); return {
-      snapshot: true, act: true, wait: true, screenshot: true, targets: true, actions: [...SUPPORTED_DESKTOP_ACTIONS],
-      permissions: { accessibility: permissions.accessibility, screenRecording: permissions.screenRecording }, platform: backend.platform, backend: backend.kind, installed: true, installHints: [...DESKTOP_INSTALL_HINTS],
-      notes: `Official desktop engine (${backend.kind}) on ${backend.platform}; background-first with explicit foreground opt-in.`
+    const b = await this.getBackend();
+    const installed = b !== null;
+    const perms = b ? await b.permissions() : { accessibility: false, screenRecording: false };
+    return {
+      ...C.makeCaps(installed, ACTIONS),
+      actions: [...ACTIONS],
+      permissions: { ...perms },
+      platform: b?.platform ?? normalizeDesktopPlatform(this.opts.platform ?? process.platform),
+      backend: b?.kind ?? "none",
+      installed,
+      installHints: [...DESKTOP_INSTALL_HINTS],
+      notes: b
+        ? `Desktop engine (${b.kind}) on ${b.platform}.`
+        : `No desktop engine. ${UNSUPPORTED_ENGINE_HINT}`,
     };
   }
 
-  async targets(): Promise<DriverTargetInfo[]> {
-    const backend = await this.requireBackend(); const listing = await backend.targets(); return listing.map((info) => {
-      const canonical = formatTarget(parseTarget(info.target)); return {
-        ...info, target: canonical, surface: "desktop" as const, meta: { ...(info.meta ?? {}), backend: info.meta?.backend ?? backend.kind }
-      };
+  async targets() {
+    const b = await this.reqBackend();
+    return (await b.targets()).map((info) => ({
+      ...info,
+      target: C.formatTarget(C.parseTarget(info.target)),
+      surface: "desktop" as const,
+      meta: { ...info.meta, backend: info.meta?.backend ?? b.kind },
+    }));
+  }
+
+  async snapshot(target: C.ParsedTarget, opts: C.SnapshotRequestOptions = {}) {
+    const desktop = asDesktop(target);
+    const nodes = await (await this.reqBackend()).snapshot(desktop, opts);
+    const res = C.buildSnapshot(nodes, {
+      ...opts,
+      previous: opts.fullTree ? undefined : opts.previous,
     });
+    this.snaps.set(C.formatTarget(desktop), [res.state, C.indexInteractiveRefs(nodes)]);
+    return res;
   }
 
-  async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
-    const desktop = requireDesktopTarget(target);
-    const backend = await this.requireBackend();
-    const nodes = await backend.snapshot(desktop, opts);
-    const result = buildSnapshot(nodes, {
-      interactive: opts.interactive, query: opts.query, maxNodes: opts.maxNodes, maxDepth: opts.maxDepth, previous: opts.fullTree === true ? undefined : opts.previous
-    }); this.lastSnapshots.set(formatTarget(desktop), { state: result.state, refNodes: collectInteractiveRefs(nodes) }); return result;
+  async act(target: C.ParsedTarget, req: C.ActRequest) {
+    const desktop = asDesktop(target);
+    const b = await this.reqBackend();
+    const k = req.kind;
+    if (typeof k !== "string" || !k.trim()) throw badArg("act requires kind");
+    if (!ACTIONS.includes(k))
+      throw (C.ACT_KINDS as readonly string[]).includes(k)
+        ? unsupErr(`Unsupported action "${k}".`)
+        : badArg(`Unsupported action "${k}".`);
+    if (k === "type" && !req.text) throw badArg("type requires text");
+    if (k === "fill" && req.text == null) throw badArg("fill requires text");
+    if ((k === "press" || k === "key") && !(req.key ?? req.text ?? "").trim())
+      throw badArg(`${k} requires key`);
+    if (k === "scroll") C.validateScroll(req);
+    let res: [string, C.A11yNode] | undefined;
+    if (req.ref?.trim()) {
+      const ref = C.normRef(req.ref);
+      const st = this.snaps.get(C.formatTarget(desktop));
+      const node = st?.[0].entries.some((e) => e.ref === ref) ? st[1].get(ref) : undefined;
+      if (!node)
+        throw omniErr(
+          "stale_ref",
+          `Ref ${ref} is stale.`,
+          "Take a fresh snapshot and use current @eN refs.",
+        );
+      res = [ref, node];
+    } else if (/^(?:click|right-click|type|fill)$/.test(k)) throw badArg(`${k} requires ref`);
+    return b.act(
+      desktop,
+      res ? { ...req, ref: res[0] } : { ...req },
+      res ? compact({ ref: res[0], key: res[1].key, node: res[1] }) : undefined,
+    );
   }
 
-  private resolveTargetRef(
-    desktop: DesktopTarget, req: ActRequest, required: boolean
-  ): { ref: string; node: A11yNode } | undefined {
-    if (req.ref === undefined || req.ref.trim() === "") {
-      if (required) {
-        throw new OmniError("invalid_argument", `"${req.kind}" requires "ref" (e.g. @e1 from snapshot)`, {
-          hint: "Run snapshot, then pass the [ref=@eN] of the target element."
-        });
-      }
-      return undefined
-    }
-    const normalized = normalizeRef(req.ref); const canonical = formatTarget(desktop); const stored = this.lastSnapshots.get(canonical);
-    if (stored === undefined) {
-      throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
-        retryable: true, hint: "Run snapshot first and use the returned @eN refs."
-      });
-    }
-    const entry = stored.state.entries.find((item) => item.ref === normalized); if (entry === undefined) {
-      throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
-        retryable: true, hint: "Take a fresh snapshot and use its current @eN refs."
-      });
-    }
-    const node = stored.refNodes.get(normalized); if (node === undefined) {
-      throw new OmniError("stale_ref", `Element referenced by ${normalized} is no longer present in the current tree for ${canonical}.`, {
-        retryable: true, hint: "Take a fresh snapshot to see the current tree."
-      });
-    }
-    return { ref: normalized, node };
+  async wait(target: C.ParsedTarget, req: C.WaitRequest) {
+    const desktop = asDesktop(target);
+    const b = await this.reqBackend();
+    return C.waitNodes(
+      () => b.snapshot(desktop),
+      req,
+      { now: this.opts.now ?? (() => Date.now()), sleep: C.defaultSleep },
+      (ref) => {
+        const st = this.snaps.get(C.formatTarget(desktop));
+        const entry = st?.[0].entries.find((e) => e.ref === ref);
+        if (!st || !entry) throw omniErr("stale_ref", `Ref ${ref} is stale.`);
+        return entry.key ?? st[1].get(ref)?.key;
+      },
+      {
+        defaultTimeoutMs: this.opts.defaultWaitTimeoutMs ?? 5000,
+        defaultPollIntervalMs: this.opts.defaultPollIntervalMs ?? 25,
+      },
+    );
   }
 
-  async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
-    const desktop = requireDesktopTarget(target); const backend = await this.requireBackend(); const kind = req.kind;
-    if (typeof kind !== "string" || kind.trim() === "") {
-      throw new OmniError("invalid_argument", 'act requires a non-empty "kind"', {
-        hint: `Supported desktop actions: ${SUPPORTED_DESKTOP_ACTIONS.join(", ")}`
-      });
-    }
-    if (!(SUPPORTED_DESKTOP_ACTIONS as readonly string[]).includes(kind)) {
-      if ((ACT_KINDS as readonly string[]).includes(kind)) {
-        throw new OmniError("unsupported_capability", `Desktop driver does not support action kind "${kind}".`, {
-          retryable: false, sideEffectDelivered: "no",
-          hint: `Supported desktop actions: ${SUPPORTED_DESKTOP_ACTIONS.join(", ")}`
-        });
-      }
-      throw new OmniError("invalid_argument", `Unsupported action kind "${kind}"`, {
-        hint: `Supported desktop actions: ${SUPPORTED_DESKTOP_ACTIONS.join(", ")}`
-      });
-    }
-    let resolved: { ref: string; node: A11yNode } | undefined
-    switch (kind) {
-      case "click": case "right-click": resolved = this.resolveTargetRef(desktop, req, true);
-        break;
-      case "type":
-        if (req.text === undefined) {
-          throw new OmniError("invalid_argument", '"type" requires "text"', {
-            hint: 'Example: act desktop:app/Notes type --ref @e1 --text "hello"'
-          });
-        }
-        if (req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
-        resolved = this.resolveTargetRef(desktop, req, true);
-        break;
-      case "fill":
-        if (req.text === undefined) {
-          throw new OmniError("invalid_argument", '"fill" requires "text"', {
-            hint: 'Example: act desktop:app/Notes fill --ref @e1 --text "hello"'
-          });
-        }
-        resolved = this.resolveTargetRef(desktop, req, true);
-        break;
-      case "press":
-      case "key": {
-        const keyName = (req.key ?? req.text ?? "").trim(); if (keyName === "") {
-          throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`, {
-            hint: `Example: act desktop:app/Notes ${kind} --key Enter`
-          });
-        }
-        resolved = this.resolveTargetRef(desktop, req, false);
-        break;
-      }
-      case "scroll": {
-        const direction = req.direction ?? "down";
-        if (direction !== "up" && direction !== "down" && direction !== "left" && direction !== "right") {
-          throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`, {
-            hint: "Use one of: up, down, left, right"
-          });
-        }
-        const amount = req.amount ?? 300; if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-          throw new OmniError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
-        }
-        resolved = this.resolveTargetRef(desktop, req, false);
-        break;
-      }
-      default:
-        resolved = this.resolveTargetRef(desktop, req, false);
-        break;
-    }
-    const backendReq: ActRequest = resolved !== undefined ? { ...req, ref: resolved.ref } : { ...req }; const context =
-      resolved !== undefined
-        ? { ref: resolved.ref, ...(resolved.node.key !== undefined ? { key: resolved.node.key } : {}), node: resolved.node }
-        : undefined
-    return backend.act(desktop, backendReq, context);
-  }
-
-  async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
-    const desktop = requireDesktopTarget(target); const backend = await this.requireBackend(); const hasText = req.text !== undefined
-    const hasGone = req.gone !== undefined
-    const hasEnabled = req.enabled !== undefined
-    if (!hasText && !hasGone && !hasEnabled) {
-      throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
-        hint: 'Example: wait desktop:app/Notes --text "Saved" --timeout 3000'
-      });
-    }
-    if (hasText && req.text === "") throw new OmniError("invalid_argument", 'wait "text" must be non-empty');
-    if (hasGone && req.gone === "") throw new OmniError("invalid_argument", 'wait "gone" must be non-empty');
-    if (hasEnabled && req.enabled === "") throw new OmniError("invalid_argument", 'wait "enabled" must be non-empty');
-    const timeoutMs = req.timeoutMs ?? this.options.defaultWaitTimeoutMs ?? 5000;
-    if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
-      throw new OmniError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
-    }
-    const pollIntervalMs = req.pollIntervalMs ?? this.options.defaultPollIntervalMs ?? 25;
-    if (typeof pollIntervalMs !== "number" || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
-      throw new OmniError("invalid_argument", `pollIntervalMs must be a number > 0, got ${String(pollIntervalMs)}`);
-    }
-    const canonical = formatTarget(desktop); const conditions: string[] = [];
-    if (hasText) conditions.push(`text=${JSON.stringify(req.text)}`);
-    if (hasGone) conditions.push(`gone=${JSON.stringify(req.gone)}`);
-    if (hasEnabled) conditions.push(`enabled=${JSON.stringify(req.enabled)}`);
-    let enabledRef: { ref: string; key?: string } | undefined
-    if (hasEnabled && REF_PATTERN.test((req.enabled as string).trim())) {
-      const normalized = normalizeRef(req.enabled as string); const stored = this.lastSnapshots.get(canonical); if (stored === undefined) {
-        throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
-          retryable: true, hint: "Run snapshot first."
-        });
-      }
-      const entry = stored.state.entries.find((item) => item.ref === normalized); if (entry === undefined) {
-        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
-          retryable: true, hint: "Take a fresh snapshot and retry."
-        });
-      }
-      const node = stored.refNodes.get(normalized);
-      const key = entry.key ?? node?.key;
-      enabledRef = { ref: normalized, ...(key !== undefined ? { key } : {}) };
-    }
-    const started = this.now(); const deadline = started + timeoutMs; for (;;) {
-      const nodes = await backend.snapshot(desktop); const treeText = buildSnapshot(nodes, {}).text.toLowerCase();
-      const matched: NonNullable<WaitResult["matched"]> = {}; let ok = true; if (hasText) {
-        if (treeText.includes((req.text as string).toLowerCase())) matched.text = req.text;
-        else ok = false;
-      }
-      if (hasGone) {
-        if (!treeText.includes((req.gone as string).toLowerCase())) matched.gone = req.gone;
-        else ok = false;
-      }
-      if (hasEnabled) {
-        const enabledValue = req.enabled as string; if (enabledRef !== undefined) {
-          let node = enabledRef.key !== undefined ? findNodeByKey(nodes, enabledRef.key) : undefined
-          if (node === undefined) node = collectInteractiveRefs(nodes).get(enabledRef.ref);
-          const enabled = node !== undefined && node.disabled !== true && nodeIsInteractive(node); if (enabled) {
-            matched.enabledRef = enabledRef.ref; const key = enabledRef.key ?? node?.key; if (key !== undefined) matched.enabledKey = key;
-          } else ok = false;
-        } else {
-          const lowered = enabledValue.toLowerCase(); let matchedKey: string | undefined
-          for (const node of collectAllNodes(nodes)) {
-            if (!nodeIsInteractive(node) || node.disabled === true) continue;
-            const haystack = `${node.role} ${node.name ?? ""} ${String(node.value ?? "")}`.toLowerCase();
-            if (haystack.includes(lowered)) {
-              matchedKey = node.key ?? node.name ?? node.role;
-              break;
-            }
-          }
-          if (matchedKey !== undefined) {
-            matched.enabledKey = matchedKey; matched.enabledRef = enabledValue;
-          } else ok = false;
-        }
-      }
-      const now = this.now();
-      if (ok) return { satisfied: true, elapsedMs: Math.max(0, now - started), conditions, matched };
-      if (now >= deadline) {
-        throw new OmniError("wait_timeout", `Timed out after ${timeoutMs}ms waiting for ${conditions.join(" and ")}.`, {
-          retryable: true, sideEffectDelivered: "no", hint: "Take a fresh snapshot to inspect the current state, or increase timeoutMs."
-        });
-      }
-      await sleep(Math.max(1, Math.min(pollIntervalMs, deadline - now)));
-    }
-  }
-
-  async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
-    const desktop = requireDesktopTarget(target);
+  async screenshot(target: C.ParsedTarget, req: C.ScreenshotRequest = {}) {
+    const desktop = asDesktop(target);
     const format = req.format ?? "png";
-    if (format !== "png" && format !== "jpeg" && format !== "webp") {
-      throw new OmniError("invalid_argument", `Unsupported screenshot format "${String(format)}"`, {
-        hint: "Use one of: png, jpeg, webp"
-      });
-    }
-    const backend = await this.requireBackend(); return backend.screenshot(desktop, { ...req, format });
+    if (!/^(?:png|jpeg|webp)$/.test(format)) throw badArg(`Unsupported format "${String(format)}"`);
+    return (await this.reqBackend()).screenshot(desktop, { ...req, format });
   }
 
-  async close(): Promise<void> {
-    if (this.backendPromise === undefined) { if (this.options.backend?.close !== undefined) await this.options.backend.close(); return; }
+  async close() {
+    if (!this.backendP) return void (await this.opts.backend?.close?.());
     try {
-      const backend = await this.backendPromise; if (backend !== null && backend.close !== undefined) await backend.close();
+      await (await this.backendP)?.close?.();
     } finally {
-      this.backendPromise = undefined
-      this.lastSnapshots.clear();
+      this.backendP = undefined;
+      this.snaps.clear();
     }
   }
 }

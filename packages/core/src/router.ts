@@ -1,311 +1,239 @@
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { SnapshotView, OmniEnvelope } from "./envelope.js";
-import { toErrorEnvelope, type OmniErrorPayload } from "./errors.js";
-import { OmniError } from "./errors.js";
-import { assertNoChallengeDeep } from "./upstream.js";
-import type {
-  ActRequest, ActResult, DriverCapabilities, DriverTargetInfo, OmniDriver, ScreenshotRequest, ScreenshotResult, SnapshotRequestOptions, WaitRequest, WaitResult
-} from "./driver.js";
+import type { OmniEnvelope } from "./envelope.js";
+import { badArg, toErrorEnvelope, unsupErr } from "./errors.js";
+import { assertNoChallengeDeep, fileStamp, isRecord } from "./upstream.js";
+import type * as D from "./driver.js";
 import { SessionLeaseManager, type SessionLease } from "./session.js";
 import { SURFACES, formatTarget, parseTarget, type ParsedTarget, type Surface } from "./target.js";
 import type { SnapshotState } from "./tree.js";
 
-export interface TargetInfo extends DriverTargetInfo { capabilities?: DriverCapabilities; }
-
+export interface TargetInfo extends D.DriverTargetInfo {
+  capabilities?: D.DriverCapabilities;
+}
 export interface TargetsData {
   targets: TargetInfo[];
-  capabilities?: Partial<Record<Surface, DriverCapabilities>>;
+  capabilities?: Partial<Record<Surface, D.DriverCapabilities>>;
 }
-
 export interface TargetsOptions {
   surface?: Surface;
   includeCapabilities?: boolean;
 }
-
 export interface SnapshotEnvelopeData {
   treeDiff: boolean;
   nodeCount: number;
   truncated: boolean;
 }
-
 export interface SessionRequest {
   op: string;
   target?: string;
   sessionId?: string;
   owner?: string;
-  ttlMs?: number; force?: boolean;
+  ttlMs?: number;
+  force?: boolean;
 }
-
 export interface SessionData {
   lease?: SessionLease | null;
   leases?: SessionLease[];
   active?: boolean;
 }
-
-export interface SnapshotCacheStore { load(): Record<string, SnapshotState>; save(entries: Record<string, SnapshotState>): void; }
-
-export class MemorySnapshotCacheStore implements SnapshotCacheStore {
-  private entries: Record<string, SnapshotState> = {};
-
-  load(): Record<string, SnapshotState> { return structuredClone(this.entries); }
-
-  save(entries: Record<string, SnapshotState>): void { this.entries = structuredClone(entries); }
+export interface SnapshotCacheStore {
+  load(): Record<string, SnapshotState>;
+  save(entries: Record<string, SnapshotState>): void;
 }
-
-/** JSON file-backed snapshot cache with mtime/size memory cache + atomic writes. */
-export class FileSnapshotCacheStore implements SnapshotCacheStore {
-  private cache: { stamp: string; entries: Record<string, SnapshotState> } | null = null;
-  constructor(readonly filePath: string) {}
-  private stamp(): string | null {
-    try { const s = statSync(this.filePath); return `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`; } catch { return null; }
-  }
-  load(): Record<string, SnapshotState> {
-    const stamp = this.stamp();
-    if (stamp === null) return {};
-    if (this.cache !== null && this.cache.stamp === stamp) return this.cache.entries;
-    try {
-      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as unknown;
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
-      const entries: Record<string, SnapshotState> = {};
-      for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof value === "object" && value !== null && typeof (value as SnapshotState).version === "number" && Array.isArray((value as SnapshotState).entries)) entries[key] = value as SnapshotState;
-      }
-      this.cache = { stamp, entries };
-      return entries;
-    } catch { return {}; }
-  }
-  save(entries: Record<string, SnapshotState>): void {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(entries)}\n`, "utf8");
-    renameSync(tmp, this.filePath);
-    const stamp = this.stamp();
-    if (stamp !== null) this.cache = { stamp, entries };
-  }
-}
-
 export interface OmniRouterOptions {
   leaseManager?: SessionLeaseManager;
   now?: () => number;
   snapshotCacheStore?: SnapshotCacheStore;
 }
 
-function snapshotCacheKey(canonical: string, opts: SnapshotRequestOptions): string {
-  const filters = {
-    interactive: opts.interactive === true, query: (opts.query ?? "").trim().toLowerCase(), maxNodes: opts.maxNodes ?? null, maxDepth: opts.maxDepth ?? null
-  };
-  return `${canonical}|${JSON.stringify(filters)}`;
+export class MemorySnapshotCacheStore implements SnapshotCacheStore {
+  private data: Record<string, SnapshotState> = {};
+  load = () => structuredClone(this.data);
+  save = (e: Record<string, SnapshotState>) => void (this.data = structuredClone(e));
 }
 
-/**
- * Routes the six atomic verbs to registered surface drivers, enforces session
- * leases and normalizes every outcome into an OmniEnvelope.
- */
+export class FileSnapshotCacheStore implements SnapshotCacheStore {
+  private cache: [string, Record<string, SnapshotState>] | null = null;
+  constructor(readonly filePath: string) {}
+  load(): Record<string, SnapshotState> {
+    const stamp = fileStamp(this.filePath);
+    if (!stamp) return {};
+    if (this.cache?.[0] === stamp) return this.cache[1];
+    try {
+      const p = JSON.parse(readFileSync(this.filePath, "utf8")) as unknown;
+      if (!isRecord(p)) return {};
+      const out: Record<string, SnapshotState> = {};
+      for (const [k, v] of Object.entries(p))
+        if (isRecord(v) && typeof v.version === "number" && Array.isArray(v.entries))
+          out[k] = v as unknown as SnapshotState;
+      return (this.cache = [stamp, out])[1];
+    } catch {
+      return {};
+    }
+  }
+  save(entries: Record<string, SnapshotState>) {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const tmp = `${this.filePath}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(entries)}\n`, "utf8");
+    renameSync(tmp, this.filePath);
+    const stamp = fileStamp(this.filePath);
+    if (stamp) this.cache = [stamp, entries];
+  }
+}
+
+const cacheKey = (c: string, o: D.SnapshotRequestOptions) =>
+  `${c}|${JSON.stringify([o.interactive === true, (o.query ?? "").trim().toLowerCase(), o.maxNodes ?? null, o.maxDepth ?? null])}`;
+
 export class OmniRouter {
-  private readonly drivers = new Map<Surface, OmniDriver>();
-  private readonly snapshotCacheStore: SnapshotCacheStore;
+  private drivers = new Map<Surface, D.OmniDriver>();
+  private cache: SnapshotCacheStore;
   readonly sessions: SessionLeaseManager;
 
-    constructor(options: OmniRouterOptions = {}) {
-    this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now });
-    this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore();
+  constructor(opts: OmniRouterOptions = {}) {
+    this.sessions = opts.leaseManager ?? new SessionLeaseManager({ now: opts.now });
+    this.cache = opts.snapshotCacheStore ?? new MemorySnapshotCacheStore();
   }
 
-  registerDriver(driver: OmniDriver): this { this.drivers.set(driver.surface, driver); return this; }
-
-  getDriver(surface: Surface): OmniDriver | undefined { return this.drivers.get(surface); }
-
-  registeredSurfaces(): Surface[] { return SURFACES.filter((surface) => this.drivers.has(surface)); }
-
-  clearSnapshotCache(target?: string): void {
-    if (target === undefined) { this.snapshotCacheStore.save({}); return; }
-    const entries = this.snapshotCacheStore.load(); for (const key of Object.keys(entries)) {
-      if (key.startsWith(`${target}|`)) delete entries[key];
-    }
-    this.snapshotCacheStore.save(entries);
+  registerDriver(driver: D.OmniDriver) {
+    this.drivers.set(driver.surface, driver);
+    return this;
+  }
+  getDriver = (s: Surface) => this.drivers.get(s);
+  registeredSurfaces = () => SURFACES.filter((s) => this.drivers.has(s));
+  clearSnapshotCache(target?: string) {
+    if (target == null) return this.cache.save({});
+    const e = this.cache.load();
+    for (const k of Object.keys(e)) if (k.startsWith(`${target}|`)) delete e[k];
+    this.cache.save(e);
   }
 
-  private requireDriver(surface: Surface): OmniDriver {
-    const driver = this.drivers.get(surface); if (!driver) {
-      throw new OmniError(
-        "unsupported_capability",
-        `No driver is registered for surface "${surface}".`,
-        { hint: "Run with --mock for the offline MockDriver, or install a build that ships the platform driver." }
-      );
-    }
-    return driver;
+  private async needCap(d: D.OmniDriver, c: keyof D.DriverCapabilities) {
+    const caps = await d.capabilities();
+    if (!caps[c]) throw unsupErr(`Driver "${d.surface}" lacks "${String(c)}".`);
+    return caps;
   }
 
-  private async ensureCapability(driver: OmniDriver, capability: keyof DriverCapabilities): Promise<void> {
-    const caps = await driver.capabilities(); if (!caps[capability]) {
-      throw new OmniError(
-        "unsupported_capability",
-        `Driver for surface "${driver.surface}" does not support "${String(capability)}".`,
-        { hint: "Check targets --capabilities to see what the active driver supports." }
-      );
-    }
+  private fail(error: unknown, target?: string, ro = false): OmniEnvelope<never> {
+    const env = toErrorEnvelope(error, target);
+    if (ro && !env.ok) env.error = { ...env.error, sideEffectDelivered: "no" };
+    return env;
   }
 
-    private readOnlyError(error: unknown, target?: string): OmniEnvelope<never> {
-    const envelope = toErrorEnvelope(error, target);
-    if (!envelope.ok) envelope.error = { ...envelope.error, sideEffectDelivered: "no" };
-    return envelope;
-  }
-
-  async targets(options: TargetsOptions = {}): Promise<OmniEnvelope<TargetsData>> {
+  private async run<T>(
+    raw: string,
+    sid: string | undefined,
+    cap: keyof D.DriverCapabilities,
+    ro: boolean,
+    fn: (p: ParsedTarget, c: string, d: D.OmniDriver) => Promise<OmniEnvelope<T>>,
+  ): Promise<OmniEnvelope<T>> {
+    let c: string | undefined;
     try {
-      if (options.surface !== undefined && !SURFACES.includes(options.surface)) {
-        throw new OmniError(
-          "invalid_argument",
-          `Unknown surface "${String(options.surface)}".`,
-          { hint: `Use one of: ${SURFACES.join(", ")}` }
-        );
-      }
-      const wanted: Surface[] = options.surface !== undefined
-        ? [options.surface]
-        : SURFACES.filter((surface) => this.drivers.has(surface));
+      const p = parseTarget(raw);
+      c = formatTarget(p);
+      this.sessions.checkAccess(c, sid);
+      const d = this.drivers.get(p.surface);
+      if (!d) throw unsupErr(`No driver for "${p.surface}".`);
+      await this.needCap(d, cap);
+      return await fn(p, c, d);
+    } catch (e) {
+      return this.fail(e, c, ro);
+    }
+  }
+
+  async targets(opts: TargetsOptions = {}): Promise<OmniEnvelope<TargetsData>> {
+    try {
+      if (opts.surface != null && !SURFACES.includes(opts.surface))
+        throw badArg(`Unknown surface "${String(opts.surface)}".`);
       const targets: TargetInfo[] = [];
-      const capabilities: Partial<Record<Surface, DriverCapabilities>> = {};
-      for (const surface of wanted) {
-        const driver = this.drivers.get(surface); if (!driver) {
-          throw new OmniError(
-            "unsupported_capability",
-            `No driver is registered for surface "${surface}".`,
-            { hint: "Run with --mock for the offline MockDriver, or omit --surface to list available surfaces." }
-          );
-        }
-        await this.ensureCapability(driver, "targets");
-        const caps = await driver.capabilities();
-        if (options.includeCapabilities) capabilities[surface] = caps;
-        const infos = await driver.targets();
-                for (const info of infos) {
-          const entry: TargetInfo = { ...info, surface: info.surface ?? surface };
-          if (options.includeCapabilities) entry.capabilities = caps;
-          targets.push(entry);
-        }
-      }
-      const data: TargetsData = { targets }; if (options.includeCapabilities) data.capabilities = capabilities; return { ok: true, data };
-    } catch (error) { return this.readOnlyError(error); }
-  }
-
-  async snapshot(
-    targetRaw: string, options: SnapshotRequestOptions & { sessionId?: string } = {}
-  ): Promise<OmniEnvelope<SnapshotEnvelopeData>> {
-    let parsed: ParsedTarget | undefined; try {
-      parsed = parseTarget(targetRaw);
-      const canonical = formatTarget(parsed);
-      this.sessions.checkAccess(canonical, options.sessionId);
-      const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "snapshot");
-      const cacheKey = snapshotCacheKey(canonical, options);
-      const cache = this.snapshotCacheStore.load();
-      const cached = options.fullTree ? undefined : cache[cacheKey];
-      const previous = options.fullTree ? undefined : (options.previous ?? cached);
-      const result = await driver.snapshot(parsed, { ...options, previous });
-      cache[cacheKey] = result.state; this.snapshotCacheStore.save(cache); const view: SnapshotView = {
-        text: result.text, treeDiff: result.treeDiff, refs: result.refs, nodeCount: result.nodeCount, truncated: result.truncated
-      }; if (driver.name !== "mock" && driver.name !== "remote-aware") assertNoChallengeDeep(result.text, result.refs); return {
-        ok: true, target: canonical, data: { treeDiff: result.treeDiff, nodeCount: result.nodeCount, truncated: result.truncated }, snapshot: view
-      };
-    } catch (error) { return this.readOnlyError(error, parsed !== undefined ? formatTarget(parsed) : undefined); }
-  }
-
-  async act(
-    targetRaw: string, req: ActRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<ActResult>> {
-    let parsed: ParsedTarget | undefined; try {
-      parsed = parseTarget(targetRaw);
-      const canonical = formatTarget(parsed);
-      this.sessions.checkAccess(canonical, req?.sessionId);
-      const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "act");
-      if (!req || typeof req.kind !== "string" || req.kind.trim() === "") {
-        throw new OmniError("invalid_argument", 'act requires a non-empty "kind"', {
-          hint: "Supported kinds: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"
-        });
-      }
-      const result = await driver.act(parsed, req);
-      if (driver.name !== "mock") assertNoChallengeDeep(result.message, result.data);
-      return { ok: true, target: canonical, data: result };
-    } catch (error) { return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined); }
-  }
-
-  async wait(
-    targetRaw: string, req: WaitRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<WaitResult>> {
-    let parsed: ParsedTarget | undefined; try {
-      parsed = parseTarget(targetRaw);
-      const canonical = formatTarget(parsed);
-      this.sessions.checkAccess(canonical, req?.sessionId);
-      const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "wait");
-      if (!req || (req.text === undefined && req.gone === undefined && req.enabled === undefined)) {
-        throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
-          hint: 'Example: omni-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
-        });
-      }
-      const result = await driver.wait(parsed, req); return { ok: true, target: canonical, data: result };
-    } catch (error) { return this.readOnlyError(error, parsed !== undefined ? formatTarget(parsed) : undefined); }
-  }
-
-  async screenshot(
-    targetRaw: string, req: ScreenshotRequest & { sessionId?: string } = {}
-  ): Promise<OmniEnvelope<ScreenshotResult>> {
-    let parsed: ParsedTarget | undefined; try {
-      parsed = parseTarget(targetRaw); const canonical = formatTarget(parsed); this.sessions.checkAccess(canonical, req?.sessionId);
-      const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "screenshot");
-      const result = await driver.screenshot(parsed, req);
-      return { ok: true, target: canonical, data: result };
-    } catch (error) { return this.readOnlyError(error, parsed !== undefined ? formatTarget(parsed) : undefined); }
-  }
-
-  async session(req: SessionRequest): Promise<OmniEnvelope<SessionData>> {
-    let targetForError: string | undefined; try {
-      if (!req || typeof req.op !== "string") {
-        throw new OmniError("invalid_argument", 'session requires an "op"', {
-          hint: "Use one of: acquire, release, list, status"
-        });
-      }
-      if (req.target !== undefined) {
-        targetForError = formatTarget(parseTarget(req.target));
-        targetForError = targetForError; // canonical target for error envelopes
-      }
-      switch (req.op) {
-        case "acquire": {
-          if (req.target === undefined) {
-            throw new OmniError("invalid_argument", 'session acquire requires "target"', {
-              hint: "Example: session acquire browser:chrome:1 --owner my-agent"
-            });
-          }
-          const lease = this.sessions.acquire(req.target, {
-            sessionId: req.sessionId, owner: req.owner, ttlMs: req.ttlMs
-          }); return { ok: true, target: lease.target, data: { lease, active: true } };
-        }
-        case "release": {
-                    if (req.target === undefined && req.sessionId === undefined) {
-            throw new OmniError("invalid_argument", 'session release requires "target" or "sessionId"');
-          }
-                    const lease = 
-            this.sessions.release({ target: req.target, sessionId: req.sessionId, ...(req.force === true ? { force: true } : {}) });
-          return { ok: true, target: lease.target, data: { lease, active: false } };
-        }
-        case "list": { const leases = this.sessions.list(); return { ok: true, data: { leases } }; }
-        case "status": {
-                    if (req.target === undefined && req.sessionId === undefined) {
-            throw new OmniError("invalid_argument", 'session status requires "target" or "sessionId"');
-          }
-          const lease = this.sessions.status({ target: req.target, sessionId: req.sessionId });
-          const envelope: OmniEnvelope<SessionData> = {
-            ok: true, data: { active: lease !== null, lease }
-          }; if (targetForError !== undefined) envelope.target = targetForError; return envelope;
-        }
-        default:
-          throw new OmniError("invalid_argument", `Unknown session op "${req.op}"`, {
-            hint: "Use one of: acquire, release, list, status"
+      const capabilities: Partial<Record<Surface, D.DriverCapabilities>> = {};
+      for (const s of opts.surface ? [opts.surface] : this.registeredSurfaces()) {
+        const d = this.drivers.get(s);
+        if (!d) throw unsupErr(`No driver for "${s}".`);
+        const caps = await this.needCap(d, "targets");
+        if (opts.includeCapabilities) capabilities[s] = caps;
+        for (const info of await d.targets())
+          targets.push({
+            ...info,
+            surface: info.surface ?? s,
+            ...(opts.includeCapabilities ? { capabilities: caps } : {}),
           });
       }
-    } catch (error) { return toErrorEnvelope(error, targetForError); }
+      return { ok: true, data: { targets, ...(opts.includeCapabilities ? { capabilities } : {}) } };
+    } catch (e) {
+      return this.fail(e, undefined, true);
+    }
+  }
+
+  snapshot = (raw: string, o: D.SnapshotRequestOptions & { sessionId?: string } = {}) =>
+    this.run<SnapshotEnvelopeData>(raw, o.sessionId, "snapshot", true, async (p, c, d) => {
+      const k = cacheKey(c, o);
+      const store = this.cache.load();
+      const r = await d.snapshot(p, {
+        ...o,
+        previous: o.fullTree ? undefined : (o.previous ?? store[k]),
+      });
+      store[k] = r.state;
+      this.cache.save(store);
+      if (d.name !== "mock" && d.name !== "remote-aware") assertNoChallengeDeep(r.text, r.refs);
+      const { text, treeDiff, refs, nodeCount, truncated } = r;
+      return {
+        ok: true,
+        target: c,
+        data: { treeDiff, nodeCount, truncated },
+        snapshot: { text, treeDiff, refs, nodeCount, truncated },
+      };
+    });
+
+  act = (raw: string, req: D.ActRequest & { sessionId?: string }) =>
+    this.run<D.ActResult>(raw, req?.sessionId, "act", false, async (p, c, d) => {
+      if (!req?.kind || typeof req.kind !== "string" || !req.kind.trim())
+        throw badArg("act requires kind");
+      const data = await d.act(p, req);
+      if (d.name !== "mock") assertNoChallengeDeep(data.message, data.data);
+      return { ok: true, target: c, data };
+    });
+
+  wait = (raw: string, req: D.WaitRequest & { sessionId?: string }) =>
+    this.run<D.WaitResult>(raw, req?.sessionId, "wait", true, async (p, c, d) => {
+      if (!req || (req.text == null && req.gone == null && req.enabled == null))
+        throw badArg("wait requires text, gone, or enabled");
+      return { ok: true, target: c, data: await d.wait(p, req) };
+    });
+
+  screenshot = (raw: string, req: D.ScreenshotRequest & { sessionId?: string } = {}) =>
+    this.run<D.ScreenshotResult>(raw, req?.sessionId, "screenshot", true, async (p, c, d) => ({
+      ok: true,
+      target: c,
+      data: await d.screenshot(p, req),
+    }));
+
+  async session(req: SessionRequest): Promise<OmniEnvelope<SessionData>> {
+    let errTarget: string | undefined;
+    try {
+      if (!req || typeof req.op !== "string") throw badArg("session requires op");
+      if (req.target != null) errTarget = formatTarget(parseTarget(req.target));
+      if (req.op === "acquire") {
+        if (req.target == null) throw badArg("acquire requires target");
+        const lease = this.sessions.acquire(req.target, req);
+        return { ok: true, target: lease.target, data: { lease, active: true } };
+      }
+      if (req.op === "release") {
+        const lease = this.sessions.release(req);
+        return { ok: true, target: lease.target, data: { lease, active: false } };
+      }
+      if (req.op === "list") return { ok: true, data: { leases: this.sessions.list() } };
+      if (req.op === "status") {
+        const lease = this.sessions.status(req);
+        return {
+          ok: true,
+          ...(errTarget ? { target: errTarget } : {}),
+          data: { active: lease !== null, lease },
+        };
+      }
+      throw badArg(`Unknown session op "${req.op}"`);
+    } catch (e) {
+      return toErrorEnvelope(e, errTarget);
+    }
   }
 }

@@ -1,5 +1,5 @@
 import type { SideEffectDelivered } from "./errors.js";
-import type { Surface, ParsedTarget } from "./target.js";
+import type { ParsedTarget, Surface } from "./target.js";
 import type { SnapshotBuildResult, SnapshotOptions } from "./tree.js";
 
 export interface DriverCapabilities {
@@ -13,27 +13,85 @@ export interface DriverCapabilities {
   notes?: string;
 }
 export interface DriverTargetInfo {
-  target: string; surface: Surface; title?: string; url?: string; pid?: number; active?: boolean; meta?: Record<string,
-  unknown>;
+  target: string;
+  surface: Surface;
+  title?: string;
+  url?: string;
+  pid?: number;
+  active?: boolean;
+  meta?: Record<string, unknown>;
 }
-export const ACT_KINDS = 
-  ["click", "right-click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover"] as const;
+export const ACT_KINDS = [
+  "click",
+  "right-click",
+  "type",
+  "fill",
+  "press",
+  "key",
+  "scroll",
+  "navigate",
+  "goto",
+  "open",
+  "focus",
+  "hover",
+] as const;
 export type ActKind = (typeof ACT_KINDS)[number];
-export interface ActRequest { kind: ActKind | string; ref?: string; text?: string; url?: string; key?: string; direction?: "up" | "down" | "left" | "right"; amount?: number; foreground?: boolean; }
-export interface ActResult {
-  kind: string; ref?: string; sideEffectDelivered: SideEffectDelivered; message?: string; data?: Record<string,
-  unknown>;
+export interface ActRequest {
+  kind: ActKind | string;
+  ref?: string;
+  text?: string;
+  url?: string;
+  key?: string;
+  direction?: "up" | "down" | "left" | "right";
+  amount?: number;
+  foreground?: boolean;
 }
-export interface WaitRequest { text?: string; gone?: string; enabled?: string; timeoutMs?: number; pollIntervalMs?: number; }
-export interface WaitResult { satisfied: true; elapsedMs: number; conditions: string[]; matched?: { text?: string; gone?: string; enabledRef?: string; enabledKey?: string; }; }
+export interface ActResult {
+  kind: string;
+  ref?: string;
+  sideEffectDelivered: SideEffectDelivered;
+  message?: string;
+  data?: Record<string, unknown>;
+}
+export interface WaitRequest {
+  text?: string;
+  gone?: string;
+  enabled?: string;
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+}
+export interface WaitMatched {
+  text?: string;
+  gone?: string;
+  enabledRef?: string;
+  enabledKey?: string;
+}
+export interface WaitResult {
+  satisfied: true;
+  elapsedMs: number;
+  conditions: string[];
+  matched?: WaitMatched;
+}
 export type ScreenshotFormat = "png" | "jpeg" | "webp";
-export interface ScreenshotRequest { fullPage?: boolean; format?: ScreenshotFormat; }
-export interface ScreenshotResult { data: string; mimeType: string; format: ScreenshotFormat; width: number; height: number; }
-export interface SnapshotRequestOptions extends SnapshotOptions { fullTree?: boolean; }
-/** A platform driver adapts one surface to the six atomic verbs. */
+export interface ScreenshotRequest {
+  fullPage?: boolean;
+  format?: ScreenshotFormat;
+}
+export interface ScreenshotResult {
+  data: string;
+  mimeType: string;
+  format: ScreenshotFormat;
+  width: number;
+  height: number;
+}
+export interface SnapshotRequestOptions extends SnapshotOptions {
+  fullTree?: boolean;
+}
 export interface OmniDriver {
-  readonly surface: Surface; readonly name?: string;
-  capabilities(): DriverCapabilities | Promise<DriverCapabilities>; targets(): DriverTargetInfo[] | Promise<DriverTargetInfo[]>;
+  readonly surface: Surface;
+  readonly name?: string;
+  capabilities(): DriverCapabilities | Promise<DriverCapabilities>;
+  targets(): DriverTargetInfo[] | Promise<DriverTargetInfo[]>;
   snapshot(target: ParsedTarget, opts?: SnapshotRequestOptions): Promise<SnapshotBuildResult>;
   act(target: ParsedTarget, req: ActRequest): Promise<ActResult>;
   wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult>;
