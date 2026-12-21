@@ -192,7 +192,9 @@ function normalizeScreenshotPayload(
       if (candidate !== undefined) { data = candidate; meta = value; return true; }
     }
     return false;
-  }; if (!consider(payload) && isRec(payload)) { for (const candidate of [payload.screenshot, payload.image, payload.data, payload.result]) if (consider(candidate)) break; if (meta === undefined) meta = payload; }
+  }; if (!consider(payload) && isRec(payload)) { for (const candidate of [payload.screenshot, payload.image, payload.data, payload.result]) if (consider(candidate)) break;
+  if (meta === undefined) meta = payload;
+  }
   if (data === undefined) throw new OmniError("internal_error", `${context}: upstream CLI returned no screenshot data`);
   const stripped = stripDataUrl(data);
   assertNoChallengeDeep(meta);
@@ -288,7 +290,9 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
       const text = `${result.stderr}\n${result.stdout}`.toLowerCase();
       const denied = result.exitCode === 127 || /permission|not authori[sz]ed|denied|assistive/.test(text);
       value = { accessibility: !denied, screenRecording: !denied };
-    } else { const payload = parseJsonLoose(result.stdout); value = { accessibility: true, screenRecording: true, ...(payload === undefined ? {} : extractPermissions(payload)) }; }
+    } else { const payload = parseJsonLoose(result.stdout);
+    value = { accessibility: true, screenRecording: true, ...(payload === undefined ? {} : extractPermissions(payload)) };
+    }
     this.permissionsCache = { value, expiresAt: now + PERMISSIONS_TTL_MS }; return value;
   }
 
@@ -552,7 +556,8 @@ function parseAgentDesktopEnvelope(
   }
   if (result.exitCode !== 0) {
     const combined = [result.stderr, result.stdout].filter((part) => part.trim() !== "").join("\n");
-    throw errorFromText(combined, platform, `${context} (exit ${result.exitCode})`, result.exitCode === 127 ? "unsupported_capability" : fallbackCode);
+        throw 
+      errorFromText(combined, platform, `${context} (exit ${result.exitCode})`, result.exitCode === 127 ? "unsupported_capability" : fallbackCode);
   }
   if (envelope === undefined) {
     throw new OmniError("internal_error", `${context}: agent-desktop returned no JSON envelope`, { sideEffectDelivered: "maybe" });

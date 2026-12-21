@@ -281,7 +281,9 @@ export function parseSnapshotText(text: string): A11yNode[] {
     if (idx !== null) { key = key ?? `index:${idx[1]}`; body = body.slice(idx[0].length); }
     else {
             const refLead = 
-        /^(?:ref=(\S+)|\[(?:ref=)?(@?[^\]\s]+)\])\s+/.exec(body); if (refLead !== null) { ref = (refLead[1] ?? refLead[2] ?? "").replace(/^@/, ""); body = body.slice(refLead[0].length); }
+        /^(?:ref=(\S+)|\[(?:ref=)?(@?[^\]\s]+)\])\s+/.exec(body); if (refLead !== null) { ref = (refLead[1] ?? refLead[2] ?? "").replace(/^@/, "");
+        body = body.slice(refLead[0].length);
+        }
     }
     const m = /^([A-Za-z][A-Za-z0-9_:-]*)(.*)$/.exec(body);
     if (m === null) continue;
@@ -292,7 +294,11 @@ export function parseSnapshotText(text: string): A11yNode[] {
       name = unescapeQuoted(quoted[1] as string); rest = rest.slice(0, quoted.index) + rest.slice(quoted.index + quoted[0].length);
     } else {
             const colon = 
-        /^:\s*(.+)$/.exec(rest); if (colon !== null) { const label = (colon[1] as string).replace(/\s*(\[[^\]]*\]|\bvalue=.*|\burl=.*)$/u, "").trim(); if (label !== "") name = label; rest = ""; }
+        /^:\s*(.+)$/.exec(rest);
+        if (colon !== null) { const label = (colon[1] as string).replace(/\s*(\[[^\]]*\]|\bvalue=.*|\burl=.*)$/u, "").trim();
+        if (label !== "") name = label;
+        rest = "";
+        }
     }
         const refAttr = 
       /\[ref=(@?[^\]]+)\]/.exec(rest); if (refAttr !== null) ref = refAttr[1]?.replace(/^@/, ""); if (key === undefined) key = ref; const node: A11yNode = { role }; if (name !== undefined && name !== "") node.name = name; const vm = /\bvalue=(?:"((?:[^"\\]|\\.)*)"|(\S+))/.exec(rest);
@@ -361,7 +367,11 @@ export async function waitForSnapshot(getSnapshot: () => Promise<SnapshotBuildRe
         const entry = snapshot.state.entries.find((item) => item.ref === req.enabled);
         if (entry !== undefined && entry.disabled !== true) matched.enabledRef = req.enabled;
         else ok = false;
-      } else { const needle = req.enabled.toLowerCase(); const entry = snapshot.state.entries.find((item) => item.ref !== undefined && item.disabled !== true && (item.name ?? "").toLowerCase().includes(needle)); if (entry !== undefined) matched.enabledKey = req.enabled; else ok = false; }
+      } else { const needle = req.enabled.toLowerCase();
+      const entry = snapshot.state.entries.find((item) => item.ref !== undefined && item.disabled !== true && (item.name ?? "").toLowerCase().includes(needle));
+      if (entry !== undefined) matched.enabledKey = req.enabled;
+      else ok = false;
+      }
     }
     if (ok) return { satisfied: true, elapsedMs: clock.now() - start, conditions, ...(Object.keys(matched).length > 0 ? { matched } : {}) };
     const elapsed = clock.now() - start;
@@ -471,7 +481,10 @@ function extractTreeValue(text: string): { text: string; value?: string } {
         raw += ch; cursor += 1;
       }
       found = { start: index, end: cursor, value: unescapeQuoted(raw) };
-    } else { let cursor = start; while (cursor < text.length && !/\s/.test(text[cursor] as string)) cursor += 1; found = { start: index, end: cursor, value: text.slice(start, cursor) }; }
+    } else { let cursor = start;
+    while (cursor < text.length && !/\s/.test(text[cursor] as string)) cursor += 1;
+    found = { start: index, end: cursor, value: text.slice(start, cursor) };
+    }
     return true;
   }); if (found === undefined) return { text };
   return { text: `${text.slice(0, found.start)} ${text.slice(found.end)}`.trim(), value: found.value };
