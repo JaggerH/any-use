@@ -3,6 +3,7 @@ import { OmniError, formatTarget, parseTarget, type A11yNode } from "@omni-use/c
 import {
   DesktopA11yDriver,
   detectDesktopBackend,
+  parseOrcaTreeText,
   type ExecCommandFn,
   type ExecCommandOptions,
   type ExecCommandResult
@@ -271,8 +272,9 @@ describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
       "Safari",
       "--element-index",
       "1",
-      "--button",
+      "--mouse-button",
       "right",
+      "--no-screenshot",
       "--json"
     ]);
   });
@@ -696,5 +698,163 @@ describe("DesktopA11yDriver target validation", () => {
     await expectOmniError(driver.act(browser, { kind: "click", ref: "@e1" }), "invalid_argument");
     expect(formatTarget(parseTarget("desktop:app/Notes"))).toBe("desktop:app/Notes");
     expect(formatTarget(parseTarget("desktop:window/101"))).toBe("desktop:window/101");
+  });
+});
+
+
+describe("orca computer real CLI compatibility", () => {
+  const ORCA_TREE_TEXT = [
+    'Window "Google Chrome"',
+    '  Group "Bookmarks"',
+    '  [42] Button "Stream"',
+    '    [43] MenuItem "Download"',
+    '  [44] TextField "Search" value="hello" (focused)',
+    '  [45] Button "Continue" (disabled)',
+    '  ... 7 more not shown (snapshot limit)',
+    '  3 inactive browser tabs omitted'
+  ].join("\n");
+
+  function createOrcaSimulator() {
+    const handler: Handler = (command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") {
+        return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      }
+      if (args[1] === "list-apps") {
+        return jsonOk([
+          {
+            name: "chrome",
+            pid: 123,
+            active: true,
+            windows: [{ id: "263568", title: "Google Chrome", active: true }]
+          }
+        ]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText: ORCA_TREE_TEXT, elementCount: 6 } } });
+      }
+      if (["click", "type-text", "set-value", "press-key", "scroll", "launch-app"].includes(args[1] ?? "")) {
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: `${args[1]} completed.` });
+      }
+      return undefined;
+    };
+    return makeExec(handler);
+  }
+
+  it("parses result.snapshot.treeText into A11yNode[] with cli-index keys and @eN refs", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:app/chrome");
+    const snap = await driver.snapshot(target);
+
+    expect(snap.text).toContain('Button "Stream"');
+    expect(snap.text).toContain('MenuItem "Download"');
+    expect(snap.text).toContain('TextField "Search"');
+    expect(snap.refs["@e1"]).toMatchObject({ role: "Button", name: "Stream", key: "cli-index-42" });
+    expect(snap.refs["@e2"]).toMatchObject({ role: "MenuItem", name: "Download", key: "cli-index-43" });
+    expect(snap.refs["@e3"]).toMatchObject({ role: "TextField", name: "Search", key: "cli-index-44" });
+    expect(snap.refs["@e4"]).toMatchObject({ role: "Button", name: "Continue", key: "cli-index-45" });
+
+    const clicked = await driver.act(target, { kind: "click", ref: "@e1" });
+    expect(clicked).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "click", "--app", "chrome", "--element-index", "42", "--no-screenshot", "--json"
+    ]);
+
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
+    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "click", "--app", "chrome", "--element-index", "42",
+      "--mouse-button", "right", "--no-screenshot", "--json"
+    ]);
+  });
+
+  it("parses bracketed, colon, spaced, diff, container and status line formats", () => {
+    const treeText = [
+      'App=Google Chrome (pid 123)',
+      'Window: "Google Chrome", App: Google Chrome.',
+      '',
+      'Window "Google Chrome"',
+      '  Group "Bookmarks"',
+      '  [42] Button "Stream"',
+      '  ~ [43] TextField "Search" value="hello" (disabled, focused)',
+      '  44: Button "Save"',
+      '  45 Button "Cancel"',
+      '  + [46] Link "More"',
+      '  ... 3 more not shown (snapshot limit)',
+      '  10 inactive browser tabs omitted',
+      'No change in the accessibility tree since the previous snapshot.',
+      '',
+      'The focused UI element is TextField Search.'
+    ].join("\n");
+    const indexes = new Map<string, number>();
+    const nodes = parseOrcaTreeText(treeText, (key, index) => indexes.set(key, index));
+    expect(nodes).toHaveLength(1);
+    const root = nodes[0]!;
+    expect(root.role).toBe("Window");
+    expect(root.interactive).toBe(false);
+    expect(root.children?.map((child) => [child.role, child.key])).toEqual([
+      ["Group", undefined],
+      ["Button", "cli-index-42"],
+      ["TextField", "cli-index-43"],
+      ["Button", "cli-index-44"],
+      ["Button", "cli-index-45"],
+      ["Link", "cli-index-46"]
+    ]);
+    const group = root.children?.[0];
+    expect(group?.interactive).toBe(false);
+    const search = root.children?.[2];
+    expect(search).toMatchObject({
+      role: "TextField",
+      name: "Search",
+      value: "hello",
+      disabled: true,
+      focused: true,
+      interactive: true,
+      key: "cli-index-43"
+    });
+    expect(indexes.get("cli-index-42")).toBe(42);
+    expect(indexes.get("cli-index-46")).toBe(46);
+  });
+
+  it("passes --app chrome --window-id 263568 for desktop:window targets", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:window/263568");
+    const snap = await driver.snapshot(target);
+
+    expect(snap.refs["@e1"]?.key).toBe("cli-index-42");
+    const snapshotCall = calls.find((call) => call.args[1] === "get-app-state");
+    expect(snapshotCall?.args).toEqual([
+      "computer", "get-app-state", "--app", "chrome", "--window-id", "263568", "--no-screenshot", "--json"
+    ]);
+
+    await driver.act(target, { kind: "click", ref: "@e1" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "click", "--app", "chrome", "--window-id", "263568",
+      "--element-index", "42", "--no-screenshot", "--json"
+    ]);
+  });
+
+  it("forwards --query and --max-elements with --no-screenshot on snapshot", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target, { query: "Stream", maxNodes: 5 });
+    const call = calls.filter((item) => item.args[1] === "get-app-state").at(-1);
+    expect(call?.args).toEqual([
+      "computer", "get-app-state", "--app", "chrome",
+      "--query", "Stream", "--max-elements", "5", "--no-screenshot", "--json"
+    ]);
+  });
+
+  it("uses positional app argument for launch-app on an open action", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:app/chrome");
+    const opened = await driver.act(target, { kind: "open" });
+    expect(opened.sideEffectDelivered).toBe("yes");
+    expect(calls.at(-1)?.args).toEqual(["computer", "launch-app", "chrome", "--json"]);
   });
 });
