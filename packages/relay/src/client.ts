@@ -31,11 +31,15 @@ export interface RemoteDriverProxyOptions { host?: string; }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
-function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
+function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object"
+  &&value !== null
+  &&!Array.isArray(value); }
 
 export { isOmniErrorCode };
 
-function isEnvelopePayload(value: unknown): value is OmniEnvelope<unknown> { if (!isRecord(value)) return false; if (value.ok === true) return true; return value.ok === false && isRecord(value.error) && typeof value.error.message === "string"; }
+function isEnvelopePayload(value: unknown): value is OmniEnvelope<unknown> { if (!isRecord(value)) return false; if (value.ok === true) return true; return value.ok === false
+  &&isRecord(value.error)
+  &&typeof value.error.message === "string"; }
 
 /** Normalize an untrusted remote failure envelope into the canonical 16-code taxonomy. */
 function normalizeEnvelope<T>(payload: OmniEnvelope<T>): OmniEnvelope<T> {

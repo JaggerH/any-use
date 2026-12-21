@@ -243,7 +243,8 @@ export class MockDriver implements OmniDriver {
       });
     }
     if (resolved.node.disabled === true) {
-      throw new OmniError("disabled", `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is disabled.`, {
+            throw new OmniError("disabled", `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is disabled.`, {
+
         retryable: false, sideEffectDelivered: "no", hint: "Wait for the element to become enabled (wait --enabled @eN) or satisfy its prerequisite first."
       });
     }

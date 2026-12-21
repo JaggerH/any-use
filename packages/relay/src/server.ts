@@ -117,7 +117,9 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
+function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object"
+  &&value !== null
+  &&!Array.isArray(value); }
 
 function asObjectBody(value: unknown): Record<string, unknown> {
   if (value === null || value === undefined) return {}; if (!isRecord(value)) {
@@ -236,7 +238,10 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
     }
     let body: Record<string, unknown>; try {
       body = asObjectBody(await readJsonBody(req, info.maxBodyBytes));
-    } catch (error) { const status = error instanceof OmniError && /exceeds/.test(error.message) ? 413 : 400; sendJson(res, status, toErrorEnvelope(error)); return; }
+    } catch (error) { const status = error instanceof OmniError && /exceeds/.test(error.message) ? 413 : 400;
+    sendJson(res, status, toErrorEnvelope(error));
+    return;
+    }
     const nested = nestedRequest(body); try {
       switch (pathname) {
         case "/v1/targets": {

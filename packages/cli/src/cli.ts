@@ -489,7 +489,8 @@ async function handleDoctor(io: CliIO, argv: string[]): Promise<number> {
 
 async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   const sub = argv[0]; if (sub !== "serve") {
-    return finishError(io, failure("invalid_argument", `Unknown relay subcommand "${sub ?? ""}"`, "Use: omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <token>] [--allow-insecure-localhost] [--mock]"), false);
+        return finishError(io, failure("invalid_argument", `Unknown relay subcommand "${sub ?? ""}"`, "Use: omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <token>] [--allow-insecure-localhost] [--mock]"), false);
+
   }
     const parsed = 
     parseArgs(argv.slice(1), [{ name: "host", type: "string" }, { name: "port", type: "string" }, { name: "token", type: "string" }, { name: "allow-insecure-localhost", type: "boolean" }, { name: "mock", type: "boolean" }, { name: "cdp-url", type: "string" }, { name: "relay", type: "string" }]);

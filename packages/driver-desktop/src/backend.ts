@@ -59,7 +59,9 @@ export const NATIVE_PERMISSION_HINTS: Record<DesktopPlatform, string> = {
     "Install an official desktop engine (agent-desktop, open-computer-use, or orca computer) on a supported platform."
 };
 
-export function normalizeDesktopPlatform(platform: NodeJS.Platform | string): DesktopPlatform { return platform === "darwin" || platform === "win32" || platform === "linux" ? platform : "unsupported"; }
+export function normalizeDesktopPlatform(platform: NodeJS.Platform | string): DesktopPlatform { return platform === "darwin"
+  ||platform === "win32"
+  ||platform === "linux" ? platform : "unsupported"; }
 
 export function unsupportedDesktopEngineError(): OmniError {
   return new OmniError("unsupported_capability", "No official desktop engine is installed or available.", {
@@ -1360,7 +1362,9 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
     const image = ocuResultImage(result);
     if (image === undefined) throw new OmniError("internal_error", "open-computer-use get_app_state returned no screenshot data.");
     const base64 = stripDataUrl(image.data.trim()); const mimeType = image.mimeType; const format: ScreenshotFormat =
-      mimeType?.includes("jpeg") || mimeType?.includes("jpg") ? "jpeg" : mimeType?.includes("webp") ? "webp" : req.format === "jpeg" || req.format === "webp" ? req.format : "png";
+      mimeType?.includes("jpeg")
+        ||mimeType?.includes("jpg") ? "jpeg" : mimeType?.includes("webp") ? "webp" : req.format === "jpeg"
+        ||req.format === "webp" ? req.format : "png";
     const dims = imageDimensions(base64);
     return { data: base64, mimeType: mimeType ?? mimeForFormat(format), format, width: dims.width, height: dims.height };
   }
