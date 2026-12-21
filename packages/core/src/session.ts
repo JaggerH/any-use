@@ -60,7 +60,10 @@ export class FileLeaseStore implements LeaseStore {
   }
 
   load(): SessionLease[] {
-    const stamp = this.stamp(); if (stamp === null) return []; if (this.cache !== null && this.cache.stamp === stamp) return this.cache.leases; let raw: string;
+    const stamp = this.stamp();
+    if (stamp === null) return [];
+    if (this.cache !== null && this.cache.stamp === stamp) return this.cache.leases;
+    let raw: string;
     try {
       raw = readFileSync(this.filePath, "utf8");
     } catch { return []; }
@@ -90,7 +93,9 @@ export class FileLeaseStore implements LeaseStore {
     const fd = openSync(tmp, "w"); try {
       writeSync(fd, body, 0, "utf8"); fsyncSync(fd);
     } finally { closeSync(fd); }
-    renameSync(tmp, this.filePath); const stamp = this.stamp(); if (stamp !== null) this.cache = { stamp, leases: leases.map((lease) => ({ ...lease })) };
+    renameSync(tmp, this.filePath);
+    const stamp = this.stamp();
+    if (stamp !== null) this.cache = { stamp, leases: leases.map((lease) => ({ ...lease })) };
   }
 
   transaction<T>(fn: () => T): T {
@@ -178,28 +183,56 @@ export class SessionLeaseManager {
   constructor(options: SessionLeaseManagerOptions = {}) { this.store = options.store ?? new MemoryLeaseStore(); this.now = options.now ?? (() => Date.now()); this.defaultTtlMs = options.defaultTtlMs ?? DEFAULT_SESSION_TTL_MS; }
 
   private canonical(target: string | ParsedTarget): string {
-    if (typeof target !== "string") return formatTarget(target); let cached = this.canonicalCache.get(target); if (cached === undefined) { cached = formatTarget(parseTarget(target)); if (this.canonicalCache.size > 2048) this.canonicalCache.clear(); this.canonicalCache.set(target, cached); }
+    if (typeof target !== "string") return formatTarget(target);
+    let cached = this.canonicalCache.get(target);
+        if (cached === undefined) {
+      cached = formatTarget(parseTarget(target));
+      if (this.canonicalCache.size > 2048) this.canonicalCache.clear();
+      this.canonicalCache.set(target, cached);
+    }
     return cached;
   }
 
   private reload(force: boolean): void {
-    const all = this.store.load(); if (!force && all === this.loadedRef) return; this.loadedRef = all; this.bySession.clear(); this.byTarget.clear(); for (const lease of all) { this.bySession.set(lease.sessionId, lease); this.byTarget.set(lease.target, lease); }
+    const all = this.store.load();
+    if (!force && all === this.loadedRef) return;
+    this.loadedRef = all;
+    this.bySession.clear();
+    this.byTarget.clear();
+    for (const lease of all) { this.bySession.set(lease.sessionId, lease); this.byTarget.set(lease.target, lease); }
   }
 
   private pruneExpired(now: number): boolean {
     let removed = false; for (const [sessionId, lease] of this.bySession) {
-      if (lease.expiresAt <= now) { this.bySession.delete(sessionId); const current = this.byTarget.get(lease.target); if (current !== undefined && current.sessionId === sessionId) this.byTarget.delete(lease.target); removed = true; }
+            if (lease.expiresAt <= now) {
+        this.bySession.delete(sessionId);
+        const current = this.byTarget.get(lease.target);
+        if (current !== undefined && current.sessionId === sessionId) this.byTarget.delete(lease.target);
+        removed = true;
+      }
     }
     return removed;
   }
 
   private activeByTarget(target: string, now: number): SessionLease | undefined {
-    const lease = this.byTarget.get(target); if (lease === undefined) return undefined; if (lease.expiresAt <= now) { this.byTarget.delete(target); if (this.bySession.get(lease.sessionId) === lease) this.bySession.delete(lease.sessionId); return undefined; }
+    const lease = this.byTarget.get(target);
+    if (lease === undefined) return undefined;
+        if (lease.expiresAt <= now) {
+      this.byTarget.delete(target);
+      if (this.bySession.get(lease.sessionId) === lease) this.bySession.delete(lease.sessionId);
+      return undefined;
+    }
     return lease;
   }
 
   private activeBySession(sessionId: string, now: number): SessionLease | undefined {
-    const lease = this.bySession.get(sessionId); if (lease === undefined) return undefined; if (lease.expiresAt <= now) { this.bySession.delete(sessionId); if (this.byTarget.get(lease.target) === lease) this.byTarget.delete(lease.target); return undefined; }
+    const lease = this.bySession.get(sessionId);
+    if (lease === undefined) return undefined;
+        if (lease.expiresAt <= now) {
+      this.bySession.delete(sessionId);
+      if (this.byTarget.get(lease.target) === lease) this.byTarget.delete(lease.target);
+      return undefined;
+    }
     return lease;
   }
 
@@ -248,7 +281,11 @@ export class SessionLeaseManager {
       });
     }
     const target = opts.target !== undefined ? this.canonical(opts.target) : undefined; return this.withLock(() => {
-      this.reload(true); const now = this.now(); this.pruneExpired(now); let lease: SessionLease | undefined; if (opts.sessionId !== undefined) {
+      this.reload(true);
+      const now = this.now();
+      this.pruneExpired(now);
+      let lease: SessionLease | undefined;
+      if (opts.sessionId !== undefined) {
         lease = this.bySession.get(opts.sessionId); if (lease === undefined) {
           throw new OmniError("not_found", `No active lease found for session "${opts.sessionId}".`);
         }
@@ -274,16 +311,28 @@ export class SessionLeaseManager {
           );
         }
       }
-      const removed = lease as SessionLease; this.bySession.delete(removed.sessionId); if (this.byTarget.get(removed.target) === removed) this.byTarget.delete(removed.target); this.saveIndex(); return { ...removed };
+      const removed = lease as SessionLease;
+      this.bySession.delete(removed.sessionId);
+      if (this.byTarget.get(removed.target) === removed) this.byTarget.delete(removed.target);
+      this.saveIndex();
+      return { ...removed };
     });
   }
 
   list(): SessionLease[] { this.reload(false); const now = this.now(); const out: SessionLease[] = []; for (const lease of this.bySession.values()) if (lease.expiresAt > now) out.push({ ...lease }); return out; }
 
   status(query: string | StatusOptions): SessionLease | null {
-    const opts: StatusOptions = typeof query === "string" ? { target: query } : query; if (opts.target === undefined && opts.sessionId === undefined) { throw new OmniError("invalid_argument", "session status requires a target or a sessionId"); }
+    const opts: StatusOptions = typeof query === "string" ? { target: query } : query;
+        if (opts.target === undefined && opts.sessionId === undefined) {
+      throw new OmniError("invalid_argument", "session status requires a target or a sessionId");
+    }
     const target = opts.target !== undefined ? this.canonical(opts.target) : undefined; this.reload(false); const now = this.now();
-    if (opts.sessionId !== undefined) { const lease = this.activeBySession(opts.sessionId, now); if (lease === undefined) return null; if (target !== undefined && lease.target !== target) return null; return { ...lease }; }
+        if (opts.sessionId !== undefined) {
+      const lease = this.activeBySession(opts.sessionId, now);
+      if (lease === undefined) return null;
+      if (target !== undefined && lease.target !== target) return null;
+      return { ...lease };
+    }
     const lease = target !== undefined ? this.activeByTarget(target, now) : undefined
     return lease !== undefined ? { ...lease } : null;
   }
@@ -293,7 +342,11 @@ export class SessionLeaseManager {
    * Returns the matching lease (or null when the target is unleased).
    */
   checkAccess(rawTarget: string | ParsedTarget, sessionId?: string): SessionLease | null {
-    const canonical = this.canonical(rawTarget); this.reload(false); const lease = this.activeByTarget(canonical, this.now()); if (lease === undefined) return null; if (sessionId !== undefined && lease.sessionId === sessionId) return { ...lease };
+    const canonical = this.canonical(rawTarget);
+    this.reload(false);
+    const lease = this.activeByTarget(canonical, this.now());
+    if (lease === undefined) return null;
+    if (sessionId !== undefined && lease.sessionId === sessionId) return { ...lease };
     const owner = lease.owner !== undefined ? ` (owner: ${lease.owner})` : "";
     throw new OmniError(
       "session_conflict",

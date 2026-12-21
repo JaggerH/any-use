@@ -30,7 +30,9 @@ export interface MobileDeviceInfo {
 }
 
 function deviceFromRaw(raw: Record<string, unknown>): MobileDeviceInfo | undefined {
-  const p = String(raw.platform ?? raw.os ?? raw.type ?? raw.deviceType ?? "").toLowerCase(); const rawType = String(raw.type ?? raw.kind ?? "").toLowerCase(); const platform: "android" | "ios" | undefined = /android/.test(p)
+  const p = String(raw.platform ?? raw.os ?? raw.type ?? raw.deviceType ?? "").toLowerCase();
+  const rawType = String(raw.type ?? raw.kind ?? "").toLowerCase();
+  const platform: "android" | "ios" | undefined = /android/.test(p)
     ? "android"
     : /ios|iphone|ipad|simulator|apple/.test(p)
       ? "ios"
@@ -41,7 +43,9 @@ function deviceFromRaw(raw: Record<string, unknown>): MobileDeviceInfo | undefin
           : undefined
   if (platform === undefined) return undefined
   const id = str(raw.serial) ?? str(raw.udid) ?? str(raw.id) ?? str(raw.deviceId); if (id === undefined) return undefined
-  const name = str(raw.name) ?? str(raw.model) ?? str(raw.deviceName) ?? str(raw.title); const state = str(raw.state) ?? str(raw.status); const kind =
+  const name = str(raw.name) ?? str(raw.model) ?? str(raw.deviceName) ?? str(raw.title);
+  const state = str(raw.state) ?? str(raw.status);
+  const kind =
     raw.kind === "sim" || raw.kind === "simulator" || raw.isSimulator === true ||
     /simulator/.test(p) || /simulator/.test(rawType)
       ? "sim"
@@ -73,7 +77,10 @@ function parseDevices(data: unknown): MobileDeviceInfo[] {
             : /android/i.test(line)
               ? "android"
               : /ios|iphone|ipad/i.test(line) ? "ios" : undefined
-        if (platform === undefined) return []; const rest = (m !== null ? (m[2] as string) : line).trim(); const id = (rest.split(/\s+/)[0] ?? "").replace(/[:,]+$/, ""); if (id === "") return [];
+        if (platform === undefined) return [];
+        const rest = (m !== null ? (m[2] as string) : line).trim();
+        const id = (rest.split(/\s+/)[0] ?? "").replace(/[:,]+$/, "");
+        if (id === "") return [];
         const name = rest.slice(id.length).replace(/^[\s:|-]+/, "").replace(/\([^)]*\)/g, "").trim(); const st = /\(([^)]+)\)/.exec(rest);
         const device: MobileDeviceInfo = {
           platform, id, ...(name !== "" ? { name } : {}), ...(st?.[1] !== undefined ? { state: st[1] } : {})
@@ -81,12 +88,14 @@ function parseDevices(data: unknown): MobileDeviceInfo[] {
       });
   }
   const list = isRecord(data) ? (data.devices ?? data.result ?? data.items ?? data) : data;
-  if (Array.isArray(list)) return list.filter(isRecord).map(deviceFromRaw).filter((d): d is MobileDeviceInfo => d !== undefined); if (isRecord(list)) { const one = deviceFromRaw(list); return one !== undefined ? [one] : []; }
+  if (Array.isArray(list)) return list.filter(isRecord).map(deviceFromRaw).filter((d): d is MobileDeviceInfo => d !== undefined);
+  if (isRecord(list)) { const one = deviceFromRaw(list); return one !== undefined ? [one] : []; }
   return [];
 }
 
 function imageData(result: MobileMcpToolResult): { data: string; mimeType?: string } | undefined {
-  const image = (result.content ?? []).find((item) => item.type === "image" && typeof item.data === "string"); if (image?.data !== undefined) {
+  const image = (result.content ?? []).find((item) => item.type === "image" && typeof item.data === "string");
+  if (image?.data !== undefined) {
     return image.mimeType !== undefined
       ? { data: image.data, mimeType: image.mimeType }
       : { data: image.data };
@@ -123,7 +132,11 @@ const detectionCache = new WeakMap<MobileExecFn, Map<string, Promise<boolean>>>(
 function cachedDetection(exec: MobileExecFn, command: string, args: string[], timeoutMs: number): Promise<boolean> {
   let perExec = detectionCache.get(exec); if (perExec === undefined) { perExec = new Map(); detectionCache.set(exec, perExec); }
   const key = `${command}\u0000${args.join("\u0000")}\u0000${timeoutMs}`;
-  let promise = perExec.get(key); if (promise === undefined) { promise = (async () => (await exec(command, args, { timeoutMs })).exitCode === 0)(); perExec.set(key, promise); }
+  let promise = perExec.get(key);
+    if (promise === undefined) {
+    promise = (async () => (await exec(command, args, { timeoutMs })).exitCode === 0)();
+    perExec.set(key, promise);
+  }
   return promise;
 }
 
@@ -144,7 +157,9 @@ export abstract class MobileBase implements OmniDriver {
   private async available(): Promise<boolean> {
     if (this.opts.caller !== undefined) return true; if (this.detection === undefined) {
       this.detection = (async () => {
-        if (this.opts.detect !== undefined) return Boolean(await this.opts.detect()); const exec = this.opts.exec ?? defaultExecCommand; return cachedDetection(exec, "npx", ["--no-install", "@mobilenext/mobile-mcp", "--help"], this.opts.timeoutMs ?? 5000);
+        if (this.opts.detect !== undefined) return Boolean(await this.opts.detect());
+        const exec = this.opts.exec ?? defaultExecCommand;
+        return cachedDetection(exec, "npx", ["--no-install", "@mobilenext/mobile-mcp", "--help"], this.opts.timeoutMs ?? 5000);
       })();
     }
     return this.detection;
@@ -159,7 +174,11 @@ export abstract class MobileBase implements OmniDriver {
   }
 
   private async tool(name: string, args: Record<string, unknown>): Promise<MobileMcpToolResult> {
-    await this.requireAvailable(); if (this.caller === undefined) { this.owned = await createMobileMcpCaller({ command: this.opts.command, args: this.opts.args }); this.caller = this.owned; }
+    await this.requireAvailable();
+        if (this.caller === undefined) {
+      this.owned = await createMobileMcpCaller({ command: this.opts.command, args: this.opts.args });
+      this.caller = this.owned;
+    }
     try {
       const result = await this.caller(name, args); if (result.isError === true) {
         throw mapUpstreamError(mcpText(result) || `mobile-mcp tool ${name} failed`, {
@@ -201,7 +220,9 @@ export abstract class MobileBase implements OmniDriver {
   }
 
   async targets(): Promise<DriverTargetInfo[]> {
-    const result = await this.tool("mobile_list_available_devices", {}); assertNoChallengeDeep(mcpData(result), mcpText(result)); return parseDevices(mcpData(result))
+    const result = await this.tool("mobile_list_available_devices", {});
+    assertNoChallengeDeep(mcpData(result), mcpText(result));
+    return parseDevices(mcpData(result))
       .filter((d) => d.platform === this.surface)
       .flatMap((d) => {
         const formatted = this.format(d); if (formatted === undefined) return []; return [{
@@ -211,7 +232,12 @@ export abstract class MobileBase implements OmniDriver {
   }
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
-    const device = this.deviceId(target); await this.requireAvailable(); const result = await this.tool("mobile_list_elements_on_screen", { device }); const data = mcpData(result); assertNoChallengeDeep(data, mcpText(result)); const nodes = nodesFromAny(data ?? mcpText(result));
+    const device = this.deviceId(target);
+    await this.requireAvailable();
+    const result = await this.tool("mobile_list_elements_on_screen", { device });
+    const data = mcpData(result);
+    assertNoChallengeDeep(data, mcpText(result));
+    const nodes = nodesFromAny(data ?? mcpText(result));
     const built = buildSnapshot(nodes, opts); this.refs.set(this.key(target), indexInteractiveRefs(nodes)); return built;
   }
 
@@ -251,15 +277,24 @@ export abstract class MobileBase implements OmniDriver {
   private clickArgs(device: string, node: A11yNode, ref: string | undefined,): Record<string, unknown> { if (node.key !== undefined && /^@\S+$/.test(node.key)) return { device, ref: node.key }; return { device, ...this.center(node, ref) }; }
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
-    const device = this.deviceId(target); await this.requireAvailable(); let tool: string; let args: Record<string, unknown>; switch (req.kind) {
+    const device = this.deviceId(target);
+    await this.requireAvailable();
+    let tool: string;
+    let args: Record<string, unknown>;
+    switch (req.kind) {
       case "click":
       case "focus": {
-        const node = this.requireRef(target, req.ref, req.kind); tool = "mobile_click_on_screen_at_coordinates"; args = this.clickArgs(device, node, req.ref);
+        const node = this.requireRef(target, req.ref, req.kind);
+        tool = "mobile_click_on_screen_at_coordinates";
+        args = this.clickArgs(device, node, req.ref);
         break;
       }
       case "type":
       case "fill": {
-        if (req.ref !== undefined) { const node = this.resolveRef(target, req.ref); await this.tool("mobile_click_on_screen_at_coordinates", this.clickArgs(device, node, req.ref)); }
+                if (req.ref !== undefined) {
+          const node = this.resolveRef(target, req.ref);
+          await this.tool("mobile_click_on_screen_at_coordinates", this.clickArgs(device, node, req.ref));
+        }
         if (req.kind === "type") {
           tool = "mobile_type_keys"; args = { device, text: req.text ?? "", submit: false };
         } else { tool = "mobile_fill_text"; args = { device, text: req.text ?? "" }; }
@@ -272,7 +307,8 @@ export abstract class MobileBase implements OmniDriver {
         tool = "mobile_press_button"; args = { device, button: key };
         break;
       }
-      case "scroll": tool = "mobile_swipe_on_screen"; args = { device, direction: req.direction ?? "down", ...(req.amount !== undefined ? { distance: req.amount } : {}) };
+      case "scroll": tool = "mobile_swipe_on_screen";
+      args = { device, direction: req.direction ?? "down", ...(req.amount !== undefined ? { distance: req.amount } : {}) };
         break;
       case "navigate":
       case "goto": {
@@ -301,14 +337,18 @@ export abstract class MobileBase implements OmniDriver {
   }
 
   async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
-    const now = this.opts.now ?? (() => Date.now()); const sleep = this.opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))); return waitForSnapshot(() => this.snapshot(target, { fullTree: true }), req, { now, sleep });
+    const now = this.opts.now ?? (() => Date.now());
+    const sleep = this.opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    return waitForSnapshot(() => this.snapshot(target, { fullTree: true }), req, { now, sleep });
   }
 
   async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     const device = this.deviceId(target); const requested = req.format !== undefined ? normalizeFormat(req.format) : undefined
     // mobile_take_screenshot only accepts { device, maxSize?, scale?, clip? }; format is rejected upstream.
     const result = await this.tool("mobile_take_screenshot", { device }); assertNoChallengeDeep(result); const image = imageData(result);
-    if (image === undefined) throw new OmniError("internal_error", "mobile-mcp mobile_take_screenshot returned no image data."); const base64 = stripDataUrl(image.data); const format: ScreenshotFormat =
+    if (image === undefined) throw new OmniError("internal_error", "mobile-mcp mobile_take_screenshot returned no image data.");
+    const base64 = stripDataUrl(image.data);
+    const format: ScreenshotFormat =
       image.mimeType !== undefined
         ? image.mimeType.includes("jpeg") || image.mimeType.includes("jpg")
           ? "jpeg"

@@ -158,7 +158,9 @@ export class OmniRouter {
       const wanted: Surface[] = options.surface !== undefined
         ? [options.surface]
         : SURFACES.filter((surface) => this.drivers.has(surface));
-      const targets: TargetInfo[] = []; const capabilities: Partial<Record<Surface, DriverCapabilities>> = {}; for (const surface of wanted) {
+      const targets: TargetInfo[] = [];
+      const capabilities: Partial<Record<Surface, DriverCapabilities>> = {};
+      for (const surface of wanted) {
         const driver = this.drivers.get(surface); if (!driver) {
           throw new OmniError(
             "unsupported_capability",
@@ -166,8 +168,15 @@ export class OmniRouter {
             { hint: "Run with --mock for the offline MockDriver, or omit --surface to list available surfaces." }
           );
         }
-        await this.ensureCapability(driver, "targets"); const caps = await driver.capabilities(); if (options.includeCapabilities) capabilities[surface] = caps;
-        const infos = await driver.targets(); for (const info of infos) { const entry: TargetInfo = { ...info, surface: info.surface ?? surface }; if (options.includeCapabilities) entry.capabilities = caps; targets.push(entry); }
+        await this.ensureCapability(driver, "targets");
+        const caps = await driver.capabilities();
+        if (options.includeCapabilities) capabilities[surface] = caps;
+        const infos = await driver.targets();
+                for (const info of infos) {
+          const entry: TargetInfo = { ...info, surface: info.surface ?? surface };
+          if (options.includeCapabilities) entry.capabilities = caps;
+          targets.push(entry);
+        }
       }
       const data: TargetsData = { targets }; if (options.includeCapabilities) data.capabilities = capabilities; return { ok: true, data };
     } catch (error) { return this.readOnlyError(error); }
@@ -177,8 +186,16 @@ export class OmniRouter {
     targetRaw: string, options: SnapshotRequestOptions & { sessionId?: string } = {}
   ): Promise<OmniEnvelope<SnapshotEnvelopeData>> {
     let parsed: ParsedTarget | undefined; try {
-      parsed = parseTarget(targetRaw); const canonical = formatTarget(parsed); this.sessions.checkAccess(canonical, options.sessionId); const driver = this.requireDriver(parsed.surface); await this.ensureCapability(driver, "snapshot"); const cacheKey = snapshotCacheKey(canonical, options);
-      const cache = this.snapshotCacheStore.load(); const cached = options.fullTree ? undefined : cache[cacheKey]; const previous = options.fullTree ? undefined : (options.previous ?? cached); const result = await driver.snapshot(parsed, { ...options, previous });
+      parsed = parseTarget(targetRaw);
+      const canonical = formatTarget(parsed);
+      this.sessions.checkAccess(canonical, options.sessionId);
+      const driver = this.requireDriver(parsed.surface);
+      await this.ensureCapability(driver, "snapshot");
+      const cacheKey = snapshotCacheKey(canonical, options);
+      const cache = this.snapshotCacheStore.load();
+      const cached = options.fullTree ? undefined : cache[cacheKey];
+      const previous = options.fullTree ? undefined : (options.previous ?? cached);
+      const result = await driver.snapshot(parsed, { ...options, previous });
       cache[cacheKey] = result.state; this.snapshotCacheStore.save(cache); const view: SnapshotView = {
         text: result.text, treeDiff: result.treeDiff, refs: result.refs, nodeCount: result.nodeCount, truncated: result.truncated
       }; if (driver.name !== "mock" && driver.name !== "remote-aware") assertNoChallengeDeep(result.text, result.refs); return {
@@ -191,13 +208,19 @@ export class OmniRouter {
     targetRaw: string, req: ActRequest & { sessionId?: string }
   ): Promise<OmniEnvelope<ActResult>> {
     let parsed: ParsedTarget | undefined; try {
-      parsed = parseTarget(targetRaw); const canonical = formatTarget(parsed); this.sessions.checkAccess(canonical, req?.sessionId); const driver = this.requireDriver(parsed.surface); await this.ensureCapability(driver, "act");
+      parsed = parseTarget(targetRaw);
+      const canonical = formatTarget(parsed);
+      this.sessions.checkAccess(canonical, req?.sessionId);
+      const driver = this.requireDriver(parsed.surface);
+      await this.ensureCapability(driver, "act");
       if (!req || typeof req.kind !== "string" || req.kind.trim() === "") {
         throw new OmniError("invalid_argument", 'act requires a non-empty "kind"', {
           hint: "Supported kinds: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"
         });
       }
-      const result = await driver.act(parsed, req); if (driver.name !== "mock") assertNoChallengeDeep(result.message, result.data); return { ok: true, target: canonical, data: result };
+      const result = await driver.act(parsed, req);
+      if (driver.name !== "mock") assertNoChallengeDeep(result.message, result.data);
+      return { ok: true, target: canonical, data: result };
     } catch (error) { return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined); }
   }
 
@@ -205,7 +228,11 @@ export class OmniRouter {
     targetRaw: string, req: WaitRequest & { sessionId?: string }
   ): Promise<OmniEnvelope<WaitResult>> {
     let parsed: ParsedTarget | undefined; try {
-      parsed = parseTarget(targetRaw); const canonical = formatTarget(parsed); this.sessions.checkAccess(canonical, req?.sessionId); const driver = this.requireDriver(parsed.surface); await this.ensureCapability(driver, "wait");
+      parsed = parseTarget(targetRaw);
+      const canonical = formatTarget(parsed);
+      this.sessions.checkAccess(canonical, req?.sessionId);
+      const driver = this.requireDriver(parsed.surface);
+      await this.ensureCapability(driver, "wait");
       if (!req || (req.text === undefined && req.gone === undefined && req.enabled === undefined)) {
         throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
           hint: 'Example: omni-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
@@ -220,7 +247,10 @@ export class OmniRouter {
   ): Promise<OmniEnvelope<ScreenshotResult>> {
     let parsed: ParsedTarget | undefined; try {
       parsed = parseTarget(targetRaw); const canonical = formatTarget(parsed); this.sessions.checkAccess(canonical, req?.sessionId);
-      const driver = this.requireDriver(parsed.surface); await this.ensureCapability(driver, "screenshot"); const result = await driver.screenshot(parsed, req); return { ok: true, target: canonical, data: result };
+      const driver = this.requireDriver(parsed.surface);
+      await this.ensureCapability(driver, "screenshot");
+      const result = await driver.screenshot(parsed, req);
+      return { ok: true, target: canonical, data: result };
     } catch (error) { return this.readOnlyError(error, parsed !== undefined ? formatTarget(parsed) : undefined); }
   }
 
@@ -247,13 +277,20 @@ export class OmniRouter {
           }); return { ok: true, target: lease.target, data: { lease, active: true } };
         }
         case "release": {
-          if (req.target === undefined && req.sessionId === undefined) { throw new OmniError("invalid_argument", 'session release requires "target" or "sessionId"'); }
-          const lease = this.sessions.release({ target: req.target, sessionId: req.sessionId, ...(req.force === true ? { force: true } : {}) }); return { ok: true, target: lease.target, data: { lease, active: false } };
+                    if (req.target === undefined && req.sessionId === undefined) {
+            throw new OmniError("invalid_argument", 'session release requires "target" or "sessionId"');
+          }
+                    const lease = 
+            this.sessions.release({ target: req.target, sessionId: req.sessionId, ...(req.force === true ? { force: true } : {}) });
+          return { ok: true, target: lease.target, data: { lease, active: false } };
         }
         case "list": { const leases = this.sessions.list(); return { ok: true, data: { leases } }; }
         case "status": {
-          if (req.target === undefined && req.sessionId === undefined) { throw new OmniError("invalid_argument", 'session status requires "target" or "sessionId"'); }
-          const lease = this.sessions.status({ target: req.target, sessionId: req.sessionId }); const envelope: OmniEnvelope<SessionData> = {
+                    if (req.target === undefined && req.sessionId === undefined) {
+            throw new OmniError("invalid_argument", 'session status requires "target" or "sessionId"');
+          }
+          const lease = this.sessions.status({ target: req.target, sessionId: req.sessionId });
+          const envelope: OmniEnvelope<SessionData> = {
             ok: true, data: { active: lease !== null, lease }
           }; if (targetForError !== undefined) envelope.target = targetForError; return envelope;
         }

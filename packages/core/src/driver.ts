@@ -3,13 +3,27 @@ import type { Surface, ParsedTarget } from "./target.js";
 import type { SnapshotBuildResult, SnapshotOptions } from "./tree.js";
 
 export interface DriverCapabilities {
-  snapshot: boolean; act: boolean; wait: boolean; screenshot: boolean; targets: boolean; actions?: string[]; permissions?: Record<string, boolean>; notes?: string;
+  snapshot: boolean;
+  act: boolean;
+  wait: boolean;
+  screenshot: boolean;
+  targets: boolean;
+  actions?: string[];
+  permissions?: Record<string, boolean>;
+  notes?: string;
 }
-export interface DriverTargetInfo { target: string; surface: Surface; title?: string; url?: string; pid?: number; active?: boolean; meta?: Record<string, unknown>; }
-export const ACT_KINDS = ["click", "right-click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover"] as const;
+export interface DriverTargetInfo {
+  target: string; surface: Surface; title?: string; url?: string; pid?: number; active?: boolean; meta?: Record<string,
+  unknown>;
+}
+export const ACT_KINDS = 
+  ["click", "right-click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover"] as const;
 export type ActKind = (typeof ACT_KINDS)[number];
 export interface ActRequest { kind: ActKind | string; ref?: string; text?: string; url?: string; key?: string; direction?: "up" | "down" | "left" | "right"; amount?: number; foreground?: boolean; }
-export interface ActResult { kind: string; ref?: string; sideEffectDelivered: SideEffectDelivered; message?: string; data?: Record<string, unknown>; }
+export interface ActResult {
+  kind: string; ref?: string; sideEffectDelivered: SideEffectDelivered; message?: string; data?: Record<string,
+  unknown>;
+}
 export interface WaitRequest { text?: string; gone?: string; enabled?: string; timeoutMs?: number; pollIntervalMs?: number; }
 export interface WaitResult { satisfied: true; elapsedMs: number; conditions: string[]; matched?: { text?: string; gone?: string; enabledRef?: string; enabledKey?: string; }; }
 export type ScreenshotFormat = "png" | "jpeg" | "webp";
@@ -20,7 +34,9 @@ export interface SnapshotRequestOptions extends SnapshotOptions { fullTree?: boo
 export interface OmniDriver {
   readonly surface: Surface; readonly name?: string;
   capabilities(): DriverCapabilities | Promise<DriverCapabilities>; targets(): DriverTargetInfo[] | Promise<DriverTargetInfo[]>;
-  snapshot(target: ParsedTarget, opts?: SnapshotRequestOptions): Promise<SnapshotBuildResult>; act(target: ParsedTarget, req: ActRequest): Promise<ActResult>;
-  wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult>; screenshot(target: ParsedTarget, req?: ScreenshotRequest): Promise<ScreenshotResult>;
+  snapshot(target: ParsedTarget, opts?: SnapshotRequestOptions): Promise<SnapshotBuildResult>;
+  act(target: ParsedTarget, req: ActRequest): Promise<ActResult>;
+  wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult>;
+  screenshot(target: ParsedTarget, req?: ScreenshotRequest): Promise<ScreenshotResult>;
   close?(): Promise<void>;
 }

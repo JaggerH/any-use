@@ -48,11 +48,13 @@ const SAFE_TOKEN = /^[A-Za-z0-9._-]+$/; const HOST_TOKEN = /^[A-Za-z0-9][A-Za-z0
 
 function parseInner(raw: string, inner: string, remote?: string): ParsedTarget {
   if (inner.startsWith("browser:")) {
-    const parts = inner.slice("browser:".length).split(":"); if (parts.length > 2) throw invalid(raw, "too many ':' segments in browser target");
+    const parts = inner.slice("browser:".length).split(":");
+    if (parts.length > 2) throw invalid(raw, "too many ':' segments in browser target");
     const browser = parts[0]; if (browser !== "chrome" && browser !== "edge") {
       throw invalid(raw, `unsupported browser "${browser ?? ""}" (supported: chrome, edge)`);
     }
-    const tabId = parts[1]; if (parts.length === 2 && (tabId === undefined || !SAFE_TOKEN.test(tabId))) throw invalid(raw, "tabId must match [A-Za-z0-9._-]+");
+    const tabId = parts[1];
+    if (parts.length === 2 && (tabId === undefined || !SAFE_TOKEN.test(tabId))) throw invalid(raw, "tabId must match [A-Za-z0-9._-]+");
     return {
       surface: "browser", browser, ...(tabId !== undefined ? { tabId } : {}), ...(remote !== undefined ? { remote } : {})
     };
@@ -60,21 +62,36 @@ function parseInner(raw: string, inner: string, remote?: string): ParsedTarget {
 
   if (inner.startsWith("desktop:")) {
     const rest = inner.slice("desktop:".length); if (rest.startsWith("app/")) {
-      const id = rest.slice("app/".length); if (id.length === 0 || id.trim() !== id || id.includes("/") || id.includes(":")) { throw invalid(raw, "desktop app name must be a non-empty name without '/' or ':'"); }
+      const id = rest.slice("app/".length);
+            if (id.length === 0 || id.trim() !== id || id.includes("/") || id.includes(":")) {
+        throw invalid(raw, "desktop app name must be a non-empty name without '/' or ':'");
+      }
       return { surface: "desktop", kind: "app", id, ...(remote !== undefined ? { remote } : {}) };
     }
-    if (rest.startsWith("window/")) { const id = rest.slice("window/".length); if (!SAFE_TOKEN.test(id)) throw invalid(raw, "desktop window id must match [A-Za-z0-9._-]+"); return { surface: "desktop", kind: "window", id, ...(remote !== undefined ? { remote } : {}) }; }
+        if (rest.startsWith("window/")) {
+      const id = rest.slice("window/".length);
+      if (!SAFE_TOKEN.test(id)) throw invalid(raw, "desktop window id must match [A-Za-z0-9._-]+");
+      return { surface: "desktop", kind: "window", id, ...(remote !== undefined ? { remote } : {}) };
+    }
     throw invalid(raw, "desktop target must be desktop:app/<name> or desktop:window/<id>");
   }
 
-  if (inner.startsWith("android:")) { const serial = inner.slice("android:".length); if (!SERIAL_TOKEN.test(serial)) throw invalid(raw, "android serial must be non-empty and match [A-Za-z0-9._:-]+"); return { surface: "android", serial, ...(remote !== undefined ? { remote } : {}) }; }
+    if (inner.startsWith("android:")) {
+    const serial = inner.slice("android:".length);
+    if (!SERIAL_TOKEN.test(serial)) throw invalid(raw, "android serial must be non-empty and match [A-Za-z0-9._:-]+");
+    return { surface: "android", serial, ...(remote !== undefined ? { remote } : {}) };
+  }
 
   if (inner.startsWith("ios:")) {
-    const rest = inner.slice("ios:".length); const slash = rest.indexOf("/"); if (slash < 0) throw invalid(raw, "ios target must be ios:sim/<udid> or ios:device/<udid>"); const kind = rest.slice(0, slash);
+    const rest = inner.slice("ios:".length);
+    const slash = rest.indexOf("/");
+    if (slash < 0) throw invalid(raw, "ios target must be ios:sim/<udid> or ios:device/<udid>");
+    const kind = rest.slice(0, slash);
     const udid = rest.slice(slash + 1); if (kind !== "sim" && kind !== "device") {
       throw invalid(raw, `unsupported ios target kind "${kind}" (supported: sim, device)`);
     }
-    if (!SAFE_TOKEN.test(udid)) throw invalid(raw, "ios udid must match [A-Za-z0-9._-]+"); return { surface: "ios", kind, udid, ...(remote !== undefined ? { remote } : {}) };
+    if (!SAFE_TOKEN.test(udid)) throw invalid(raw, "ios udid must match [A-Za-z0-9._-]+");
+    return { surface: "ios", kind, udid, ...(remote !== undefined ? { remote } : {}) };
   }
 
   throw invalid(raw, "unrecognized target scheme");
@@ -90,11 +107,18 @@ export function parseTarget(raw: string): ParsedTarget {
       hint: `Expected one of: ${TARGET_FORMS}`
     });
   }
-  const trimmed = raw.trim(); if (trimmed.length === 0) throw invalid(raw, "target is empty"); if (trimmed !== raw) throw invalid(raw, "target must not have leading or trailing whitespace");
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) throw invalid(raw, "target is empty");
+  if (trimmed !== raw) throw invalid(raw, "target must not have leading or trailing whitespace");
 
   if (trimmed.startsWith("remote:")) {
-    const rest = trimmed.slice("remote:".length); const slash = rest.indexOf("/"); if (slash <= 0) throw invalid(raw, "remote target must be remote:<host>/<innerTarget>"); const host = rest.slice(0, slash);
-    const inner = rest.slice(slash + 1); if (!HOST_TOKEN.test(host)) throw invalid(raw, "remote host must match [A-Za-z0-9][A-Za-z0-9._-]*"); if (inner.length === 0) throw invalid(raw, "remote inner target is empty");
+    const rest = trimmed.slice("remote:".length);
+    const slash = rest.indexOf("/");
+    if (slash <= 0) throw invalid(raw, "remote target must be remote:<host>/<innerTarget>");
+    const host = rest.slice(0, slash);
+    const inner = rest.slice(slash + 1);
+    if (!HOST_TOKEN.test(host)) throw invalid(raw, "remote host must match [A-Za-z0-9][A-Za-z0-9._-]*");
+    if (inner.length === 0) throw invalid(raw, "remote inner target is empty");
     if (inner.startsWith("remote:")) throw invalid(raw, "nested remote prefixes are not supported"); return parseInner(raw, inner, host);
   }
 

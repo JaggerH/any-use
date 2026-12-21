@@ -39,7 +39,9 @@ const ERROR_DEFAULTS: Record<OmniErrorCode, ErrorDefaults> = {
 
 export function isOmniErrorCode(value: unknown): value is OmniErrorCode { return typeof value === "string" && (OMNI_ERROR_CODES as readonly string[]).includes(value); }
 
-export function isSideEffectDelivered(value: unknown): value is SideEffectDelivered { return value === "no" || value === "maybe" || value === "yes"; }
+export function isSideEffectDelivered(value: unknown): value is SideEffectDelivered { return value === "no"
+  ||value === "maybe"
+  ||value === "yes"; }
 
 /** Structured error carrying a stable code, retryability and side-effect delivery. */
 export class OmniError extends Error {
@@ -49,10 +51,17 @@ export class OmniError extends Error {
   readonly hint?: string;
 
   constructor(code: OmniErrorCode, message: string, options: OmniErrorOptions = {}) {
-    super(message, options.cause !== undefined ? { cause: options.cause } : undefined); const normalizedCode: OmniErrorCode = isOmniErrorCode(code) ? code : "internal_error"; const defaults = ERROR_DEFAULTS[normalizedCode]; const side = isSideEffectDelivered(options.sideEffectDelivered)
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    const normalizedCode: OmniErrorCode = isOmniErrorCode(code) ? code : "internal_error";
+    const defaults = ERROR_DEFAULTS[normalizedCode];
+    const side = isSideEffectDelivered(options.sideEffectDelivered)
       ? options.sideEffectDelivered
       : defaults.sideEffectDelivered;
-    this.name = "OmniError"; this.code = normalizedCode; this.retryable = typeof options.retryable === "boolean" ? options.retryable : defaults.retryable; this.sideEffectDelivered = side; if (options.hint !== undefined) this.hint = options.hint;
+    this.name = "OmniError";
+    this.code = normalizedCode;
+    this.retryable = typeof options.retryable === "boolean" ? options.retryable : defaults.retryable;
+    this.sideEffectDelivered = side;
+    if (options.hint !== undefined) this.hint = options.hint;
   }
 
   toPayload(): OmniErrorPayload {
@@ -68,8 +77,10 @@ export function isOmniError(value: unknown): value is OmniError { return value i
 
 /** Normalize any thrown value into an OmniError (unknown failures become internal_error). */
 export function normalizeError(error: unknown): OmniError {
-  if (error instanceof OmniError) return error; if (error instanceof Error) return new OmniError("internal_error", error.message || error.name, { cause: error });
-  if (typeof error === "string" && error.length > 0) return new OmniError("internal_error", error); return new OmniError("internal_error", "Unknown internal error");
+  if (error instanceof OmniError) return error;
+  if (error instanceof Error) return new OmniError("internal_error", error.message || error.name, { cause: error });
+  if (typeof error === "string" && error.length > 0) return new OmniError("internal_error", error);
+  return new OmniError("internal_error", "Unknown internal error");
 }
 
 export interface ErrorEnvelopeShape {

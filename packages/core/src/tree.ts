@@ -91,7 +91,8 @@ function isInteractive(node: A11yNode): boolean { if (typeof node.interactive ==
 function formatNodeText(rec: AnnotatedNode): string {
   const node = rec.node;
   const parts: string[] = [`- ${node.role}`];
-  if (node.name !== undefined && node.name !== "") parts.push(JSON.stringify(node.name)); if (node.value !== undefined && node.value !== "") {
+  if (node.name !== undefined && node.name !== "") parts.push(JSON.stringify(node.name));
+  if (node.value !== undefined && node.value !== "") {
     parts.push(`value=${JSON.stringify(String(node.value))}`);
   }
   if (node.focused) parts.push("[focused]"); if (node.disabled) parts.push("[disabled]");
@@ -127,7 +128,9 @@ function nodeHaystack(rec: AnnotatedNode): string {
  * overflow the call stack.
  */
 export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): SnapshotBuildResult {
-  if (!Array.isArray(nodes)) throw new OmniError("invalid_argument", "buildSnapshot expects an array of A11yNode roots"); validatePositiveInt("maxNodes", opts.maxNodes, false); validatePositiveInt("maxDepth", opts.maxDepth, false);
+  if (!Array.isArray(nodes)) throw new OmniError("invalid_argument", "buildSnapshot expects an array of A11yNode roots");
+  validatePositiveInt("maxNodes", opts.maxNodes, false);
+  validatePositiveInt("maxDepth", opts.maxDepth, false);
   if (opts.query !== undefined && typeof opts.query !== "string") throw new OmniError("invalid_argument", "query must be a string");
 
   const usedIds = new Set<string>(); const idSuffix = new Map<string, number>(); let refCounter = 0;
@@ -153,13 +156,21 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     out: AnnotatedNode[];
     ordinals: Map<string, number>;
   }
-  const stack: Frame[] = [{ siblings: nodes, index: 0, parentId: null, depth: 1, out: annotated, ordinals: new Map() }]; while (stack.length > 0) {
+  const stack: Frame[] = [{ siblings: nodes, index: 0, parentId: null, depth: 1, out: annotated, ordinals: new Map() }];
+  while (stack.length > 0) {
     const frame = stack[stack.length - 1] as Frame; if (frame.index >= frame.siblings.length) {
       stack.pop();
       continue;
     }
-    const node = frame.siblings[frame.index] as A11yNode; frame.index += 1; if (!node || typeof node.role !== "string" || node.role.length === 0) { throw new OmniError("invalid_argument", "Every A11yNode must have a non-empty role string"); }
-    const roleKey = node.role.toLowerCase(); const ordinal = frame.ordinals.get(roleKey) ?? 0; frame.ordinals.set(roleKey, ordinal + 1); const baseId =
+    const node = frame.siblings[frame.index] as A11yNode;
+    frame.index += 1;
+        if (!node || typeof node.role !== "string" || node.role.length === 0) {
+      throw new OmniError("invalid_argument", "Every A11yNode must have a non-empty role string");
+    }
+    const roleKey = node.role.toLowerCase();
+    const ordinal = frame.ordinals.get(roleKey) ?? 0;
+    frame.ordinals.set(roleKey, ordinal + 1);
+    const baseId =
       node.key !== undefined
         ? `key:${node.key}`
         : `${frame.parentId ?? "root"}/${roleKey}[${ordinal}]`;
@@ -167,7 +178,9 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
       refCounter += 1;
       ref = `@e${refCounter}`;
     }
-    const rec: AnnotatedNode = { node, id, depth: frame.depth, interactive, children: [] }; if (ref !== undefined) rec.ref = ref; frame.out.push(rec);
+    const rec: AnnotatedNode = { node, id, depth: frame.depth, interactive, children: [] };
+    if (ref !== undefined) rec.ref = ref;
+    frame.out.push(rec);
     if (Array.isArray(node.children) && node.children.length > 0) {
       stack.push({
         siblings: node.children, index: 0, parentId: id, depth: frame.depth + 1, out: rec.children, ordinals: new Map()
@@ -183,40 +196,82 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     includeSubtree: boolean;
     selfMatch: boolean;
   }
-  const walk: WalkItem[] = []; const includeMap = new Map<AnnotatedNode, boolean>(); const selfMatchMap = new Map<AnnotatedNode, boolean>(); const walkStack: Array<{ rec: AnnotatedNode; include: boolean }> = [];
-  for (let i = annotated.length - 1; i >= 0; i -= 1) walkStack.push({ rec: annotated[i] as AnnotatedNode, include: false }); while (walkStack.length > 0) {
-    const { rec, include } = walkStack.pop() as { rec: AnnotatedNode; include: boolean }; const selfMatch = tokens.length === 0 ? true : tokens.every((token) => nodeHaystack(rec).includes(token));
-    walk.push({ rec, includeSubtree: include, selfMatch }); includeMap.set(rec, include); selfMatchMap.set(rec, selfMatch); const childInclude = include || (tokens.length > 0 && selfMatch);
+  const walk: WalkItem[] = [];
+  const includeMap = new Map<AnnotatedNode, boolean>();
+  const selfMatchMap = new Map<AnnotatedNode, boolean>();
+  const walkStack: Array<{ rec: AnnotatedNode; include: boolean }> = [];
+  for (let i = annotated.length - 1; i >= 0; i -= 1) walkStack.push({ rec: annotated[i] as AnnotatedNode, include: false });
+  while (walkStack.length > 0) {
+    const { rec, include } = walkStack.pop() as { rec: AnnotatedNode; include: boolean };
+    const selfMatch = tokens.length === 0 ? true : tokens.every((token) => nodeHaystack(rec).includes(token));
+    walk.push({ rec, includeSubtree: include, selfMatch });
+    includeMap.set(rec, include);
+    selfMatchMap.set(rec, selfMatch);
+    const childInclude = include || (tokens.length > 0 && selfMatch);
     for (let i = rec.children.length - 1; i >= 0; i -= 1) walkStack.push({ rec: rec.children[i] as AnnotatedNode, include: childInclude });
   }
 
   const keptMap = new Map<AnnotatedNode, FilteredNode>(); for (let i = walk.length - 1; i >= 0; i -= 1) {
-    const item = walk[i] as WalkItem; const rec = item.rec; const keptChildren: FilteredNode[] = []; for (const child of rec.children) { const kept = keptMap.get(child); if (kept !== undefined) keptChildren.push(kept); }
+    const item = walk[i] as WalkItem;
+    const rec = item.rec;
+    const keptChildren: FilteredNode[] = [];
+    for (const child of rec.children) { const kept = keptMap.get(child); if (kept !== undefined) keptChildren.push(kept); }
     const queryOk =
       tokens.length === 0 || item.includeSubtree || item.selfMatch || keptChildren.length > 0;
-    if (!queryOk) continue; if (interactiveOnly && !rec.interactive && keptChildren.length === 0) continue; keptMap.set(rec, { rec, children: keptChildren });
+    if (!queryOk) continue;
+    if (interactiveOnly && !rec.interactive && keptChildren.length === 0) continue;
+    keptMap.set(rec, { rec, children: keptChildren });
   }
-  const filtered: FilteredNode[] = []; for (const rec of annotated) { const kept = keptMap.get(rec); if (kept !== undefined) filtered.push(kept); }
+  const filtered: FilteredNode[] = [];
+  for (const rec of annotated) { const kept = keptMap.get(rec); if (kept !== undefined) filtered.push(kept); }
 
   // Bottom-up subtree counts for depth truncation placeholders.
   const filteredWalk: FilteredNode[] = []; const fStack: FilteredNode[] = [];
-  for (let i = filtered.length - 1; i >= 0; i -= 1) fStack.push(filtered[i] as FilteredNode); while (fStack.length > 0) { const item = fStack.pop() as FilteredNode; filteredWalk.push(item); for (let i = item.children.length - 1; i >= 0; i -= 1) fStack.push(item.children[i] as FilteredNode); }
-  const subtreeCount = new Map<FilteredNode, number>(); for (let i = filteredWalk.length - 1; i >= 0; i -= 1) { const item = filteredWalk[i] as FilteredNode; let count = 1; for (const child of item.children) count += subtreeCount.get(child) ?? 1; subtreeCount.set(item, count); }
+  for (let i = filtered.length - 1; i >= 0; i -= 1) fStack.push(filtered[i] as FilteredNode);
+    while (fStack.length > 0) {
+    const item = fStack.pop() as FilteredNode;
+    filteredWalk.push(item);
+    for (let i = item.children.length - 1; i >= 0; i -= 1) fStack.push(item.children[i] as FilteredNode);
+  }
+  const subtreeCount = new Map<FilteredNode, number>();
+    for (let i = filteredWalk.length - 1; i >= 0; i -= 1) {
+    const item = filteredWalk[i] as FilteredNode;
+    let count = 1;
+    for (const child of item.children) count += subtreeCount.get(child) ?? 1;
+    subtreeCount.set(item, count);
+  }
 
   const maxDepth = opts.maxDepth; const flat: RenderableNode[] = []; const flattenStack: Array<{ item: FilteredNode; depth: number }> = [];
-  for (let i = filtered.length - 1; i >= 0; i -= 1) flattenStack.push({ item: filtered[i] as FilteredNode, depth: 1 }); while (flattenStack.length > 0) {
-    const { item, depth } = flattenStack.pop() as { item: FilteredNode; depth: number }; if (maxDepth !== undefined && depth > maxDepth) continue; const childrenCount = (subtreeCount.get(item) ?? 1) - 1; const depthHidden =
+  for (let i = filtered.length - 1; i >= 0; i -= 1) flattenStack.push({ item: filtered[i] as FilteredNode, depth: 1 });
+  while (flattenStack.length > 0) {
+    const { item, depth } = flattenStack.pop() as { item: FilteredNode; depth: number };
+    if (maxDepth !== undefined && depth > maxDepth) continue;
+    const childrenCount = (subtreeCount.get(item) ?? 1) - 1;
+    const depthHidden =
       maxDepth !== undefined && depth === maxDepth && item.children.length > 0
         ? childrenCount
         : 0;
-    flat.push({ rec: item.rec, depth, depthHidden }); if (depthHidden === 0 && item.children.length > 0) { for (let i = item.children.length - 1; i >= 0; i -= 1) flattenStack.push({ item: item.children[i] as FilteredNode, depth: depth + 1 }); }
+    flat.push({ rec: item.rec, depth, depthHidden });
+        if (depthHidden === 0 && item.children.length > 0) {
+      for (let i = item.children.length - 1; i >= 0; i -= 1) flattenStack.push({ item: item.children[i] as FilteredNode, depth: depth + 1 });
+    }
   }
 
-  const lines: string[] = []; const entries: SnapshotEntry[] = []; const refs: Record<string, SnapshotRefInfo> = {}; const ancestorStack: Array<{ depth: number; id: string }> = []; let hiddenByLimit = 0; let hiddenByDepth = 0; let truncated = false; let emitted = 0;
+  const lines: string[] = [];
+  const entries: SnapshotEntry[] = [];
+  const refs: Record<string, SnapshotRefInfo> = {};
+  const ancestorStack: Array<{ depth: number; id: string }> = [];
+  let hiddenByLimit = 0;
+  let hiddenByDepth = 0;
+  let truncated = false;
+  let emitted = 0;
 
   for (let i = 0; i < flat.length; i += 1) {
-    const item = flat[i] as RenderableNode; const indent = "  ".repeat(item.depth - 1); if (opts.maxNodes !== undefined && emitted >= opts.maxNodes) {
-      let remaining = 0; for (let j = i; j < flat.length; j += 1) { const rest = flat[j] as RenderableNode; remaining += 1 + rest.depthHidden; }
+    const item = flat[i] as RenderableNode;
+    const indent = "  ".repeat(item.depth - 1);
+    if (opts.maxNodes !== undefined && emitted >= opts.maxNodes) {
+      let remaining = 0;
+      for (let j = i; j < flat.length; j += 1) { const rest = flat[j] as RenderableNode; remaining += 1 + rest.depthHidden; }
       hiddenByLimit = remaining; truncated = true;
       lines.push(`${indent}... ${remaining} more not shown (snapshot limit)`);
       break;
@@ -236,7 +291,12 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
       id: rec.id, parentId, depth: item.depth, text, role: node.role
     }; if (node.name !== undefined && node.name !== "") entry.name = node.name; if (node.key !== undefined) entry.key = node.key; if (node.disabled === true) entry.disabled = true; if (rec.ref !== undefined) entry.ref = rec.ref; entries.push(entry);
 
-    if (rec.ref !== undefined) { const info: SnapshotRefInfo = { role: node.role }; if (node.name !== undefined && node.name !== "") info.name = node.name; if (node.key !== undefined) info.key = node.key; refs[rec.ref] = info; }
+        if (rec.ref !== undefined) {
+      const info: SnapshotRefInfo = { role: node.role };
+      if (node.name !== undefined && node.name !== "") info.name = node.name;
+      if (node.key !== undefined) info.key = node.key;
+      refs[rec.ref] = info;
+    }
 
     if (item.depthHidden > 0) {
       hiddenByDepth += item.depthHidden; truncated = true;
@@ -244,7 +304,15 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     }
   }
 
-  const fullText = lines.join("\n"); const state: SnapshotState = { version: 1, entries }; let text = fullText; let treeDiff = false; if (opts.previous !== undefined) { const diff = computeTreeDiff(opts.previous, entries, fullText); text = diff.text; treeDiff = diff.treeDiff; }
+  const fullText = lines.join("\n");
+  const state: SnapshotState = { version: 1, entries };
+  let text = fullText;
+  let treeDiff = false;
+    if (opts.previous !== undefined) {
+    const diff = computeTreeDiff(opts.previous, entries, fullText);
+    text = diff.text;
+    treeDiff = diff.treeDiff;
+  }
 
   return {
     text, treeDiff, refs, nodeCount: entries.length, truncated, state, hiddenCount: hiddenByLimit + hiddenByDepth
@@ -260,10 +328,26 @@ function indentFor(depth: number): string { return "  ".repeat(Math.max(0, depth
 function computeTreeDiff(
   previous: SnapshotState, entries: SnapshotEntry[],
   fullText: string): { text: string; treeDiff: boolean } {
-  const prevIndex = new Map<string, number>(); const prevById = new Map<string, SnapshotEntry>(); for (let i = 0; i < previous.entries.length; i += 1) { const entry = previous.entries[i] as SnapshotEntry; prevIndex.set(entry.id, i); prevById.set(entry.id, entry); }
-  for (const entry of entries) if (!prevById.has(entry.id)) return { text: fullText, treeDiff: false }; for (const entry of entries) { if ((prevById.get(entry.id) as SnapshotEntry).parentId !== entry.parentId) return { text: fullText, treeDiff: false }; }
-  let lastPrevIndex = -1; for (const entry of entries) { const index = prevIndex.get(entry.id) as number; if (index <= lastPrevIndex) return { text: fullText, treeDiff: false }; lastPrevIndex = index; }
-  const curById = new Map<string, SnapshotEntry>(); for (const entry of entries) curById.set(entry.id, entry); const deltaLines: string[] = [];
+  const prevIndex = new Map<string, number>();
+  const prevById = new Map<string, SnapshotEntry>();
+    for (let i = 0; i < previous.entries.length; i += 1) {
+    const entry = previous.entries[i] as SnapshotEntry;
+    prevIndex.set(entry.id, i);
+    prevById.set(entry.id, entry);
+  }
+  for (const entry of entries) if (!prevById.has(entry.id)) return { text: fullText, treeDiff: false };
+    for (const entry of entries) {
+    if ((prevById.get(entry.id) as SnapshotEntry).parentId !== entry.parentId) return { text: fullText, treeDiff: false };
+  }
+  let lastPrevIndex = -1;
+    for (const entry of entries) {
+    const index = prevIndex.get(entry.id) as number;
+    if (index <= lastPrevIndex) return { text: fullText, treeDiff: false };
+    lastPrevIndex = index;
+  }
+  const curById = new Map<string, SnapshotEntry>();
+  for (const entry of entries) curById.set(entry.id, entry);
+  const deltaLines: string[] = [];
   for (const prev of previous.entries) {
     const cur = curById.get(prev.id); if (cur === undefined) {
       deltaLines.push(`- ${indentFor(prev.depth)}${prev.text}`);
@@ -271,5 +355,6 @@ function computeTreeDiff(
       deltaLines.push(`~ ${indentFor(cur.depth)}${cur.text}`);
     }
   }
-  if (deltaLines.length === 0) return { text: "No change in accessibility tree", treeDiff: true }; return { text: deltaLines.join("\n"), treeDiff: true };
+  if (deltaLines.length === 0) return { text: "No change in accessibility tree", treeDiff: true };
+  return { text: deltaLines.join("\n"), treeDiff: true };
 }

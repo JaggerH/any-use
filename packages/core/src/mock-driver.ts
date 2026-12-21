@@ -9,7 +9,8 @@ import { SessionLeaseManager } from "./session.js";
 import { formatTarget, type ParsedTarget, type Surface } from "./target.js";
 import { buildSnapshot, INTERACTIVE_ROLES, type A11yNode, type SnapshotBuildResult, type SnapshotState } from "./tree.js";
 
-const TINY_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="; const REF_PATTERN = /^@?e[0-9]+$/;
+const TINY_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const REF_PATTERN = /^@?e[0-9]+$/;
 
 export interface BrowserPendingEffect { applyAt: number; kind: "search" | "load-more"; query?: string; }
 export interface BrowserPageState {
@@ -29,7 +30,8 @@ export interface MockWorldData {
 export interface MockStateStore { load(): MockWorldData | undefined; save(data: MockWorldData): void; }
 
 export class MemoryMockStateStore implements MockStateStore {
-  private data: MockWorldData | undefined = undefined; load(): MockWorldData | undefined { return this.data === undefined ? undefined : structuredClone(this.data); }
+  private data: MockWorldData | undefined = undefined;
+  load(): MockWorldData | undefined { return this.data === undefined ? undefined : structuredClone(this.data); }
   save(data: MockWorldData): void { this.data = structuredClone(data); }
 }
 
@@ -38,7 +40,8 @@ export class FileMockStateStore implements MockStateStore {
   constructor(readonly filePath: string) {}
   load(): MockWorldData | undefined {
     try {
-      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<MockWorldData> | null; if (parsed === null || typeof parsed !== "object" || parsed.version !== 1 ||
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as Partial<MockWorldData> | null;
+      if (parsed === null || typeof parsed !== "object" || parsed.version !== 1 ||
         typeof parsed.browserPages !== "object" || parsed.browserPages === null ||
         typeof parsed.desktopPages !== "object" || parsed.desktopPages === null ||
         typeof parsed.lastSnapshots !== "object" || parsed.lastSnapshots === null) return undefined;
@@ -57,16 +60,23 @@ export interface CreateMockRouterOptions extends Omit<MockDriverOptions, "surfac
 
 interface ResolvedElement { ref: string; key: string; node: A11yNode; entryId: string; }
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)); const isInteractiveNode = (node: A11yNode): boolean =>
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const isInteractiveNode = (node: A11yNode): boolean =>
   typeof node.interactive === "boolean" ? node.interactive : INTERACTIVE_ROLES.has(node.role.toLowerCase());
 const isTextEntryRole = (role: string): boolean => ["textbox", "searchbox", "combobox", "textarea", "input"].includes(role.toLowerCase());
 
 function collectKeyed(nodes: A11yNode[], map = new Map<string, A11yNode>()): Map<string, A11yNode> {
-  for (const node of nodes) { if (node.key !== undefined) map.set(node.key, node); if (node.children && node.children.length > 0) collectKeyed(node.children, map); }
+    for (const node of nodes) {
+    if (node.key !== undefined) map.set(node.key, node);
+    if (node.children && node.children.length > 0) collectKeyed(node.children, map);
+  }
   return map;
 }
 function interactiveKeys(nodes: A11yNode[], out: string[] = []): string[] {
-  for (const node of nodes) { if (node.key !== undefined && isInteractiveNode(node)) out.push(node.key); if (node.children && node.children.length > 0) interactiveKeys(node.children, out); }
+    for (const node of nodes) {
+    if (node.key !== undefined && isInteractiveNode(node)) out.push(node.key);
+    if (node.children && node.children.length > 0) interactiveKeys(node.children, out);
+  }
   return out;
 }
 function titleForUrl(url: string): string {
@@ -114,7 +124,10 @@ export class MockDriver implements OmniDriver {
   private readWorld(): MockWorldData { return this.store.load() ?? createEmptyMockWorld(); }
 
   private applyDueBrowser(page: BrowserPageState): boolean {
-    if (!page.pending || page.pending.length === 0) return false; const now = this.now(); let changed = false; const remaining: BrowserPendingEffect[] = [];
+    if (!page.pending || page.pending.length === 0) return false;
+    const now = this.now();
+    let changed = false;
+    const remaining: BrowserPendingEffect[] = [];
     for (const effect of page.pending) {
       if (effect.applyAt > now) { remaining.push(effect); continue; }
       changed = true; if (effect.kind === "load-more") page.loadedMore = true;
@@ -142,8 +155,10 @@ export class MockDriver implements OmniDriver {
     if (target.surface !== "desktop") throw new OmniError("invalid_argument", `MockDriver (desktop) cannot handle ${target.surface} target`);
     const canonical = formatTarget(target); let page = world.desktopPages[canonical]; if (!page) {
       const appName = target.kind === "app" ? target.id : target.id === "101" ? "Notes" : `Window ${target.id}`;
-      const windowTitle = target.kind === "window" ? (target.id === "101" ? "Notes — Untitled" : `Window ${target.id}`) : `${target.id} — Untitled`;
-      page = { kind: "desktop", target: canonical, appName, windowTitle, noteTitle: "Untitled", noteBody: "", saved: false }; world.desktopPages[canonical] = page;
+            const windowTitle = 
+        target.kind === "window" ? (target.id === "101" ? "Notes — Untitled" : `Window ${target.id}`) : `${target.id} — Untitled`;
+      page = { kind: "desktop", target: canonical, appName, windowTitle, noteTitle: "Untitled", noteBody: "", saved: false };
+      world.desktopPages[canonical] = page;
     }
     return page;
   }
@@ -185,7 +200,9 @@ export class MockDriver implements OmniDriver {
   private treeFor(world: MockWorldData, target: ParsedTarget): A11yNode[] { const page = this.getPage(world, target); return page.kind === "browser" ? this.browserTree(page) : this.desktopTree(page); }
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
-    const world = this.readWorld(); const page = this.getPage(world, target); if (page.kind === "browser" && page.challenge) throw this.challengeError();
+    const world = this.readWorld();
+    const page = this.getPage(world, target);
+    if (page.kind === "browser" && page.challenge) throw this.challengeError();
     const result = buildSnapshot(this.treeFor(world, target), {
       interactive: opts.interactive, query: opts.query, maxNodes: opts.maxNodes, maxDepth: opts.maxDepth, previous: opts.previous
     }); world.lastSnapshots[formatTarget(target)] = result.state; this.store.save(world); return result;
@@ -218,7 +235,8 @@ export class MockDriver implements OmniDriver {
   }
 
   private resolveChecked(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ResolvedElement {
-    const resolved = this.resolveElement(world, target, req, true) as ResolvedElement; if (page.kind === "browser" && page.challenge) throw this.challengeError();
+    const resolved = this.resolveElement(world, target, req, true) as ResolvedElement;
+    if (page.kind === "browser" && page.challenge) throw this.challengeError();
     if (page.kind === "browser" && page.overlayVisible && resolved.key !== "accept-cookies") {
       throw new OmniError("covered", `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is covered by the "Cookie banner" dialog.`, {
         retryable: false, sideEffectDelivered: "no", hint: 'Dismiss the cookie banner first, e.g. click the "Accept cookies" button or press Escape.'
@@ -236,7 +254,11 @@ export class MockDriver implements OmniDriver {
     const kind = req.kind; if (typeof kind !== "string" || !(ACT_KINDS as readonly string[]).includes(kind)) {
       throw new OmniError("invalid_argument", `Unsupported action kind "${String(kind)}"`, { hint: `Supported kinds: ${ACT_KINDS.join(", ")}` });
     }
-    const world = this.readWorld(); this.applyDueBrowserEffects(world); const page = this.getPage(world, target); let result: ActResult; switch (kind) {
+    const world = this.readWorld();
+    this.applyDueBrowserEffects(world);
+    const page = this.getPage(world, target);
+    let result: ActResult;
+    switch (kind) {
       case "click": result = this.click(world, target, page, req); break;
       case "right-click": result = this.rightClick(world, target, page, req); break;
       case "type": case "fill": result = this.typeInto(world, target, page, req, kind); break;
@@ -251,20 +273,35 @@ export class MockDriver implements OmniDriver {
   private applyDueBrowserEffects(world: MockWorldData): boolean { let changed = false; for (const page of Object.values(world.browserPages)) if (this.applyDueBrowser(page)) changed = true; return changed; }
 
   private click(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
-    const { ref, key, node } = this.resolveChecked(world, target, page, req); const done = (message: string, sideEffectDelivered: "no" | "yes" = "yes"): ActResult => ({ kind: req.kind, ref, sideEffectDelivered, message });
+    const { ref, key, node } = this.resolveChecked(world, target, page, req);
+        const done = 
+      (message: string, sideEffectDelivered: "no" | "yes" = "yes"): ActResult => ({ kind: req.kind, ref, sideEffectDelivered, message });
     if (page.kind === "desktop") {
       if (key === "save-btn" || key === "save-menu") { page.saved = true; return done("Saved the note."); }
-      if (key === "new-note") { page.noteTitle = ""; page.noteBody = ""; page.saved = false; page.focusedKey = "note-title"; return done("Created a new note."); }
-      if (isTextEntryRole(node.role)) { page.focusedKey = key; return done(`Focused ${node.role} ${JSON.stringify(node.name ?? key)}.`, "no"); }
+            if (key === "new-note") {
+        page.noteTitle = "";
+        page.noteBody = "";
+        page.saved = false;
+        page.focusedKey = "note-title";
+        return done("Created a new note.");
+      }
+            if (isTextEntryRole(node.role)) {
+        page.focusedKey = key;
+        return done(`Focused ${node.role} ${JSON.stringify(node.name ?? key)}.`, "no");
+      }
       return done(`Clicked ${node.role} ${JSON.stringify(node.name ?? key)}.`, "no");
     }
     switch (key) {
       case "accept-cookies": page.overlayVisible = false; return done("Dismissed the cookie banner.");
       case "search-btn": {
-        const pending = page.pending ?? []; pending.push({ applyAt: this.now() + this.asyncDelayMs, kind: "search", query: page.searchValue }); page.pending = pending; const query = page.searchValue.trim();
+        const pending = page.pending ?? [];
+        pending.push({ applyAt: this.now() + this.asyncDelayMs, kind: "search", query: page.searchValue });
+        page.pending = pending;
+        const query = page.searchValue.trim();
         return done(query !== "" ? `Started search for "${query}".` : "Submitted an empty search.");
       }
-      case "load-more": { const pending = page.pending ?? []; pending.push({ applyAt: this.now() + this.asyncDelayMs, kind: "load-more" }); page.pending = pending; return done("Requested more results."); }
+      case "load-more": { const pending = page.pending ?? []; pending.push({ applyAt: this.now()
+        + this.asyncDelayMs, kind: "load-more" }); page.pending = pending; return done("Requested more results."); }
       case "submit": page.statusText = "Order placed"; return done("Order placed.");
       case "continue": page.statusText = "Continued"; return done("Continued.");
       case "signin":
@@ -279,21 +316,29 @@ export class MockDriver implements OmniDriver {
         page.statusText = ""; page.focusedKey = undefined
         return done("Opened Help.");
       default:
-        if (isTextEntryRole(node.role)) { page.focusedKey = key; return done(`Focused ${node.role} ${JSON.stringify(node.name ?? key)}.`, "no"); }
+                if (isTextEntryRole(node.role)) {
+          page.focusedKey = key;
+          return done(`Focused ${node.role} ${JSON.stringify(node.name ?? key)}.`, "no");
+        }
         return done(`Clicked ${node.role} ${JSON.stringify(node.name ?? key)}.`, "no");
     }
   }
 
   private rightClick(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
-    const { ref, key, node } = this.resolveChecked(world, target, page, req); if (page.kind === "browser" && key === "challenge") throw this.challengeError(); if (isTextEntryRole(node.role)) page.focusedKey = key;
+    const { ref, key, node } = this.resolveChecked(world, target, page, req);
+    if (page.kind === "browser" && key === "challenge") throw this.challengeError();
+    if (isTextEntryRole(node.role)) page.focusedKey = key;
     return { kind: req.kind, ref, sideEffectDelivered: "yes", message: `Right-clicked ${node.role} ${JSON.stringify(node.name ?? key)}.`, data: { key, contextMenu: true } };
   }
 
   private typeInto(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, kind: "type" | "fill"): ActResult {
     if (req.text === undefined) throw new OmniError("invalid_argument", `${kind} requires "text"`, { hint: `Example: act <target> ${kind} --ref @e1 --text "hello"` });
-    if (kind === "type" && req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)'); const { ref, key, node } = this.resolveChecked(world, target, page, req);
+    if (kind === "type" && req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
+    const { ref, key, node } = this.resolveChecked(world, target, page, req);
     if (!isTextEntryRole(node.role)) throw new OmniError("invalid_argument", `Cannot ${kind} into ${node.role} ${JSON.stringify(node.name ?? key)} (${ref}); expected a textbox.`, { hint: "Pass the ref of a textbox/searchbox element." });
-    const text = req.text; const updater = (current: string): string => (kind === "fill" ? text : current + text); const updated = page.kind === "browser" ? this.updateBrowserText(page, key, updater) : this.updateDesktopText(page, key, updater);
+    const text = req.text;
+    const updater = (current: string): string => (kind === "fill" ? text : current + text);
+    const updated = page.kind === "browser" ? this.updateBrowserText(page, key, updater) : this.updateDesktopText(page, key, updater);
     if (!updated) throw new OmniError("invalid_argument", `Element ${ref} is not a writable text field.`);
     page.focusedKey = key;
     return { kind, ref, sideEffectDelivered: "yes", message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(req.text)} into ${node.role} ${JSON.stringify(node.name ?? key)}.` };
@@ -311,16 +356,26 @@ export class MockDriver implements OmniDriver {
   }
 
   private pressKey(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
-    const keyName = (req.key ?? req.text ?? "").trim(); if (keyName === "") throw new OmniError("invalid_argument", 'press requires "key" (e.g. Enter, Tab, Escape)', { hint: "Example: act <target> press --key Enter" }); if (page.kind === "browser" && page.challenge) throw this.challengeError();
-    if (page.kind === "browser" && keyName.toLowerCase() === "escape" && page.overlayVisible) { page.overlayVisible = false; return { kind: req.kind, sideEffectDelivered: "yes", message: "Dismissed the cookie banner with Escape." }; }
+    const keyName = (req.key ?? req.text ?? "").trim();
+    if (keyName === "") throw new OmniError("invalid_argument", 'press requires "key" (e.g. Enter, Tab, Escape)', { hint: "Example: act <target> press --key Enter" });
+    if (page.kind === "browser" && page.challenge) throw this.challengeError();
+        if (page.kind === "browser" && keyName.toLowerCase() === "escape" && page.overlayVisible) {
+      page.overlayVisible = false;
+      return { kind: req.kind, sideEffectDelivered: "yes", message: "Dismissed the cookie banner with Escape." };
+    }
     if (keyName === "Tab") {
-      const keys = interactiveKeys(this.treeFor(world, target)); if (keys.length === 0) return { kind: req.kind, sideEffectDelivered: "no", message: "No interactive elements to focus." };
-      const index = page.focusedKey !== undefined ? keys.indexOf(page.focusedKey) : -1; const nextKey = keys[(index + 1) % keys.length] as string; page.focusedKey = nextKey;
+      const keys = interactiveKeys(this.treeFor(world, target));
+      if (keys.length === 0) return { kind: req.kind, sideEffectDelivered: "no", message: "No interactive elements to focus." };
+      const index = page.focusedKey !== undefined ? keys.indexOf(page.focusedKey) : -1;
+      const nextKey = keys[(index + 1) % keys.length] as string;
+      page.focusedKey = nextKey;
       return { kind: req.kind, sideEffectDelivered: "no", message: `Focused ${nextKey}.`, data: { focusedKey: nextKey } };
     }
     let resolved: ResolvedElement; if (req.ref !== undefined) resolved = this.resolveChecked(world, target, page, req);
     else {
-      const canonical = formatTarget(target); const focusedKey = page.focusedKey; if (focusedKey === undefined) throw new OmniError("invalid_argument", 'press without "ref" requires a focused element first', { hint: "Click/type into a field first or pass --ref @eN." });
+      const canonical = formatTarget(target);
+      const focusedKey = page.focusedKey;
+      if (focusedKey === undefined) throw new OmniError("invalid_argument", 'press without "ref" requires a focused element first', { hint: "Click/type into a field first or pass --ref @eN." });
       const state = world.lastSnapshots[canonical]; const entry = state?.entries.find((item) => item.key === focusedKey);
       if (!state || !entry || entry.ref === undefined) throw new OmniError("stale_ref", `Focused element "${focusedKey}" is not in the latest snapshot.`, { retryable: true, hint: "Take a fresh snapshot and pass --ref @eN explicitly." });
       resolved = this.resolveChecked(world, target, page, { ...req, ref: entry.ref });
@@ -329,12 +384,18 @@ export class MockDriver implements OmniDriver {
       let addition: string; if (keyName === "Enter") addition = "\n";
       else if (keyName.length === 1) addition = keyName;
       else throw new OmniError("invalid_argument", `Unsupported key "${keyName}" for ${node.role}.`, { hint: "Use single printable characters, Enter, Tab or Escape." });
-      const updated = page.kind === "browser" ? this.updateBrowserText(page, key, (current) => current + addition) : this.updateDesktopText(page, key, (current) => current + addition);
+            const updated = 
+        page.kind === "browser" ? this.updateBrowserText(page, key, (current) => current
+          + addition) : this.updateDesktopText(page, key, (current) => current
+          + addition);
       if (!updated) throw new OmniError("invalid_argument", `Element ${ref} is not a writable text field.`);
       page.focusedKey = key;
       return { kind: req.kind, ref, sideEffectDelivered: "yes", message: `Pressed ${keyName} in ${node.role} ${JSON.stringify(node.name ?? key)}.` };
     }
-    if (keyName === "Enter" || keyName === " " || keyName.toLowerCase() === "space") { const clicked = this.click(world, target, page, { ...req, ref, kind: "click" }); return { ...clicked, kind: req.kind }; }
+        if (keyName === "Enter" || keyName === " " || keyName.toLowerCase() === "space") {
+      const clicked = this.click(world, target, page, { ...req, ref, kind: "click" });
+      return { ...clicked, kind: req.kind };
+    }
     return { kind: req.kind, ref, sideEffectDelivered: "no", message: `Pressed ${keyName} on ${node.role} ${JSON.stringify(node.name ?? key)} (no effect).` };
   }
 
@@ -349,8 +410,18 @@ export class MockDriver implements OmniDriver {
   private navigate(page: MockPageState, req: ActRequest): ActResult {
     if (page.kind !== "browser") throw new OmniError("invalid_argument", "navigate is only supported for browser targets");
     if (typeof req.url !== "string" || req.url.trim() === "") throw new OmniError("invalid_argument", 'navigate requires "url"', { hint: "Example: act browser:chrome:1 navigate --url https://example.com" });
-    const url = req.url.trim(); const lower = url.toLowerCase(); const isChallenge = lower.includes("captcha") || lower.includes("challenge") || lower.includes("verify"); page.url = url; page.challenge = isChallenge; page.title = isChallenge ? "Verification required" : titleForUrl(url);
-    page.overlayVisible = !isChallenge; page.results = []; page.loadedMore = false; page.statusText = ""; page.focusedKey = undefined; delete page.pending;
+    const url = req.url.trim();
+    const lower = url.toLowerCase();
+    const isChallenge = lower.includes("captcha") || lower.includes("challenge") || lower.includes("verify");
+    page.url = url;
+    page.challenge = isChallenge;
+    page.title = isChallenge ? "Verification required" : titleForUrl(url);
+    page.overlayVisible = !isChallenge;
+    page.results = [];
+    page.loadedMore = false;
+    page.statusText = "";
+    page.focusedKey = undefined;
+    delete page.pending;
     return { kind: req.kind, sideEffectDelivered: "yes", message: `Navigated to ${url}.`, data: { url, title: page.title } };
   }
 
@@ -362,8 +433,10 @@ export class MockDriver implements OmniDriver {
   async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
     const hasText = req.text !== undefined; const hasGone = req.gone !== undefined; const hasEnabled = req.enabled !== undefined
     if (!hasText && !hasGone && !hasEnabled) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled", { hint: 'Example: wait browser:chrome:1 --text "Order placed" --timeout 3000' });
-    if (hasText && req.text === "") throw new OmniError("invalid_argument", 'wait "text" must be non-empty'); if (hasGone && req.gone === "") throw new OmniError("invalid_argument", 'wait "gone" must be non-empty');
-    if (hasEnabled && req.enabled === "") throw new OmniError("invalid_argument", 'wait "enabled" must be non-empty'); const timeoutMs = req.timeoutMs ?? 5000;
+    if (hasText && req.text === "") throw new OmniError("invalid_argument", 'wait "text" must be non-empty');
+    if (hasGone && req.gone === "") throw new OmniError("invalid_argument", 'wait "gone" must be non-empty');
+    if (hasEnabled && req.enabled === "") throw new OmniError("invalid_argument", 'wait "enabled" must be non-empty');
+    const timeoutMs = req.timeoutMs ?? 5000;
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) throw new OmniError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
     const pollIntervalMs = req.pollIntervalMs ?? 20;
     if (typeof pollIntervalMs !== "number" || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) throw new OmniError("invalid_argument", `pollIntervalMs must be a number > 0, got ${String(pollIntervalMs)}`);
@@ -381,17 +454,26 @@ export class MockDriver implements OmniDriver {
     }
     const started = this.now(); const deadline = started + timeoutMs; for (;;) {
       const world = this.readWorld(); const changed = this.applyDueBrowserEffects(world); const tree = this.treeFor(world, target);
-      if (changed) this.store.save(world); const keyed = collectKeyed(tree); const treeText = buildSnapshot(tree, {}).text; let ok = true; const matched: NonNullable<WaitResult["matched"]> = {};
+      if (changed) this.store.save(world);
+      const keyed = collectKeyed(tree);
+      const treeText = buildSnapshot(tree, {}).text;
+      let ok = true;
+      const matched: NonNullable<WaitResult["matched"]> = {};
       if (hasText) { if (treeText.toLowerCase().includes((req.text as string).toLowerCase())) matched.text = req.text; else ok = false; }
       if (hasGone) { if (!treeText.toLowerCase().includes((req.gone as string).toLowerCase())) matched.gone = req.gone; else ok = false; }
       if (hasEnabled) {
         const enabledValue = req.enabled as string; if (enabledRefInfo) {
-          const node = keyed.get(enabledRefInfo.key); const enabled = node !== undefined && node.disabled !== true && isInteractiveNode(node); if (enabled) { matched.enabledRef = enabledRefInfo.normalized; matched.enabledKey = enabledRefInfo.key; } else ok = false;
+          const node = keyed.get(enabledRefInfo.key);
+          const enabled = node !== undefined && node.disabled !== true && isInteractiveNode(node);
+          if (enabled) { matched.enabledRef = enabledRefInfo.normalized; matched.enabledKey = enabledRefInfo.key; } else ok = false;
         } else {
           const lowered = enabledValue.toLowerCase(); let matchedKey: string | undefined
           for (const [candidateKey, node] of keyed) {
             if (!isInteractiveNode(node) || node.disabled === true) continue;
-            if (`${node.role} ${node.name ?? ""} ${String(node.value ?? "")}`.toLowerCase().includes(lowered)) { matchedKey = candidateKey; break; }
+                        if (`${node.role} ${node.name ?? ""} ${String(node.value ?? "")}`.toLowerCase().includes(lowered)) {
+              matchedKey = candidateKey;
+              break;
+            }
           }
           if (matchedKey !== undefined) { matched.enabledKey = matchedKey; matched.enabledRef = enabledValue; } else ok = false;
         }
@@ -406,7 +488,9 @@ export class MockDriver implements OmniDriver {
   async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     const format: ScreenshotFormat = req.format ?? "png";
     if (format !== "png" && format !== "jpeg" && format !== "webp") throw new OmniError("invalid_argument", `Unsupported screenshot format "${String(format)}"`, { hint: "Use one of: png, jpeg, webp" });
-    const mimeType = format === "png" ? "image/png" : format === "jpeg" ? "image/jpeg" : "image/webp"; const isBrowser = target.surface === "browser"; return {
+    const mimeType = format === "png" ? "image/png" : format === "jpeg" ? "image/jpeg" : "image/webp";
+    const isBrowser = target.surface === "browser";
+    return {
       data: TINY_PNG_BASE64, mimeType, format, width: isBrowser ? 1280 : 1024, height: req.fullPage ? (isBrowser ? 2200 : 1600) : (isBrowser ? 720 : 768)
     };
   }
@@ -415,6 +499,9 @@ export class MockDriver implements OmniDriver {
 /** Create a router wired with offline MockDriver instances for Browser + Desktop. */
 export function createMockRouter(options: CreateMockRouterOptions = {}): OmniRouter {
   const router = new OmniRouter({ leaseManager: options.leaseManager, now: options.now, snapshotCacheStore: options.snapshotCacheStore });
-  const store = options.store ?? new MemoryMockStateStore(); for (const surface of ["browser", "desktop"] as const) { router.registerDriver(new MockDriver({ surface, asyncDelayMs: options.asyncDelayMs, now: options.now, store })); }
+  const store = options.store ?? new MemoryMockStateStore();
+    for (const surface of ["browser", "desktop"] as const) {
+    router.registerDriver(new MockDriver({ surface, asyncDelayMs: options.asyncDelayMs, now: options.now, store }));
+  }
   return router;
 }
