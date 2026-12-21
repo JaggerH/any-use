@@ -38,6 +38,7 @@ export class AgentBrowserUpstream {
       if (ref === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot.`, { hint: "Run snapshot first and pass one of its @eN refs." }); return ref;
     }; let args: string[]; switch (req.kind) {
       case "click": args = ["click", requireRef()]; break;
+      case "right-click": args = ["click", requireRef(), "--button", "right"]; break;
       case "fill": args = ["fill", requireRef(), req.text ?? ""]; break;
       case "type": args = ["type", requireRef(), req.text ?? ""]; break;
       case "press": case "key": {
@@ -49,7 +50,7 @@ export class AgentBrowserUpstream {
       }
       case "focus": args = ["focus", requireRef()]; break;
       case "hover": args = ["hover", requireRef()]; break;
-      default: throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to agent-browser.`, { hint: "Use click, type, fill, press, key, scroll, navigate, goto, open, focus or hover." });
+      default: throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to agent-browser.`, { hint: "Use click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus or hover." });
     }
     const env = await this.call(args, target); assertNoChallenge(findField(env, ["title"]), findField(env, ["url"]));
     return { kind: req.kind, sideEffectDelivered: "yes", message: `agent-browser ${args[0]} completed`, data: { upstream: "agent-browser", tool: args[0] }, ...(req.ref !== undefined ? { ref: req.ref } : {}) };

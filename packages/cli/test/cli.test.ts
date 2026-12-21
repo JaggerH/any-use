@@ -2,8 +2,26 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { OmniEnvelope, SnapshotView } from "@omni-use/core";
-import { runCli, type CliIO } from "../src/index.js";
+import {
+  OmniRouter,
+  type DriverCapabilities,
+  type OmniDriver,
+  type OmniEnvelope,
+  type Surface,
+  type SnapshotView
+} from "@omni-use/core";
+import type { RunningRelayServer } from "@omni-use/relay";
+import {
+  buildDoctorReport,
+  createDefaultDrivers,
+  formatDoctorReport,
+  registerDefaultDrivers,
+  resolveBrowserDriverOptions,
+  resolveRelayConfig,
+  runCli,
+  type CliIO,
+  type DoctorReportData
+} from "../src/index.js";
 
 interface TestContext {
   io: CliIO;
@@ -35,9 +53,17 @@ function createContext(): TestContext {
       err.push(text);
     },
     cwd: dir,
-    env: { ...process.env, OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json") },
+    env: {
+      ...process.env,
+      OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json"),
+      OMNI_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
+      OMNI_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
+    },
     homeDir: dir
   };
+  delete io.env.OMNI_USE_RELAYS;
+  delete io.env.OMNI_USE_CDP_URL;
+  delete io.env.OMNI_USE_BROWSER_ENGINE;
   const cleanup = () => {
     rmSync(dir, { recursive: true, force: true });
   };
@@ -123,11 +149,6 @@ describe("omni-use CLI", () => {
     expect(androidEnv.ok).toBe(false);
     if (!androidEnv.ok) expect(androidEnv.error.code).toBe("unsupported_capability");
 
-    const noDrivers = createContext();
-    expect(await noDrivers.run(["targets", "--json"])).toBe(0);
-    const empty = parseJson<{ targets: unknown[] }>(noDrivers.stdout());
-    expect(empty.ok).toBe(true);
-    if (empty.ok) expect(empty.data?.targets).toEqual([]);
   });
 
   it("runs the full mock loop: snapshot -> covered act -> dismiss -> submit -> wait", async () => {
@@ -502,5 +523,267 @@ describe("omni-use CLI", () => {
     const range = createContext();
     expect(await range.run(["mcp", "--transport", "http", "--port", "70000"])).toBe(1);
     expect(range.stderr()).toContain("--port must be between 0 and 65535");
+  });
+
+  it("supports right-click through the mock CLI", async () => {
+    const ctx = createContext();
+    expect(await ctx.run(["snapshot", "desktop:app/Notes", "--mock", "--json"])).toBe(0);
+    const snap = parseJson(ctx.stdout());
+    expect(snap.ok).toBe(true);
+    if (!snap.ok) return;
+    const ref = refFor(snap.snapshot, "Save");
+    expect(await ctx.run(["act", "desktop:app/Notes", "right-click", "--ref", ref, "--mock", "--json"])).toBe(0);
+    const acted = parseJson<{ kind: string; ref: string; sideEffectDelivered: string }>(ctx.stdout());
+    expect(acted.ok).toBe(true);
+    if (acted.ok) expect(acted.data).toMatchObject({ kind: "right-click", ref, sideEffectDelivered: "yes" });
+  });
+
+  it("assembles all four official upstream drivers by default and validates configuration", async () => {
+    const browserOptions = resolveBrowserDriverOptions({
+      env: { OMNI_USE_CDP_URL: "http://127.0.0.1:9222", OMNI_USE_BROWSER_ENGINE: "chrome-devtools-mcp" }
+    });
+    expect(browserOptions).toEqual({ upstream: "chrome-devtools-mcp", cdpUrl: "http://127.0.0.1:9222" });
+    expect(resolveBrowserDriverOptions({ env: {} }, { cdpUrl: "http://127.0.0.1:9333" })).toEqual({
+      cdpUrl: "http://127.0.0.1:9333"
+    });
+
+    const env = {
+      OMNI_USE_RELAYS: JSON.stringify({ cortana: { url: "http://cortana:8766", token: "tok" } })
+    };
+    expect(resolveRelayConfig(env, ["peer=http://127.0.0.1:9000,token=abc"])).toEqual({
+      cortana: { url: "http://cortana:8766", token: "tok" },
+      peer: { url: "http://127.0.0.1:9000", token: "abc" }
+    });
+    expect(() => resolveRelayConfig({ OMNI_USE_RELAYS: "{bad" })).toThrow();
+    expect(() => resolveRelayConfig({}, ["missing-equals"])).toThrow();
+
+    const drivers = createDefaultDrivers({ env: {} });
+    expect(Object.keys(drivers).sort()).toEqual(["android", "browser", "desktop", "ios"]);
+    expect(drivers.browser.surface).toBe("browser");
+    expect(drivers.desktop.surface).toBe("desktop");
+    expect(drivers.android.surface).toBe("android");
+    expect(drivers.ios.surface).toBe("ios");
+
+    const router = new OmniRouter();
+    registerDefaultDrivers(router, { env: {} });
+    expect(router.registeredSurfaces()).toEqual(["browser", "desktop", "android", "ios"]);
+    expect(router.getDriver("browser")?.surface).toBe("browser");
+    expect(router.getDriver("desktop")?.surface).toBe("desktop");
+
+    const badEngine = createContext();
+    badEngine.io.env.OMNI_USE_BROWSER_ENGINE = "puppeteer";
+    expect(await badEngine.run(["targets", "--json"])).toBe(1);
+    const badEnvelope = parseJson(badEngine.stdout());
+    expect(badEnvelope.ok).toBe(false);
+    if (!badEnvelope.ok) expect(badEnvelope.error.code).toBe("invalid_argument");
+
+    const badRelayEnv = createContext();
+    badRelayEnv.io.env.OMNI_USE_RELAYS = "{not-json";
+    expect(await badRelayEnv.run(["targets", "--relay", "peer=http://127.0.0.1:9", "--json"])).toBe(1);
+    const badRelayEnvelope = parseJson(badRelayEnv.stdout());
+    expect(badRelayEnvelope.ok).toBe(false);
+    if (!badRelayEnvelope.ok) expect(badRelayEnvelope.error.code).toBe("invalid_argument");
+  });
+
+  it("reports doctor JSON/table and checks injected drivers plus relay health", async () => {
+    const ctx = createContext();
+    expect(await ctx.run(["doctor", "--json"])).toBe(0);
+    const envelope = parseJson<DoctorReportData>(ctx.stdout());
+    expect(envelope.ok).toBe(true);
+    if (!envelope.ok) return;
+    expect(envelope.data?.version).toBe("0.1.0");
+    expect(envelope.data?.node.ok).toBe(true);
+    expect(Object.keys(envelope.data?.surfaces ?? {})).toEqual(["browser", "desktop", "android", "ios"]);
+    for (const [surface, report] of Object.entries(envelope.data?.surfaces ?? {})) {
+      expect(report.surface).toBe(surface);
+      expect(["Ready", "Not Installed"]).toContain(report.status);
+      expect(report.ready).toBe(report.status === "Ready");
+      expect(typeof report.engine).toBe("string");
+      if (report.ready) expect(report.engine).not.toBe("none");
+      else expect(report.installCommand?.length ?? 0).toBeGreaterThan(10);
+    }
+    expect(envelope.data?.relays).toEqual({});
+    expect(typeof envelope.data?.allReady).toBe("boolean");
+
+    const calls: string[] = [];
+    const caps = (extra: Record<string, unknown>): DriverCapabilities & Record<string, unknown> => ({
+      snapshot: true,
+      act: true,
+      wait: true,
+      screenshot: true,
+      targets: true,
+      installed: true,
+      permissions: { ok: true },
+      ...extra
+    });
+    const fake = (surface: Surface, capabilities: DriverCapabilities & Record<string, unknown>): OmniDriver => ({
+      surface,
+      capabilities: () => {
+        calls.push(surface);
+        return capabilities;
+      },
+      targets: () => [],
+      snapshot: async () => {
+        throw new Error("unused");
+      },
+      act: async () => ({ kind: "click", sideEffectDelivered: "no" }),
+      wait: async () => ({ satisfied: true, elapsedMs: 0, conditions: [] }),
+      screenshot: async () => ({ data: "", mimeType: "image/png", format: "png", width: 0, height: 0 })
+    });
+    const urls: string[] = [];
+    const injected = await buildDoctorReport(
+      { env: {} },
+      {
+        drivers: {
+          browser: fake("browser", caps({ upstream: "chrome-devtools-mcp" })),
+          desktop: fake("desktop", caps({ backend: "agent-desktop", platform: "linux" })),
+          android: fake("android", caps({ upstream: "@mobilenext/mobile-mcp" })),
+          ios: fake("ios", caps({ upstream: "@mobilenext/mobile-mcp" }))
+        },
+        nodeVersion: "18.19.0",
+        assembly: { relays: { cortana: { url: "http://cortana.invalid:8766" } } },
+        fetch: async (input) => {
+          urls.push(String(input));
+          return new Response(
+            JSON.stringify({ ok: true, host: "cortana", surfaces: ["browser", "desktop"], version: "0.1.0" }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+      }
+    );
+    expect(injected.ok).toBe(true);
+    if (!injected.ok) return;
+    expect(calls.slice().sort()).toEqual(["android", "browser", "desktop", "ios"]);
+    expect(injected.data?.node).toEqual({ version: "18.19.0", required: ">=20", ok: false });
+    expect(injected.data?.allReady).toBe(false);
+    expect(injected.data?.surfaces.browser).toMatchObject({
+      status: "Ready",
+      ready: true,
+      installed: true,
+      engine: "chrome-devtools-mcp",
+      upstream: "chrome-devtools-mcp"
+    });
+    expect(injected.data?.surfaces.desktop).toMatchObject({
+      status: "Ready",
+      engine: "agent-desktop",
+      backend: "agent-desktop",
+      platform: "linux"
+    });
+    expect(injected.data?.surfaces.android).toMatchObject({ status: "Ready", engine: "@mobilenext/mobile-mcp" });
+    expect(injected.data?.surfaces.ios).toMatchObject({ status: "Ready", engine: "@mobilenext/mobile-mcp" });
+    expect(urls).toEqual(["http://cortana.invalid:8766/health"]);
+    expect(injected.data?.relays.cortana).toMatchObject({
+      host: "cortana",
+      url: "http://cortana.invalid:8766",
+      ok: true,
+      status: "Healthy",
+      version: "0.1.0",
+      surfaces: ["browser", "desktop"]
+    });
+    const table = formatDoctorReport(injected.data as DoctorReportData);
+    expect(table).toContain("omni-use doctor 0.1.0");
+    expect(table).toContain("Node v18.19.0 (>=20 required): Unsupported");
+    expect(table).toMatch(/browser\s+Ready\s+chrome-devtools-mcp/);
+    expect(table).toContain("cortana  Healthy  http://cortana.invalid:8766");
+    const missingTable = formatDoctorReport({
+      version: "0.1.0",
+      node: { version: "22.0.0", required: ">=20", ok: true },
+      surfaces: {
+        browser: { surface: "browser", status: "Not Installed", ready: false, installed: false, engine: "none", installCommand: "npm i -g agent-browser" },
+        desktop: { surface: "desktop", status: "Not Installed", ready: false, installed: false, engine: "none", installCommand: "install agent-desktop" },
+        android: { surface: "android", status: "Not Installed", ready: false, installed: false, engine: "none", installCommand: "npx -y @mobilenext/mobile-mcp@latest" },
+        ios: { surface: "ios", status: "Not Installed", ready: false, installed: false, engine: "none", installCommand: "npx -y @mobilenext/mobile-mcp@latest" }
+      },
+      relays: {},
+      allReady: false
+    });
+    expect(missingTable).toContain("npm i -g agent-browser");
+    expect(missingTable).toContain("Relays: none configured");
+  });
+
+  it("validates relay serve options and relays remote targets over HTTP", async () => {
+    const noSub = createContext();
+    expect(await noSub.run(["relay"])).toBe(1);
+    expect(noSub.stderr()).toContain("Unknown relay subcommand");
+
+    const badPort = createContext();
+    expect(await badPort.run(["relay", "serve", "--port", "abc"])).toBe(1);
+    expect(badPort.stderr()).toContain("--port must be an integer");
+
+    const range = createContext();
+    expect(await range.run(["relay", "serve", "--port", "70000"])).toBe(1);
+    expect(range.stderr()).toContain("--port must be between 0 and 65535");
+
+    const insecure = createContext();
+    expect(await insecure.run(["relay", "serve", "--host", "0.0.0.0", "--port", "0"])).toBe(1);
+    expect(insecure.stderr()).toContain("[permission_denied]");
+
+    const badRelay = createContext();
+    expect(await badRelay.run(["relay", "serve", "--relay", "broken"])).toBe(1);
+    expect(badRelay.stderr()).toContain("Invalid --relay value");
+
+    let insecureServer: RunningRelayServer | undefined;
+    const insecureCtx = createContext();
+    insecureCtx.io.onRelayServer = (server) => {
+      insecureServer = server;
+    };
+    expect(await insecureCtx.run(["relay", "serve", "--mock", "--port", "0", "--allow-insecure-localhost"])).toBe(0);
+    expect(insecureServer).toBeDefined();
+    try {
+      const match = /listening on (http:\/\/[^\s]+)/.exec(insecureCtx.stdout());
+      expect(match).not.toBeNull();
+      const health = await fetch(`${match?.[1] ?? ""}/health`).then((response) => response.json() as Promise<{ ok: boolean; surfaces: string[] }>);
+      expect(health.ok).toBe(true);
+      expect(health.surfaces).toEqual(["browser", "desktop"]);
+    } finally {
+      await insecureServer?.close();
+    }
+
+    let running: RunningRelayServer | undefined;
+    const serverCtx = createContext();
+    serverCtx.io.onRelayServer = (server) => {
+      running = server;
+    };
+    expect(await serverCtx.run(["relay", "serve", "--mock", "--port", "0", "--token", "s3cret"])).toBe(0);
+    expect(running).toBeDefined();
+    const relay = running as RunningRelayServer;
+    try {
+      const match = /listening on (http:\/\/[^\s]+)/.exec(serverCtx.stdout());
+      expect(match).not.toBeNull();
+      const baseUrl = (match?.[1] ?? "").replace(/\/+$/, "");
+      expect(serverCtx.stdout()).toContain(`GET ${baseUrl}/health`);
+      const health = await fetch(`${baseUrl}/health`).then((response) => response.json() as Promise<{ ok: boolean; surfaces: string[] }>);
+      expect(health.ok).toBe(true);
+      expect(health.surfaces).toEqual(["browser", "desktop"]);
+
+      const clientCtx = createContext();
+      clientCtx.io.env.OMNI_USE_RELAYS = JSON.stringify({ peer: { url: baseUrl, token: "s3cret" } });
+      expect(await clientCtx.run(["snapshot", "remote:peer/browser:chrome:1", "--json"])).toBe(0);
+      const snap = parseJson(clientCtx.stdout());
+      expect(snap.ok).toBe(true);
+      if (!snap.ok) return;
+      expect(snap.target).toBe("remote:peer/browser:chrome:1");
+      expect(snap.snapshot?.text).toContain('- WebArea "Mock Shop — Checkout"');
+
+      const flagCtx = createContext();
+      expect(await flagCtx.run([
+        "snapshot", "remote:peer/browser:chrome:1",
+        "--relay", "peer=" + baseUrl + ",token=s3cret", "--json"
+      ])).toBe(0);
+      const flagged = parseJson(flagCtx.stdout());
+      expect(flagged.ok).toBe(true);
+
+      const deniedResponse = await fetch(baseUrl + "/v1/targets", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}"
+      });
+      expect(deniedResponse.status).toBe(401);
+      const denied = await deniedResponse.json() as { ok: boolean; error: { code: string } };
+      expect(denied.ok).toBe(false);
+      expect(denied.error.code).toBe("permission_denied");
+    } finally {
+      await relay.close();
+    }
   });
 });

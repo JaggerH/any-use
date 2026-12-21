@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACT_KINDS,
   OmniError,
   OmniRouter,
   createMockRouter,
@@ -58,6 +59,30 @@ describe("OmniRouter + MockDriver", () => {
     const invalid = await router.targets({ surface: "watch" as never });
     expect(invalid.ok).toBe(false);
     if (!invalid.ok) expect(invalid.error.code).toBe("invalid_argument");
+  });
+
+  it("supports right-click as a first-class mock action", async () => {
+    expect(ACT_KINDS).toContain("right-click");
+    const router = createMockRouter();
+    const withCaps = unwrap(await router.targets({ includeCapabilities: true }));
+    expect(withCaps.data?.capabilities?.browser?.actions).toContain("right-click");
+    expect(withCaps.data?.capabilities?.desktop?.actions).toContain("right-click");
+
+    const target = "desktop:app/Notes";
+    const snap = unwrap(await router.snapshot(target));
+    const ref = refFor(snap.snapshot, "Save");
+    const rightClicked = unwrap(await router.act(target, { kind: "right-click", ref }));
+    expect(rightClicked.data).toMatchObject({ kind: "right-click", ref, sideEffectDelivered: "yes" });
+    expect(rightClicked.data?.message).toContain("Right-clicked");
+
+    const missingRef = await router.act(target, { kind: "right-click" });
+    expect(missingRef.ok).toBe(false);
+    if (!missingRef.ok) expect(missingRef.error.code).toBe("invalid_argument");
+
+    const browserSnap = unwrap(await router.snapshot("browser:chrome:1"));
+    const acceptRef = refFor(browserSnap.snapshot, "Accept cookies");
+    const browserRightClick = unwrap(await router.act("browser:chrome:1", { kind: "right-click", ref: acceptRef }));
+    expect(browserRightClick.data).toMatchObject({ kind: "right-click", ref: acceptRef, sideEffectDelivered: "yes" });
   });
 
   it("returns empty targets when no driver is registered and errors on direct calls", async () => {

@@ -29,6 +29,15 @@ targets  →  snapshot  →  act  →  wait  →  snapshot
 | iOS | `ios:sim/<udid>`, `ios:device/<udid>` |
 | Remote relay | `remote:<host>/<innerTarget>` (e.g. `remote:cortana/browser:chrome:123`) |
 
+## Official upstream preinstall (all four surfaces)
+
+| Surface | Official upstream engine(s) | Install / enable command |
+| --- | --- | --- |
+| Browser | Vercel `agent-browser` CLI (default) · Google `chrome-devtools-mcp` | `npm i -g agent-browser`, then enable `chrome://inspect/#remote-debugging` (or pass `--cdp-url`); alternate: `npx -y chrome-devtools-mcp@latest --autoConnect` |
+| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | Install one: `npm i -g agent-desktop`, `pip install open-computer-use`, or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
+| Android | `@mobilenext/mobile-mcp` | `npx -y @mobilenext/mobile-mcp@latest`; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
+| iOS | `@mobilenext/mobile-mcp` | `npx -y @mobilenext/mobile-mcp@latest`; install Xcode and boot an iOS Simulator or connect a paired device |
+
 ## CLI cheat sheet
 
 ```bash
@@ -38,14 +47,18 @@ omni-use act <target> <kind> --ref @e1 [--text "..."] [--url "..."] [--key Enter
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
 omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
+omni-use doctor [--json]
+omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
 omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
 omni-use skills print
 omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
 ```
 
+Target commands also accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and repeatable `--relay <host>=<url>[,token=<secret>]` (or `OMNI_USE_RELAYS` JSON host map) to route `remote:<host>/<innerTarget>` through an HTTP relay.
+
 Add `--mock` to any target command for the offline demo driver (no browser or desktop needed).
 
-Action kinds: `click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`.
+Action kinds: `click`, `right-click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`.
 
 ## MCP tools (exactly six)
 
@@ -89,3 +102,7 @@ omni-use snapshot browser:chrome:1 --mock --json
 - **CLI + Skill**: `omni-use skills install --agent claude|codex|orca|generic` (or `--dir <path>`).
 - **MCP (stdio)**: command `npx -y omni-use mcp` (or `omni-use mcp --mock` for offline demos).
 - **MCP (Streamable HTTP)**: `omni-use mcp --transport http --host 127.0.0.1 --port 8765`, endpoint `http://127.0.0.1:8765/mcp`.
+- **Diagnose**: `omni-use doctor` (or `--json`) checks Node version, all four official upstream drivers, and configured relays.
+- **Browser engine**: `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp` with optional `OMNI_USE_CDP_URL` / `--cdp-url`.
+- **Relay server**: `omni-use relay serve --host 127.0.0.1 --port 8766 --token $OMNI_USE_RELAY_TOKEN` (use `--allow-insecure-localhost` only for tokenless loopback tests); health check `GET http://127.0.0.1:8766/health`.
+- **Relay client routing**: `--relay cortana=http://cortana:8766,token=<secret>` (repeatable) or `OMNI_USE_RELAYS='{"cortana":{"url":"http://cortana:8766","token":"<secret>"}}'`; then use `remote:cortana/browser:chrome:1`.
