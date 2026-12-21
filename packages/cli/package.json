@@ -23,7 +23,12 @@
   },
   "dependencies": {
     "@omni-use/core": "workspace:*",
-    "@omni-use/mcp": "workspace:*"
+    "@omni-use/driver-android": "workspace:*",
+    "@omni-use/driver-browser": "workspace:*",
+    "@omni-use/driver-desktop": "workspace:*",
+    "@omni-use/driver-ios": "workspace:*",
+    "@omni-use/mcp": "workspace:*",
+    "@omni-use/relay": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/copy-skill.mjs",

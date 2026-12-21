@@ -62,6 +62,7 @@ export class ChromeDevtoolsMcpUpstream {
       if (uid === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot.`, { hint: "Run snapshot first and pass one of its @eN refs." }); return uid;
     }; let tool: string, args: Record<string, unknown>; switch (req.kind) {
       case "click": tool = "click"; args = { uid: requireUid() }; break;
+      case "right-click": tool = "click"; args = { uid: requireUid(), button: "right" }; break;
       case "fill": case "type": tool = "fill"; args = { uid: requireUid(), value: req.text ?? "" }; break;
       case "press": case "key": {
         const key = req.key ?? req.text; if (key === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --key.`); tool = "press_key"; args = { key }; break;
@@ -75,7 +76,7 @@ export class ChromeDevtoolsMcpUpstream {
       case "open": {
         const url = req.url ?? req.text; if (url === undefined) throw new OmniError("invalid_argument", 'act "open" requires --url.'); tool = "new_page"; args = { url }; break;
       }
-      default: throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to chrome-devtools-mcp.`, { hint: "click, type, fill, press, key, scroll (up/down), navigate, goto and open are mapped; use agent-browser for focus/hover." });
+      default: throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to chrome-devtools-mcp.`, { hint: "click, right-click, type, fill, press, key, scroll (up/down), navigate, goto and open are mapped; use agent-browser for focus/hover." });
     }
     const result = await this.tool(tool, args); assertNoChallenge(mcpText(result));
     return { kind: req.kind, sideEffectDelivered: "yes", message: `chrome-devtools-mcp ${tool} completed`, data: { upstream: "chrome-devtools-mcp", tool }, ...(req.ref !== undefined ? { ref: req.ref } : {}) };

@@ -25,6 +25,7 @@ export interface DriverTargetInfo {
 
 export const ACT_KINDS = [
   "click",
+  "right-click",
   "type",
   "fill",
   "press",

@@ -42,7 +42,7 @@ export const DESKTOP_INSTALL_HINTS: readonly string[] = [
   "Orca computer-use: install Orca so `orca computer --help` succeeds.",
   "open-computer-use: install open-computer-use so `ocu --version` succeeds (CLI or MCP bridge, e.g. `pip install open-computer-use`)."
 ];
-export const EXTERNAL_CLI_ACTIONS = ["click", "type", "fill", "press", "key", "scroll", "focus", "open"] as const;
+export const EXTERNAL_CLI_ACTIONS = ["click", "right-click", "type", "fill", "press", "key", "scroll", "focus", "open"] as const;
 export const NATIVE_PERMISSION_HINTS: Record<DesktopPlatform, string> = {
   darwin: "Grant Accessibility (and Screen Recording for screenshots) to your terminal/agent app in System Settings -> Privacy & Security -> Accessibility / Screen Recording, then re-run.",
   win32: "Allow the desktop automation app in an interactive desktop session under Windows Settings -> Privacy & security, then re-run.",
@@ -460,6 +460,12 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
       case "click":
         if (index === undefined) throw new OmniError("invalid_argument", '"click" requires "ref" (e.g. @e1 from snapshot)');
         args = ["click", ...cli, ...element, ...restore];
+        break;
+      case "right-click":
+        if (index === undefined) throw new OmniError("invalid_argument", '"right-click" requires "ref" (e.g. @e1 from snapshot)');
+        args = this.kind === "orca-computer"
+          ? ["click", ...cli, ...element, "--button", "right", ...restore]
+          : ["right-click", ...cli, ...element, ...restore];
         break;
       case "type":
         if (req.text === undefined || req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');

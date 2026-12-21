@@ -181,9 +181,24 @@ importers:
       '@omni-use/core':
         specifier: workspace:*
         version: link:../core
+      '@omni-use/driver-android':
+        specifier: workspace:*
+        version: link:../driver-android
+      '@omni-use/driver-browser':
+        specifier: workspace:*
+        version: link:../driver-browser
+      '@omni-use/driver-desktop':
+        specifier: workspace:*
+        version: link:../driver-desktop
+      '@omni-use/driver-ios':
+        specifier: workspace:*
+        version: link:../driver-ios
       '@omni-use/mcp':
         specifier: workspace:*
         version: link:../mcp
+      '@omni-use/relay':
+        specifier: workspace:*
+        version: link:../relay
 
   packages/core: {}
 
@@ -201,6 +216,12 @@ importers:
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(zod@3.25.76)
+      '@omni-use/core':
+        specifier: workspace:*
+        version: link:../core
+
+  packages/driver-desktop:
+    dependencies:
       '@omni-use/core':
         specifier: workspace:*
         version: link:../core
@@ -225,6 +246,12 @@ importers:
       zod:
         specifier: ^3.25.0
         version: 3.25.76
+
+  packages/relay:
+    dependencies:
+      '@omni-use/core':
+        specifier: workspace:*
+        version: link:../core
 
 packages:
 

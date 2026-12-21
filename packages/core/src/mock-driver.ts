@@ -247,7 +247,7 @@ export class MockDriver implements OmniDriver {
         wait: true,
         screenshot: true,
         targets: true,
-        actions: ["click", "type", "fill", "press", "key", "focus", "hover"],
+        actions: ["click", "right-click", "type", "fill", "press", "key", "focus", "hover"],
         permissions: { accessibility: true, screenRecording: true },
         notes: "Offline MockDriver (desktop). Native A11y + Relay driver ships in M3."
       };
@@ -258,7 +258,7 @@ export class MockDriver implements OmniDriver {
       wait: true,
       screenshot: true,
       targets: true,
-      actions: ["click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover"],
+      actions: ["click", "right-click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover"],
       permissions: { browserControl: true },
       notes: "Offline MockDriver (browser). Native Chrome/Edge DevToolsActivePort --autoConnect driver ships in M2."
     };
@@ -603,6 +603,9 @@ export class MockDriver implements OmniDriver {
       case "click":
         result = this.click(world, target, page, req);
         break;
+      case "right-click":
+        result = this.rightClick(world, target, page, req);
+        break;
       case "type":
       case "fill":
         result = this.typeInto(world, target, page, req, kind);
@@ -707,6 +710,22 @@ export class MockDriver implements OmniDriver {
         }
         return { kind: req.kind, ref, sideEffectDelivered: "no", message: `Clicked ${node.role} ${JSON.stringify(node.name ?? key)}.` };
     }
+  }
+
+  private rightClick(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
+    const resolved = this.resolveChecked(world, target, page, req);
+    const { ref, key, node } = resolved;
+    if (page.kind === "browser" && key === "challenge") {
+      throw this.challengeError();
+    }
+    if (isTextEntryRole(node.role)) page.focusedKey = key;
+    return {
+      kind: req.kind,
+      ref,
+      sideEffectDelivered: "yes",
+      message: `Right-clicked ${node.role} ${JSON.stringify(node.name ?? key)}.`,
+      data: { key, contextMenu: true }
+    };
   }
 
   private typeInto(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, kind: "type" | "fill"): ActResult {

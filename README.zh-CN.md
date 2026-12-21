@@ -29,11 +29,12 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 **原则：直接薄封装官方/主流上游引擎，严禁手搓半成品底层引擎。**
 
-| 端 | 官方/主流上游引擎 | omni-use 驱动 |
-| --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`）· Google `chrome-devtools-mcp`（`npx -y chrome-devtools-mcp@latest --autoConnect`） | `@omni-use/driver-browser` |
-| Desktop | `agent-desktop` · `open-computer-use` · `orca computer` | Desktop 驱动（M3） |
-| Android + iOS | `@mobilenext/mobile-mcp`（`npx -y @mobilenext/mobile-mcp@latest`） | `@omni-use/driver-android`、`@omni-use/driver-ios` |
+| 端 | 官方/主流上游引擎 | omni-use 驱动 | 前置安装 / 开启命令 |
+| --- | --- | --- | --- |
+| Browser | Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`）· Google `chrome-devtools-mcp`（`npx -y chrome-devtools-mcp@latest --autoConnect`） | `@omni-use/driver-browser` | `npm i -g agent-browser`，然后在 `chrome://inspect/#remote-debugging` 开启远程调试（或传 `--cdp-url`）；备选 `npx -y chrome-devtools-mcp@latest --autoConnect` |
+| Desktop | `agent-desktop` · `open-computer-use`（`ocu`）· `orca computer` | `@omni-use/driver-desktop` | 安装任一：`npm i -g agent-desktop`、`pip install open-computer-use` 或已安装 `orca computer` 的 Orca；授予辅助功能 + 屏幕录制权限 |
+| Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | `npx -y @mobilenext/mobile-mcp@latest`；安装 Android platform-tools（`adb`），并启动已开 USB 调试的模拟器/真机 |
+| iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | `npx -y @mobilenext/mobile-mcp@latest`；安装 Xcode，并启动 iOS 模拟器或连接已配对设备 |
 
 - 驱动只做极薄适配：调用官方 CLI / MCP 工具，再归一化为 Target URI、`@eN` 引用 + `treeDiff`（核心 `buildSnapshot`）、动作、等待、截图与统一错误码。
 - `capabilities()` 自动探测并回报 `installed: true/false` 与官方安装命令；Chrome/Edge 需按提示开启 `chrome://inspect/#remote-debugging` 或传入 CDP URL。
@@ -67,14 +68,17 @@ omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Ent
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"按钮名"] [--timeout <ms>] [--json] [--mock]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
 omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
+omni-use doctor [--json]
+omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
 omni-use skills print
 omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
 omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
 ```
 
 - `--json` 始终输出单个 JSON Envelope；成功退出码 `0`，失败退出码 `1`。
-- 动作类型：`click`、`type`（追加）、`fill`（覆盖）、`press`/`key`、`scroll`、`navigate`/`goto`/`open`、`focus`、`hover`。
-- `--mock` 为离线演示驱动（Browser + Desktop），状态持久化在 `~/.omni-use/`，多命令流程可连贯执行。
+- 动作类型：`click`、`right-click`、`type`（追加）、`fill`（覆盖）、`press`/`key`、`scroll`、`navigate`/`goto`/`open`、`focus`、`hover`。
+- 目标命令支持 `--cdp-url <url>`（或 `OMNI_USE_CDP_URL`）与 `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp`。
+- 远端目标 `remote:<host>/<innerTarget>` 通过可重复的 `--relay <host>=<url>[,token=<secret>]` 或 `OMNI_USE_RELAYS`（JSON 主机映射）转发；`--mock` 为离线演示驱动（Browser + Desktop），状态持久化在 `~/.omni-use/`，多命令流程可连贯执行。
 
 ## Target URI
 
@@ -85,6 +89,31 @@ omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
 | Android | `android:<serial>` |
 | iOS | `ios:sim/<udid>`、`ios:device/<udid>` |
 | 远端 | `remote:<host>/<innerTarget>`，如 `remote:cortana/browser:chrome:123` |
+
+## `omni-use doctor`
+
+```bash
+omni-use doctor          # 可读状态表：Node 版本 + 四端（Ready / Not Installed、检测到的官方引擎、安装命令）+ 已配置 Relay
+omni-use doctor --json   # 输出标准 OmniEnvelope（node / surfaces / relays / allReady）
+```
+
+`doctor` 并行调用四端官方上游薄封装驱动的 `capabilities()`，报告检测到的引擎名；缺失时逐端给出精确 1 行官方安装/开启命令，并检查 `OMNI_USE_RELAYS` 中每个 Relay 主机的 `GET /health`。
+
+## `omni-use relay serve`
+
+```bash
+omni-use relay serve --host 127.0.0.1 --port 8766 --token $OMNI_USE_RELAY_TOKEN
+omni-use relay serve --host 127.0.0.1 --port 8766 --allow-insecure-localhost --mock
+```
+
+启动 `@omni-use/relay` HTTP Relay（120s keepAlive、Bearer 鉴权、`POST /v1/{targets,snapshot,act,wait,screenshot,session}` 与公开 `GET /health`，优雅处理 `SIGINT`/`SIGTERM`）。客户端随后可用 `--relay cortana=http://<host>:8766,token=...` 或 `OMNI_USE_RELAYS='{"cortana":{"url":"http://<host>:8766","token":"..."}}'` 转发 `remote:<host>/<innerTarget>`：
+
+```bash
+node packages/cli/dist/bin.js snapshot remote:cortana/browser:chrome:1 --json
+node packages/cli/dist/bin.js act remote:cortana/desktop:app/Notes right-click --ref @e1 --json
+```
+
+`--allow-insecure-localhost` 仅允许无 Token 绑定 `127.0.0.1`/`::1`，用于本地测试。
 
 ## `SKILL.md` 与 MCP 配置
 
@@ -137,18 +166,21 @@ Orca · Claude Code · Codex · OpenCode · Antigravity · StreamLine
 | --- | --- | --- |
 | **M1** | 协议内核、MockDriver、CLI + `SKILL.md`、6 工具 MCP、CI、文档 | ✅ 本分支 |
 | **M2** | Browser 官方上游薄封装：Vercel `agent-browser` CLI + 可选 Google `chrome-devtools-mcp`，零扩展、零自研 CDP | ✅ 薄封装完成 |
-| **M3** | Desktop 官方上游薄封装（`agent-desktop` / `open-computer-use` / `orca computer`）+ `remote:<host>/...` Relay | ⏳ 进行中 |
+| **M3** | Desktop 官方上游薄封装（`agent-desktop` / `open-computer-use` / `orca computer`）+ `remote:<host>/...` Relay | ✅ 薄封装 + Relay 完成 |
 | **M4** | Android + iOS 官方上游薄封装 `@mobilenext/mobile-mcp` | ✅ 薄封装完成 |
+| **M5** | 8 包总装配：CLI 真实四端驱动、`omni-use doctor`、`omni-use relay serve`、`right-click`、lockfile 与 CI 100% 绿灯 | ✅ 本分支 |
 
 ## 包结构
 
 ```
 packages/core           @omni-use/core
 packages/mcp            @omni-use/mcp
-packages/cli            omni-use
+packages/cli            omni-use（含 SKILL.md + 真实驱动装配 + doctor + relay serve）
 packages/driver-browser @omni-use/driver-browser（agent-browser / chrome-devtools-mcp）
+packages/driver-desktop @omni-use/driver-desktop（agent-desktop / orca computer / open-computer-use）
 packages/driver-android @omni-use/driver-android（@mobilenext/mobile-mcp）
 packages/driver-ios     @omni-use/driver-ios（@mobilenext/mobile-mcp）
+packages/relay          @omni-use/relay（Bearer 鉴权 HTTP Relay + RemoteDriverProxy）
 ```
 
 ## 开发

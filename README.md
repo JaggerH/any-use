@@ -48,11 +48,12 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 **Philosophy: wrap official/mainstream upstream engines, never hand-roll a partial engine.**
 
-| Surface | Official/mainstream upstream(s) | omni-use driver |
-| --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`) · Google `chrome-devtools-mcp` (`npx -y chrome-devtools-mcp@latest --autoConnect`) | `@omni-use/driver-browser` |
-| Desktop | `agent-desktop` · `open-computer-use` · `orca computer` | Desktop driver (M3) |
-| Android + iOS | `@mobilenext/mobile-mcp` (`npx -y @mobilenext/mobile-mcp@latest`) | `@omni-use/driver-android`, `@omni-use/driver-ios` |
+| Surface | Official/mainstream upstream(s) | omni-use driver | Preinstall / enable |
+| --- | --- | --- | --- |
+| Browser | Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`) · Google `chrome-devtools-mcp` (`npx -y chrome-devtools-mcp@latest --autoConnect`) | `@omni-use/driver-browser` | `npm i -g agent-browser`, then enable `chrome://inspect/#remote-debugging` (or pass `--cdp-url` / `--cdp <url>`) |
+| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | `@omni-use/driver-desktop` | Install one: `npm i -g agent-desktop`, `pip install open-computer-use`, or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
+| Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | `npx -y @mobilenext/mobile-mcp@latest`; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
+| iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | `npx -y @mobilenext/mobile-mcp@latest`; install Xcode and boot an iOS Simulator or connect a paired device |
 
 - Drivers are thin adapters: they invoke the official CLI/MCP tools, then normalize targets, accessibility trees (`@eN` + `treeDiff` via core `buildSnapshot`), actions, waits, screenshots and errors.
 - `capabilities()` reports `installed: true/false` with upstream install commands; for Chrome/Edge enable remote debugging at `chrome://inspect/#remote-debugging` or pass a CDP URL.
@@ -99,14 +100,18 @@ omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Ent
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button"] [--timeout <ms>] [--json] [--mock]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
 omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
+omni-use doctor [--json]
+omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
 omni-use skills print
 omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
 omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
 ```
 
 - `--json` prints one `OmniEnvelope` to stdout; exit code `0` for `ok: true`, `1` for errors.
-- Action kinds: `click`, `type` (append), `fill` (replace), `press`/`key`, `scroll`, `navigate`/`goto`/`open`, `focus`, `hover`.
+- Action kinds: `click`, `right-click`, `type` (append), `fill` (replace), `press`/`key`, `scroll`, `navigate`/`goto`/`open`, `focus`, `hover`.
 - Add `--session <id>` to target commands when a lease is held by your session.
+- Target commands accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp` for the browser driver.
+- Remote targets `remote:<host>/<innerTarget>` are routed with repeatable `--relay <host>=<url>[,token=<secret>]` or `OMNI_USE_RELAYS` (JSON host map, e.g. `{"cortana":{"url":"http://cortana:8766","token":"..."}}`).
 
 ### Target URIs
 
@@ -117,6 +122,32 @@ omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
 | Android | `android:<serial>` |
 | iOS | `ios:sim/<udid>`, `ios:device/<udid>` |
 | Remote | `remote:<host>/<innerTarget>` e.g. `remote:cortana/browser:chrome:123` |
+
+### `omni-use doctor`
+
+```bash
+omni-use doctor          # readable table: Node version + 4 surfaces (Ready / Not Installed, engine, install command) + relays
+omni-use doctor --json   # standard OmniEnvelope with node, surfaces, relays and allReady
+```
+
+`doctor` probes all four official upstream wrappers in parallel (`capabilities()`), reports the detected engine, and prints one-line official install/enable commands for every missing surface. It also checks `GET /health` for each host configured through `OMNI_USE_RELAYS`.
+
+### `omni-use relay serve`
+
+```bash
+omni-use relay serve --host 127.0.0.1 --port 8766 --token $OMNI_USE_RELAY_TOKEN
+omni-use relay serve --host 127.0.0.1 --port 8766 --token secret --mock
+omni-use relay serve --host 127.0.0.1 --port 8766 --allow-insecure-localhost --mock
+```
+
+Starts `@omni-use/relay` (120s keep-alive, Bearer auth via `--token` or `OMNI_USE_RELAY_TOKEN`, `POST /v1/{targets,snapshot,act,wait,screenshot,session}` and public `GET /health`, graceful `SIGINT`/`SIGTERM`). Clients then route with `--relay cortana=http://<host>:8766,token=...` or `OMNI_USE_RELAYS`:
+
+```bash
+node packages/cli/dist/bin.js snapshot remote:cortana/browser:chrome:1 --json
+node packages/cli/dist/bin.js act remote:cortana/desktop:app/Notes right-click --ref @e1 --json
+```
+
+`--allow-insecure-localhost` permits tokenless binds only on `127.0.0.1`/`::1` for local testing.
 
 ### SKILL.md for agents
 
@@ -214,6 +245,7 @@ The HTTP server sets `keepAliveTimeout = 120_000` and `headersTimeout = 125_000`
  │ MockDriver · Thin official-upstream wrappers                    │
  │ Browser: agent-browser / chrome-devtools-mcp · Desktop: agent-  │
  │ desktop / open-computer-use / orca computer · Mobile: mobile-mcp│
+ │ Relay: HTTP server + RemoteDriverProxy for remote:<host>/...     │
  └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -231,8 +263,9 @@ Read the full design: [`docs/design/architecture.md`](docs/design/architecture.m
 | --- | --- | --- |
 | **M1** | Protocol kernel, `MockDriver`, CLI + `SKILL.md`, 6-tool MCP (stdio + Streamable HTTP), CI, docs | ✅ This branch |
 | **M2** | Browser thin wrapper: Vercel `agent-browser` CLI + optional Google `chrome-devtools-mcp`, no extension, no self-built CDP | ✅ Thin wrapper |
-| **M3** | Desktop thin wrapper (`agent-desktop` / `open-computer-use` / `orca computer`) + `remote:<host>/...` relay | ⏳ In progress |
+| **M3** | Desktop thin wrapper (`agent-desktop` / `open-computer-use` / `orca computer`) + `remote:<host>/...` relay | ✅ Thin wrapper + relay |
 | **M4** | Android + iOS thin wrapper over official `@mobilenext/mobile-mcp` | ✅ Thin wrapper |
+| **M5** | Assemble all 8 workspace packages: CLI real drivers, `omni-use doctor`, `omni-use relay serve`, `right-click`, lockfile + CI 100% green | ✅ This branch |
 
 Error-code reference, diff rules and security model live in [`docs/design/architecture.md`](docs/design/architecture.md).
 
@@ -252,10 +285,12 @@ CI runs all four steps on Linux / Node 22 (`pnpm install --frozen-lockfile → t
 ```
 packages/core           @omni-use/core
 packages/mcp            @omni-use/mcp
-packages/cli            omni-use (bundles SKILL.md)
+packages/cli            omni-use (bundles SKILL.md + real driver assembly + doctor + relay serve)
 packages/driver-browser @omni-use/driver-browser (agent-browser / chrome-devtools-mcp)
+packages/driver-desktop @omni-use/driver-desktop (agent-desktop / orca computer / open-computer-use)
 packages/driver-android @omni-use/driver-android (@mobilenext/mobile-mcp)
 packages/driver-ios     @omni-use/driver-ios (@mobilenext/mobile-mcp)
+packages/relay          @omni-use/relay (Bearer-authenticated HTTP relay + RemoteDriverProxy)
 ```
 
 ## License
