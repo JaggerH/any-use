@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { OmniError, formatTarget, parseTarget, type A11yNode } from "@omni-use/core";
 import {
+  AgentDesktopCliBackend,
+  DESKTOP_INSTALL_HINTS,
   DesktopA11yDriver,
+  OpenComputerUseMcpBackend,
   detectDesktopBackend,
   parseOrcaTreeText,
   type ExecCommandFn,
   type ExecCommandOptions,
-  type ExecCommandResult
+  type ExecCommandResult,
+  type OpenComputerUseMcpCaller,
+  type OpenComputerUseMcpToolResult
 } from "../src/index.js";
 
 const TINY_PNG_BASE64 =
@@ -16,6 +21,7 @@ interface RecordedCall {
   command: string;
   args: string[];
   env?: NodeJS.ProcessEnv;
+  input?: string;
 }
 
 type Handler = (
@@ -27,7 +33,12 @@ type Handler = (
 function makeExec(handler: Handler): { exec: ExecCommandFn; calls: RecordedCall[] } {
   const calls: RecordedCall[] = [];
   const exec: ExecCommandFn = async (command, args, options) => {
-    calls.push({ command, args: [...args], ...(options?.env !== undefined ? { env: { ...options.env } } : {}) });
+    calls.push({
+      command,
+      args: [...args],
+      ...(options?.env !== undefined ? { env: { ...options.env } } : {}),
+      ...(options?.input !== undefined ? { input: options.input } : {})
+    });
     const result = handler(command, args, options);
     if (result === undefined) {
       return { stdout: "", stderr: `${command}: command not found`, exitCode: 127 };
@@ -37,16 +48,14 @@ function makeExec(handler: Handler): { exec: ExecCommandFn; calls: RecordedCall[
   return { exec, calls };
 }
 
-function jsonOk(value: unknown): ExecCommandResult {
-  return { stdout: JSON.stringify(value), stderr: "", exitCode: 0 };
+function jsonOk(value: unknown, exitCode = 0): ExecCommandResult {
+  return { stdout: JSON.stringify(value), stderr: "", exitCode };
 }
-
 
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
 }
-
 
 async function expectOmniError(promise: Promise<unknown>, code: string): Promise<OmniError> {
   try {
@@ -59,100 +68,217 @@ async function expectOmniError(promise: Promise<unknown>, code: string): Promise
   throw new Error(`expected OmniError(${code}) but promise resolved`);
 }
 
+// ---------------------------------------------------------------------------
+// Strict agent-desktop v1.4.1 CLI contract simulator
+// ---------------------------------------------------------------------------
+
+const AGENT_DESKTOP_COMMANDS = new Set([
+  "status",
+  "list-windows",
+  "list-apps",
+  "snapshot",
+  "click",
+  "right-click",
+  "type",
+  "set-value",
+  "focus",
+  "focus-window",
+  "press",
+  "scroll",
+  "launch",
+  "screenshot"
+]);
+
+function assertAgentDesktopContract(args: string[]): void {
+  // Real agent-desktop prints a JSON envelope by default: --json and
+  // --no-screenshot do not exist and must never be passed.
+  expect(args).not.toContain("--json");
+  expect(args).not.toContain("--no-screenshot");
+  let index = 0;
+  if (args[index] === "--headed") index += 1;
+  const command = args[index];
+  expect(command).toBeDefined();
+  expect(AGENT_DESKTOP_COMMANDS.has(command ?? "")).toBe(true);
+}
+
+function agEnvelope(command: string, data: unknown): Record<string, unknown> {
+  return { version: "2.7", ok: true, command, data };
+}
+
+function agErrorEnvelope(
+  command: string,
+  code: string,
+  message: string,
+  disposition: Record<string, unknown> = { delivery: "not_delivered", retry: "safe" },
+  extra: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    version: "2.7",
+    ok: false,
+    command,
+    error: { code, message, disposition, ...extra }
+  };
+}
+
 function createAgentDesktopSimulator() {
-  const state = { noteBody: "", saved: false };
+  const state = {
+    permissions: {
+      accessibility: { state: "granted" },
+      screen_recording: { state: "granted" },
+      automation: { state: "not_required" }
+    } as Record<string, unknown>,
+    deliveryByCommand: {
+      "right-click": "delivered_verified",
+      "set-value": "delivered_verified"
+    } as Record<string, string | undefined>,
+    errorByCommand: new Map<string, Record<string, unknown>>(),
+    snapshotCalls: [] as string[][]
+  };
 
   const tree = () => ({
-    elements: [
+    role: "window",
+    name: "Notes",
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+    children: [
       {
-        role: "AXApplication",
-        name: "Notes",
-        index: 0,
-        children: [
-          {
-            role: "AXWindow",
-            name: "Notes — Untitled",
-            index: 1,
-            children: [
-              {
-                role: "AXTextArea",
-                name: "Note body",
-                value: state.noteBody,
-                index: 2,
-                rect: { x: 10, y: 20, width: 300, height: 120 }
-              },
-              { role: "AXButton", name: "Save", index: 3 },
-              { role: "AXButton", name: "Continue", index: 4, disabled: state.noteBody.trim() === "" },
-              { role: "AXStaticText", name: state.saved ? "Saved" : "Unsaved", index: 5 }
-            ]
-          }
-        ]
-      }
+        role: "button",
+        name: "Save",
+        description: "Save the note",
+        ref_id: "@s8f3k2p9:e1",
+        available_actions: ["Press"],
+        bounds: { x: 10, y: 20, width: 80, height: 30 }
+      },
+      {
+        role: "textfield",
+        name: "Body",
+        value: "hello",
+        ref_id: "@s8f3k2p9:e2",
+        states: ["focused"],
+        bounds: { x: 10, y: 100, width: 300, height: 40 }
+      },
+      {
+        role: "button",
+        name: "Continue",
+        ref_id: "@s8f3k2p9:e3",
+        states: ["disabled"],
+        bounds: { x: 10, y: 200, width: 100, height: 30 }
+      },
+      { role: "statictext", name: "Saved" }
     ]
   });
 
-  const handler: Handler = (command, args) => {
-    if (command === "agent-desktop" && args[0] === "--version") return { stdout: "1.2.3\n", stderr: "", exitCode: 0 };
+  const handler: Handler = (command, args, options) => {
     if (command !== "agent-desktop") return undefined;
-    if (args[0] === "capabilities") {
-      return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+    if (args[0] === "--version") return { stdout: "1.4.1\n", stderr: "", exitCode: 0 };
+    assertAgentDesktopContract(args);
+    const offset = args[0] === "--headed" ? 1 : 0;
+    const sub = args[offset] as string;
+    const errored = state.errorByCommand.get(sub);
+    if (errored !== undefined) {
+      state.errorByCommand.delete(sub);
+      return jsonOk(errored, 1);
     }
-    if (args[0] === "list-apps") {
-      return jsonOk([
-        {
-          name: "Notes",
-          pid: 42,
-          active: true,
-          windows: [{ id: "101", title: "Notes — Untitled", active: true }]
-        }
-      ]);
+    if (sub === "status") {
+      return jsonOk(
+        agEnvelope("status", {
+          platform: "linux",
+          version: "1.4.1",
+          permissions: state.permissions,
+          supported_surfaces: ["window", "menu"]
+        })
+      );
     }
-    if (args[0] === "get-app-state") return jsonOk(tree());
-    if (args[0] === "click") {
-      if (flag(args, "--element-index") === "3") state.saved = true;
-      return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Clicked element." });
+    if (sub === "list-windows") {
+      return jsonOk(
+        agEnvelope("list-windows", [
+          {
+            id: "w-1",
+            title: "Notes — Untitled",
+            app_name: "Notes",
+            pid: 42,
+            is_focused: true,
+            bounds: { x: 0, y: 0, width: 800, height: 600 }
+          },
+          { id: "w-2", title: "Scratch", app_name: "Notes", pid: 42, is_focused: false }
+        ])
+      );
     }
-    if (args[0] === "right-click") {
-      return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Right-clicked element." });
+    if (sub === "list-apps") {
+      return jsonOk(agEnvelope("list-apps", { apps: [{ name: "Notes", pid: 42 }] }));
     }
-    if (args[0] === "set-value") {
-      if (flag(args, "--element-index") === "2") state.noteBody = flag(args, "--value") ?? "";
-      return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Filled text." });
+    if (sub === "snapshot") {
+      state.snapshotCalls.push([...args]);
+      return jsonOk(
+        agEnvelope("snapshot", {
+          app: "Notes",
+          snapshot_id: "s8f3k2p9",
+          ref_count: 3,
+          complete: true,
+          tree: tree()
+        })
+      );
     }
-    if (args[0] === "type-text") {
-      return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Typed text." });
+    if (sub === "screenshot") {
+      return jsonOk(
+        agEnvelope("screenshot", {
+          data: TINY_PNG_BASE64,
+          format: "png",
+          width: 800,
+          height: 600,
+          scale_factor: 1
+        })
+      );
     }
-    if (args[0] === "press-key") {
-      return jsonOk({ ok: true, sideEffectDelivered: "yes", message: `Pressed ${flag(args, "--key") ?? ""}.` });
+    if (sub === "click" && args[offset + 1] === "@s8f3k2p9:e3") {
+      return jsonOk(
+        agEnvelope("click", {
+          action: "click",
+          disposition: { delivery: "delivered_verified", retry: "unsafe" }
+        })
+      );
     }
-    if (args[0] === "scroll") {
-      return jsonOk({ ok: true, sideEffectDelivered: "no", message: "Scrolled." });
+    if (sub === "type") {
+      expect(args).toContain("--stdin");
+      expect(options?.input).toBeDefined();
+      return jsonOk(
+        agEnvelope("type", {
+          action: "type_text",
+          disposition: { delivery: "delivered_unverified", retry: "unsafe" }
+        })
+      );
     }
-    if (args[0] === "launch-app") {
-      return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Launched app." });
+    if (sub === "set-value") {
+      return jsonOk(
+        agEnvelope("set-value", {
+          action: "set_value",
+          disposition: { delivery: "not_delivered", retry: "safe" }
+        })
+      );
     }
-    if (args[0] === "screenshot") {
-      return jsonOk({
-        ok: true,
-        screenshot: { data: TINY_PNG_BASE64, width: 800, height: 600, mimeType: "image/png" }
-      });
-    }
-    return undefined;
+    const delivery = state.deliveryByCommand[sub] ?? "delivered_verified";
+    return jsonOk(
+      agEnvelope(sub, {
+        action: sub,
+        disposition: { delivery, retry: delivery === "delivered_verified" ? "unsafe" : "safe" }
+      })
+    );
   };
 
   return { handler, state };
 }
 
-
 describe("desktop backend auto-detection", () => {
   it("prefers agent-desktop when installed", async () => {
     const { exec, calls } = makeExec((command, args) => {
-      if (command === "agent-desktop" && args[0] === "--version") return { stdout: "1.0.0", stderr: "", exitCode: 0 };
+      if (command === "agent-desktop" && args[0] === "--version") {
+        return { stdout: "1.4.1", stderr: "", exitCode: 0 };
+      }
       return undefined;
     });
     const backend = await detectDesktopBackend({ exec, platform: "linux" });
     expect(backend?.kind).toBe("agent-desktop");
     expect(backend?.platform).toBe("linux");
+    expect(backend).toBeInstanceOf(AgentDesktopCliBackend);
     expect(calls.map((call) => call.command)).toEqual(["agent-desktop"]);
     expect(calls[0]?.args).toEqual(["--version"]);
   });
@@ -173,15 +299,33 @@ describe("desktop backend auto-detection", () => {
   it("falls back to open-computer-use (ocu) when agent-desktop and orca are missing", async () => {
     const { exec, calls } = makeExec((command, args) => {
       if (command === "ocu" && args[0] === "--version") {
-        return { stdout: "open-computer-use 0.4.0", stderr: "", exitCode: 0 };
+        return { stdout: "1.1.7", stderr: "", exitCode: 0 };
       }
       return undefined;
     });
     const backend = await detectDesktopBackend({ exec, platform: "darwin" });
     expect(backend?.kind).toBe("open-computer-use");
+    expect(backend).toBeInstanceOf(OpenComputerUseMcpBackend);
     expect(backend?.platform).toBe("darwin");
     expect(calls.map((call) => call.command)).toEqual(["agent-desktop", "orca", "ocu"]);
     expect(calls[2]?.args).toEqual(["--version"]);
+  });
+
+  it("detects the open-computer-use canonical binary when ocu alias is absent", async () => {
+    const { exec, calls } = makeExec((command, args) => {
+      if (command === "open-computer-use" && args[0] === "--version") {
+        return { stdout: "1.1.7", stderr: "", exitCode: 0 };
+      }
+      return undefined;
+    });
+    const backend = await detectDesktopBackend({ exec, platform: "darwin" });
+    expect(backend?.kind).toBe("open-computer-use");
+    expect(calls.map((call) => call.command)).toEqual([
+      "agent-desktop",
+      "orca",
+      "ocu",
+      "open-computer-use"
+    ]);
   });
 
   it("returns null when no official desktop engine is installed", async () => {
@@ -191,26 +335,42 @@ describe("desktop backend auto-detection", () => {
   });
 });
 
-describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
-  it("reports platform, backend kind and permissions in capabilities()", async () => {
+describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
+  function setup(): {
+    driver: DesktopA11yDriver;
+    state: ReturnType<typeof createAgentDesktopSimulator>["state"];
+    calls: RecordedCall[];
+  } {
     const sim = createAgentDesktopSimulator();
-    const { exec } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
+    const { exec, calls } = makeExec(sim.handler);
+    // Prefer injecting the backend directly so tests exercise the protocol
+    // adapter without extra capability probe syscalls.
+    const backend = new AgentDesktopCliBackend({ exec, platform: "linux" });
+    const driver = new DesktopA11yDriver({ backend });
+    return { driver, state: sim.state, calls };
+  }
+
+  it("reports capabilities and parses status permissions", async () => {
+    const { driver } = setup();
     const caps = await driver.capabilities();
     expect(caps.backend).toBe("agent-desktop");
     expect(caps.installed).toBe(true);
-    expect(caps.platform).toBe("linux");
     expect(caps.permissions).toEqual({ accessibility: true, screenRecording: true });
-    expect(caps.snapshot).toBe(true);
-    expect(caps.act).toBe(true);
-    expect(caps.targets).toBe(true);
-    expect(caps.actions).toEqual(["click", "right-click", "type", "fill", "press", "key", "scroll", "focus", "open"]);
+    expect(caps.actions).toEqual([
+      "click",
+      "right-click",
+      "type",
+      "fill",
+      "press",
+      "key",
+      "scroll",
+      "focus",
+      "open"
+    ]);
   });
 
-  it("lists apps/windows with pid, title and active metadata", async () => {
-    const sim = createAgentDesktopSimulator();
-    const { exec, calls } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
+  it("lists desktop:app and desktop:window targets from list-windows", async () => {
+    const { driver, calls } = setup();
     const targets = await driver.targets();
     expect(targets).toEqual([
       {
@@ -222,227 +382,268 @@ describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
         meta: { kind: "app", backend: "agent-desktop" }
       },
       {
-        target: "desktop:window/101",
+        target: "desktop:window/w-1",
         surface: "desktop",
         title: "Notes — Untitled",
         pid: 42,
         active: true,
         meta: { kind: "window", app: "Notes", backend: "agent-desktop" }
+      },
+      {
+        target: "desktop:window/w-2",
+        surface: "desktop",
+        title: "Scratch",
+        pid: 42,
+        active: false,
+        meta: { kind: "window", app: "Notes", backend: "agent-desktop" }
       }
     ]);
-    expect(calls.some((call) => call.command === "agent-desktop" && call.args[0] === "list-apps")).toBe(true);
+    expect(calls.some((call) => call.command === "agent-desktop" && call.args[0] === "list-windows")).toBe(
+      true
+    );
   });
 
-  it("wraps `orca computer ... --json` when orca is the detected backend", async () => {
+  it("falls back to list-apps when list-windows is unavailable", async () => {
     const { exec, calls } = makeExec((command, args) => {
-      if (command === "orca" && args[0] === "computer" && args[1] === "--help") {
-        return { stdout: "Usage", stderr: "", exitCode: 0 };
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
       }
-      if (command === "orca" && args[0] === "computer" && args[1] === "capabilities") {
-        return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[0] === "list-windows") {
+        return jsonOk(agErrorEnvelope("list-windows", "ACTION_NOT_SUPPORTED", "not supported"), 1);
       }
-      if (command === "orca" && args[0] === "computer" && args[1] === "list-apps") {
-        return jsonOk([{ name: "Safari", pid: 7, active: true, windows: [{ id: "55", title: "Start Page" }] }]);
-      }
-      if (command === "orca" && args[0] === "computer" && args[1] === "get-app-state") {
-        return jsonOk([{ role: "AXButton", name: "Back", index: 1 }]);
-      }
-      if (command === "orca" && args[0] === "computer" && args[1] === "click") {
-        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Right-clicked via orca." });
+      if (args[0] === "list-apps") {
+        return jsonOk(agEnvelope("list-apps", { apps: [{ name: "Finder", pid: 5 }] }));
       }
       return undefined;
     });
-    const driver = new DesktopA11yDriver({ exec, platform: "darwin" });
-    const caps = await driver.capabilities();
-    expect(caps.backend).toBe("orca-computer");
-    expect(caps.platform).toBe("darwin");
+    const driver = new DesktopA11yDriver({ backend: new AgentDesktopCliBackend({ exec, platform: "linux" }) });
     const targets = await driver.targets();
-    expect(targets.map((target) => target.target)).toEqual(["desktop:app/Safari", "desktop:window/55"]);
-    const listCall = calls.find((call) => call.command === "orca" && call.args[1] === "list-apps");
-    expect(listCall?.args).toEqual(["computer", "list-apps", "--json"]);
-
-    const target = parseTarget("desktop:app/Safari");
-    await driver.snapshot(target);
-    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
-    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
-    expect(calls.at(-1)?.args).toEqual([
-      "computer",
-      "click",
-      "--app",
-      "Safari",
-      "--element-index",
-      "1",
-      "--mouse-button",
-      "right",
-      "--no-screenshot",
-      "--json"
-    ]);
+    expect(targets.map((item) => item.target)).toEqual(["desktop:app/Finder"]);
+    expect(calls.map((call) => call.args[0])).toEqual(["status", "list-windows", "list-apps"]);
   });
 
-  it("produces @eN snapshots, filters and incremental treeDiff", async () => {
-    const sim = createAgentDesktopSimulator();
-    const { exec } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
-    const target = parseTarget("desktop:app/Notes");
-
-    const first = await driver.snapshot(target);
-    expect(first.treeDiff).toBe(false);
-    expect(first.text).toBe(
-      [
-        '- Application "Notes"',
-        '  - Window "Notes — Untitled"',
-        '    - TextArea "Note body" [ref=@e1]',
-        '    - Button "Save" [ref=@e2]',
-        '    - Button "Continue" [disabled] [ref=@e3]',
-        '    - StaticText "Unsaved"'
-      ].join("\n")
-    );
-    expect(first.refs["@e1"]).toEqual({ role: "TextArea", name: "Note body", key: "cli-index-2" });
-    expect(first.refs["@e2"]).toEqual({ role: "Button", name: "Save", key: "cli-index-3" });
-    expect(first.refs["@e3"]).toEqual({ role: "Button", name: "Continue", key: "cli-index-4" });
-    expect(first.nodeCount).toBe(6);
-    expect(first.truncated).toBe(false);
-
-    const diff = await driver.snapshot(target, { previous: first.state });
-    expect(diff.treeDiff).toBe(true);
-    expect(diff.text).toBe("No change in accessibility tree");
-
-    const fullAgain = await driver.snapshot(target, { fullTree: true, previous: first.state });
-    expect(fullAgain.treeDiff).toBe(false);
-    expect(fullAgain.text).toContain('- Application "Notes"');
-
-    const interactive = await driver.snapshot(target, { interactive: true });
-    expect(interactive.text).toContain('Button "Continue"');
-    expect(interactive.text).toContain('- Application "Notes"');
-    expect(interactive.nodeCount).toBeLessThan(first.nodeCount);
-
-    const queried = await driver.snapshot(target, { query: "continue" });
-    expect(queried.text).toContain('Button "Continue"');
-    expect(queried.text).not.toContain('"Save"');
-    expect(Object.keys(queried.refs)).toEqual(["@e3"]);
-
-    const limited = await driver.snapshot(target, { maxNodes: 2 });
-    expect(limited.truncated).toBe(true);
-    expect(limited.text).toContain("more not shown (snapshot limit)");
-  });
-
-  it("runs click/type/fill/press/scroll/focus/open via --json and resolves refs to CLI indices", async () => {
-    const sim = createAgentDesktopSimulator();
-    const { exec, calls } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
-    const target = parseTarget("desktop:app/Notes");
-    await driver.snapshot(target);
-
-    const clicked = await driver.act(target, { kind: "click", ref: "@e2" });
-    expect(clicked).toMatchObject({ kind: "click", ref: "@e2", sideEffectDelivered: "yes" });
-    expect(calls.at(-1)).toMatchObject({
-      command: "agent-desktop",
-      args: ["click", "--app", "Notes", "--element-index", "3", "--json"]
-    });
-
-    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e2" });
-    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e2", sideEffectDelivered: "yes" });
-    expect(calls.at(-1)).toMatchObject({
-      command: "agent-desktop",
-      args: ["right-click", "--app", "Notes", "--element-index", "3", "--json"]
-    });
-
-    const filled = await driver.act(target, { kind: "fill", ref: "e1", text: "hello world" });
-    expect(filled.ref).toBe("@e1");
-    expect(calls.at(-1)?.args).toEqual([
-      "set-value",
-      "--app",
-      "Notes",
-      "--element-index",
-      "2",
-      "--value",
-      "hello world",
-      "--json"
-    ]);
-
-    const typed = await driver.act(target, { kind: "type", ref: "@e1", text: "!" });
-    expect(typed.sideEffectDelivered).toBe("yes");
-    expect(calls.at(-1)?.args).toEqual([
-      "type-text",
-      "--app",
-      "Notes",
-      "--element-index",
-      "2",
-      "--text",
-      "!",
-      "--json"
-    ]);
-
-    const pressed = await driver.act(target, { kind: "press", key: "Enter" });
-    expect(pressed.message).toContain("Return");
-    expect(calls.at(-1)?.args).toContain("Return");
-
-    const scrolled = await driver.act(target, { kind: "scroll", direction: "down", amount: 600, foreground: true });
-    expect(scrolled.kind).toBe("scroll");
-    const scrollArgs = calls.at(-1)?.args ?? [];
-    expect(scrollArgs).toContain("--pages");
-    expect(scrollArgs[scrollArgs.indexOf("--pages") + 1]).toBe("2");
-    expect(scrollArgs).toContain("--restore-window");
-
-    const focused = await driver.act(target, { kind: "focus", ref: "@e3" });
-    expect(focused.kind).toBe("focus");
-
-    const opened = await driver.act(target, { kind: "open" });
-    expect(opened.sideEffectDelivered).toBe("yes");
-    expect(calls.at(-1)?.args).toEqual(["launch-app", "--app", "Notes", "--json"]);
-  });
-
-  it("never passes --restore-window unless foreground:true is explicit", async () => {
-    const sim = createAgentDesktopSimulator();
-    const { exec, calls } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
-    const target = parseTarget("desktop:app/Notes");
-    await driver.snapshot(target);
-    await driver.act(target, { kind: "click", ref: "@e2" });
-    expect(calls.at(-1)?.args).not.toContain("--restore-window");
-    await driver.act(target, { kind: "click", ref: "@e2", foreground: true });
-    expect(calls.at(-1)?.args).toContain("--restore-window");
-  });
-
-  it("waits for text/enabled conditions with polling and times out with wait_timeout", async () => {
-    const sim = createAgentDesktopSimulator();
-    const { exec } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux", now: () => Date.now() });
+  it("snapshots with real flags and preserves qualified refs in node keys", async () => {
+    const { driver, calls } = setup();
     const target = parseTarget("desktop:app/Notes");
     const snap = await driver.snapshot(target);
 
-    const filled = await driver.act(target, { kind: "fill", ref: "@e1", text: "note text" });
-    expect(filled.sideEffectDelivered).toBe("yes");
+    expect(snap.text).toContain('button "Save" [ref=@e1]');
+    expect(snap.text).toContain('textfield "Body" value="hello" [focused] [ref=@e2]');
+    expect(snap.text).toContain('button "Continue" [disabled] [ref=@e3]');
+    expect(snap.refs["@e1"]).toEqual({
+      role: "button",
+      name: "Save",
+      key: "@s8f3k2p9:e1"
+    });
+    expect(snap.refs["@e2"]?.key).toBe("@s8f3k2p9:e2");
+    expect(snap.refs["@e3"]?.key).toBe("@s8f3k2p9:e3");
+    const snapshotCall = calls.filter((call) => call.args[0] === "snapshot").at(-1);
+    expect(snapshotCall?.args).toEqual(["snapshot", "--app", "Notes", "--include-bounds"]);
+    expect(snapshotCall?.args).not.toContain("--json");
+    expect(snapshotCall?.args).not.toContain("--no-screenshot");
 
-    const enabled = await driver.wait(target, { enabled: "@e3", timeoutMs: 500, pollIntervalMs: 5 });
-    expect(enabled.satisfied).toBe(true);
-    expect(enabled.conditions).toEqual(['enabled="@e3"']);
-    expect(enabled.matched?.enabledRef).toBe("@e3");
-    expect(enabled.matched?.enabledKey).toBe("cli-index-4");
+    await driver.snapshot(target, { interactive: true, maxDepth: 3 });
+    expect(calls.filter((call) => call.args[0] === "snapshot").at(-1)?.args).toEqual([
+      "snapshot",
+      "--app",
+      "Notes",
+      "-i",
+      "--max-depth",
+      "3",
+      "--include-bounds"
+    ]);
 
-    await driver.snapshot(target);
-    await driver.act(target, { kind: "click", ref: "@e2" });
-    const saved = await driver.wait(target, { text: "Saved", timeoutMs: 500, pollIntervalMs: 5 });
-    expect(saved.satisfied).toBe(true);
-    expect(saved.matched?.text).toBe("Saved");
-    expect(saved.elapsedMs).toBeGreaterThanOrEqual(0);
-
-    const gone = await driver.wait(target, { gone: "never-there", timeoutMs: 500, pollIntervalMs: 5 });
-    expect(gone.matched?.gone).toBe("never-there");
-
-    const timeout = await expectOmniError(
-      driver.wait(target, { text: "never appears", timeoutMs: 30, pollIntervalMs: 5 }),
-      "wait_timeout"
-    );
-    expect(timeout.retryable).toBe(true);
-    expect(timeout.sideEffectDelivered).toBe("no");
-    expect(snap.refs["@e1"]).toBeDefined();
+    const windowTarget = parseTarget("desktop:window/w-1");
+    await driver.snapshot(windowTarget);
+    expect(calls.filter((call) => call.args[0] === "snapshot").at(-1)?.args).toEqual([
+      "snapshot",
+      "--window-id",
+      "w-1",
+      "--include-bounds"
+    ]);
   });
 
-  it("returns screenshots and validates formats", async () => {
+  it("maps every action to real agent-desktop subcommands with qualified refs and --headed only on foreground", async () => {
+    const { driver, calls } = setup();
+    const target = parseTarget("desktop:app/Notes");
+    await driver.snapshot(target);
+
+    const click = await driver.act(target, { kind: "click", ref: "@e1" });
+    expect(click).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)?.args).toEqual(["click", "@s8f3k2p9:e1"]);
+
+    const foreground = await driver.act(target, { kind: "click", ref: "@e1", foreground: true });
+    expect(foreground.sideEffectDelivered).toBe("yes");
+    expect(calls.at(-1)?.args).toEqual(["--headed", "click", "@s8f3k2p9:e1"]);
+
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
+    expect(rightClicked.sideEffectDelivered).toBe("yes");
+    expect(calls.at(-1)?.args).toEqual(["right-click", "@s8f3k2p9:e1"]);
+
+    const typed = await driver.act(target, { kind: "type", ref: "@e2", text: "hello world" });
+    expect(typed.sideEffectDelivered).toBe("maybe");
+    expect(calls.at(-1)?.args).toEqual(["type", "@s8f3k2p9:e2", "--stdin"]);
+    expect(calls.at(-1)?.input).toBe("hello world");
+
+    const filled = await driver.act(target, { kind: "fill", ref: "@e2", text: "new value" });
+    expect(filled.sideEffectDelivered).toBe("no");
+    expect(calls.at(-1)?.args).toEqual(["set-value", "@s8f3k2p9:e2", "new value"]);
+
+    const focused = await driver.act(target, { kind: "focus", ref: "@e1" });
+    expect(focused.kind).toBe("focus");
+    expect(calls.at(-1)?.args).toEqual(["focus", "@s8f3k2p9:e1"]);
+
+    const pressed = await driver.act(target, { kind: "press", key: "Enter" });
+    expect(calls.at(-1)?.args).toEqual(["press", "return", "--app", "Notes"]);
+    expect(pressed.message).toContain("press");
+
+    await driver.act(target, { kind: "key", key: "Ctrl+Shift+Z" });
+    expect(calls.at(-1)?.args).toEqual(["press", "ctrl+shift+z", "--app", "Notes"]);
+
+    const scrolled = await driver.act(target, { kind: "scroll", ref: "@e1", direction: "down", amount: 600 });
+    expect(scrolled.sideEffectDelivered).toBe("yes");
+    expect(calls.at(-1)?.args).toEqual([
+      "scroll",
+      "@s8f3k2p9:e1",
+      "--direction",
+      "down",
+      "--amount",
+      "600"
+    ]);
+
+    const opened = await driver.act(target, { kind: "open" });
+    expect(opened.sideEffectDelivered).toBe("yes");
+    expect(calls.at(-1)?.args).toEqual(["launch", "Notes"]);
+  });
+
+  it("uses focus-window without a ref and window-id for window-targeted press", async () => {
+    const { driver, calls } = setup();
+    const windowTarget = parseTarget("desktop:window/w-1");
+    await driver.snapshot(windowTarget);
+
+    await driver.act(windowTarget, { kind: "focus" });
+    expect(calls.at(-1)?.args).toEqual(["focus-window", "--window-id", "w-1"]);
+
+    await driver.act(windowTarget, { kind: "press", key: "Escape" });
+    expect(calls.at(-1)?.args).toEqual(["press", "escape", "--window-id", "w-1"]);
+
+    const appTarget = parseTarget("desktop:app/Notes");
+    await driver.snapshot(appTarget);
+    await driver.act(appTarget, { kind: "focus" });
+    expect(calls.at(-1)?.args).toEqual(["focus-window", "--app", "Notes"]);
+  });
+
+  it("rejects bare @eN refs instead of sending them to agent-desktop", async () => {
+    const { exec } = makeExec(createAgentDesktopSimulator().handler);
+    const backend = new AgentDesktopCliBackend({ exec, platform: "linux" });
+    const target = parseTarget("desktop:app/Notes");
+    if (target.surface !== "desktop") throw new Error("expected desktop target");
+    const error = await expectOmniError(
+      backend.act(
+        target,
+        { kind: "click", ref: "@e8" },
+        { ref: "@e8", key: "@e8", node: { role: "button", key: "@e8" } }
+      ),
+      "invalid_argument"
+    );
+    expect(error.message).toContain("bare ref");
+    expect(error.hint).toContain("@s8f3k2p9:e8");
+  });
+
+  it("maps agent-desktop error codes and dispositions to OmniError", async () => {
+    const cases: Array<{
+      code: string;
+      expected: string;
+      extra?: Record<string, unknown>;
+      disposition?: Record<string, unknown>;
+      check?: (error: OmniError) => void;
+    }> = [
+      { code: "STALE_REF", expected: "stale_ref" },
+      {
+        code: "AMBIGUOUS_TARGET",
+        expected: "invalid_argument",
+        check: (error) => expect(error.hint).toContain("window")
+      },
+      {
+        code: "POLICY_DENIED",
+        expected: "background_unavailable",
+        extra: { message: "Physical input requires --headed", suggestion: "Retry with --headed" }
+      },
+      {
+        code: "POLICY_DENIED",
+        expected: "permission_denied",
+        extra: { message: "Policy denied this target" }
+      },
+      {
+        code: "TEXT_DROPPED",
+        expected: "internal_error",
+        check: (error) => expect(error.sideEffectDelivered).toBe("maybe")
+      },
+      { code: "APP_NOT_FOUND", expected: "not_found" },
+      { code: "WINDOW_NOT_FOUND", expected: "not_found" },
+      { code: "PERM_DENIED", expected: "permission_denied" },
+      { code: "TIMEOUT", expected: "wait_timeout" },
+      { code: "INVALID_ARGS", expected: "invalid_argument" },
+      { code: "ACTION_NOT_SUPPORTED", expected: "unsupported_capability" }
+    ];
+    for (const testCase of cases) {
+      const { driver, state } = setup();
+      const target = parseTarget("desktop:app/Notes");
+      await driver.snapshot(target);
+      state.errorByCommand.set(
+        "click",
+        agErrorEnvelope(
+          "click",
+          testCase.code,
+          String(testCase.extra?.message ?? `upstream ${testCase.code}`),
+          testCase.disposition,
+          testCase.extra?.suggestion !== undefined ? { suggestion: testCase.extra.suggestion } : {}
+        )
+      );
+      const error = await expectOmniError(
+        driver.act(target, { kind: "click", ref: "@e1" }),
+        testCase.expected as never
+      );
+      testCase.check?.(error);
+      if (testCase.code === "TEXT_DROPPED") expect(error.sideEffectDelivered).toBe("maybe");
+    }
+  });
+
+  it("maps missing status permissions to permission_denied with OS hints", async () => {
     const sim = createAgentDesktopSimulator();
+    sim.state.permissions.accessibility = { state: "denied" };
     const { exec } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
+    const driver = new DesktopA11yDriver({
+      backend: new AgentDesktopCliBackend({ exec, platform: "darwin" })
+    });
+    const target = parseTarget("desktop:app/Notes");
+    const error = await expectOmniError(driver.snapshot(target), "permission_denied");
+    expect(error.sideEffectDelivered).toBe("no");
+    expect(error.retryable).toBe(false);
+    expect(error.hint).toContain("System Settings");
+    expect(error.hint).toContain("Accessibility");
+
+    const noScreen = createAgentDesktopSimulator();
+    noScreen.state.permissions.screen_recording = { state: "denied" };
+    const noScreenExec = makeExec(noScreen.handler);
+    const driver2 = new DesktopA11yDriver({
+      backend: new AgentDesktopCliBackend({ exec: noScreenExec.exec, platform: "darwin" })
+    });
+    const shotError = await expectOmniError(driver2.screenshot(target), "permission_denied");
+    expect(shotError.sideEffectDelivered).toBe("no");
+    expect(shotError.hint).toContain("Screen Recording");
+  });
+
+  it("captures screenshots without --format and parses the JSON envelope data", async () => {
+    const { driver, calls } = setup();
     const target = parseTarget("desktop:app/Notes");
     const shot = await driver.screenshot(target, { format: "png" });
     expect(shot).toEqual({
@@ -452,129 +653,408 @@ describe("ExternalDesktopCliBackend via DesktopA11yDriver", () => {
       width: 800,
       height: 600
     });
+    expect(calls.at(-1)?.args).toEqual(["screenshot", "--app", "Notes"]);
     await expectOmniError(driver.screenshot(target, { format: "gif" as never }), "invalid_argument");
   });
 
-  it("reports stale_ref for unknown or missing snapshot refs", async () => {
-    const sim = createAgentDesktopSimulator();
-    const { exec } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
+  it("reports stale_ref for unknown refs and supports waits by polling snapshots", async () => {
+    const { driver } = setup();
     const target = parseTarget("desktop:app/Notes");
     const noSnapshot = await expectOmniError(driver.act(target, { kind: "click", ref: "@e1" }), "stale_ref");
     expect(noSnapshot.retryable).toBe(true);
     expect(noSnapshot.sideEffectDelivered).toBe("no");
-    expect(noSnapshot.hint).toBeTruthy();
+    expect(noSnapshot.hint).toContain("@eN");
 
-    await driver.snapshot(target);
-    const stale = await expectOmniError(driver.act(target, { kind: "click", ref: "@e99" }), "stale_ref");
-    expect(stale.sideEffectDelivered).toBe("no");
-    expect(stale.retryable).toBe(true);
-    expect(stale.hint).toContain("@eN");
-
+    const snap = await driver.snapshot(target);
+    await expectOmniError(driver.act(target, { kind: "click", ref: "@e99" }), "stale_ref");
     await expectOmniError(driver.act(target, { kind: "click" }), "invalid_argument");
     await expectOmniError(driver.act(target, { kind: "fill", ref: "@e1" }), "invalid_argument");
     await expectOmniError(driver.act(target, { kind: "navigate", url: "https://example.com" }), "unsupported_capability");
-  });
 
-  it("maps missing accessibility/screen-recording permissions to permission_denied with OS hints", async () => {
-    const noAccess = makeExec((command, args, options) => {
-      if (command === "agent-desktop" && args[0] === "--version") return { stdout: "1.0.0", stderr: "", exitCode: 0 };
-      if (command === "agent-desktop" && args[0] === "capabilities") {
-        return jsonOk({ permissions: { accessibility: false, screenRecording: true } });
-      }
-      return undefined;
-    });
-    const driver = new DesktopA11yDriver({ exec: noAccess.exec, platform: "darwin" });
-    const target = parseTarget("desktop:app/Notes");
-    const error = await expectOmniError(driver.snapshot(target), "permission_denied");
-    expect(error.sideEffectDelivered).toBe("no");
-    expect(error.retryable).toBe(false);
-    expect(error.hint).toContain("System Settings");
-    expect(error.hint).toContain("Accessibility");
-    expect(noAccess.calls.some((call) => call.args.includes("get-app-state") && !call.args.includes("--json"))).toBe(
-      false
-    );
-    expect(noAccess.calls.some((call) => call.args[0] === "get-app-state")).toBe(false);
-
-    const noScreen = makeExec((command, args) => {
-      if (command === "agent-desktop" && args[0] === "--version") return { stdout: "1.0.0", stderr: "", exitCode: 0 };
-      if (command === "agent-desktop" && args[0] === "capabilities") {
-        return jsonOk({ permissions: { accessibility: true, screenRecording: false } });
-      }
-      return undefined;
-    });
-    const driver2 = new DesktopA11yDriver({ exec: noScreen.exec, platform: "darwin" });
-    const shotError = await expectOmniError(driver2.screenshot(target), "permission_denied");
-    expect(shotError.sideEffectDelivered).toBe("no");
-    expect(shotError.hint).toContain("Screen Recording");
+    const textWait = await driver.wait(target, { text: "Saved", timeoutMs: 100, pollIntervalMs: 5 });
+    expect(textWait.satisfied).toBe(true);
+    expect(textWait.matched?.text).toBe("Saved");
+    const enabledWait = await driver.wait(target, { enabled: "@e2", timeoutMs: 100, pollIntervalMs: 5 });
+    expect(enabledWait.matched?.enabledRef).toBe("@e2");
+    await expect(
+      driver.wait(target, { enabled: "@e3", timeoutMs: 20, pollIntervalMs: 5 })
+    ).rejects.toMatchObject({ code: "wait_timeout" });
+    expect(snap.refs["@e1"]).toBeDefined();
   });
 });
 
+// ---------------------------------------------------------------------------
+// Strict open-computer-use v1.1.7 stdio MCP contract simulator
+// ---------------------------------------------------------------------------
 
-describe("official upstream engine availability", () => {
-  it("wraps open-computer-use (ocu) when it is the detected upstream CLI", async () => {
-    const { exec, calls } = makeExec((command, args) => {
-      if (command === "ocu" && args[0] === "--version") {
-        return { stdout: "open-computer-use 0.4.0", stderr: "", exitCode: 0 };
+const OCU_TOOL_SCHEMAS: Record<string, { required: string[]; allowed: Set<string> }> = {
+  list_apps: { required: [], allowed: new Set() },
+  list_windows: { required: ["app"], allowed: new Set(["app"]) },
+  get_app_state: {
+    required: ["app"],
+    allowed: new Set([
+      "app",
+      "window_id",
+      "include_ax",
+      "include_screenshot",
+      "text_limit",
+      "max_tree_nodes",
+      "max_tree_depth",
+      "window_placement"
+    ])
+  },
+  click: {
+    required: ["app"],
+    allowed: new Set(["app", "element_index", "x", "y", "click_count", "mouse_button", "click_method"])
+  },
+  perform_secondary_action: {
+    required: ["app", "element_index", "action"],
+    allowed: new Set(["app", "element_index", "action"])
+  },
+  scroll: {
+    required: ["app", "direction"],
+    allowed: new Set(["app", "direction", "element_index", "x", "y", "pages", "scroll_mode"])
+  },
+  drag: {
+    required: ["app", "from_x", "from_y", "to_x", "to_y"],
+    allowed: new Set(["app", "from_x", "from_y", "to_x", "to_y"])
+  },
+  type_text: {
+    required: ["app", "text"],
+    allowed: new Set(["app", "text", "key_method"])
+  },
+  press_key: {
+    required: ["app", "key"],
+    allowed: new Set(["app", "key", "key_method"])
+  },
+  set_value: {
+    required: ["app", "element_index", "value"],
+    allowed: new Set(["app", "element_index", "value"])
+  }
+};
+
+function assertOcuToolContract(name: string, args: Record<string, unknown>): void {
+  const schema = OCU_TOOL_SCHEMAS[name];
+  expect(schema, `unknown open-computer-use MCP tool ${name}`).toBeDefined();
+  if (schema === undefined) return;
+  for (const key of Object.keys(args)) {
+    expect(schema.allowed.has(key), `unexpected argument ${key} for ${name}`).toBe(true);
+  }
+  for (const key of schema.required) {
+    expect(args[key], `${name} requires ${key}`).not.toBeUndefined();
+  }
+  if (args.app !== undefined) expect(typeof args.app).toBe("string");
+  if (args.element_index !== undefined) expect(typeof args.element_index).toBe("string");
+  if (args.include_ax !== undefined) expect(typeof args.include_ax).toBe("boolean");
+  if (args.include_screenshot !== undefined) expect(typeof args.include_screenshot).toBe("boolean");
+  if (args.window_id !== undefined) expect(typeof args.window_id).toBe("number");
+}
+
+const OCU_SNAPSHOT_TEXT = [
+  "App=com.apple.TextEdit (pid 123)",
+  'Window: "Untitled", App: TextEdit.',
+  "0 window Untitled Frame: {x: 0, y: 0, width: 800, height: 600}",
+  "\t1 button Save Secondary Actions: Show Menu Frame: {x: 10, y: 20, width: 80, height: 30}",
+  '\t2 textfield Body Value: hello Frame: {x: 10, y: 100, width: 300, height: 40}',
+  "\t3 button Continue (disabled) Frame: {x: 10, y: 200, width: 100, height: 30}"
+].join("\n");
+
+function ocuText(text: string): OpenComputerUseMcpToolResult {
+  return { content: [{ type: "text", text }] };
+}
+
+function makeStrictOcuCaller(
+  handler: (name: string, args: Record<string, unknown>) => OpenComputerUseMcpToolResult | unknown
+): { caller: OpenComputerUseMcpCaller; calls: Array<{ name: string; args: Record<string, unknown> }> } {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const caller: OpenComputerUseMcpCaller = async (name, args = {}) => {
+    calls.push({ name, args });
+    assertOcuToolContract(name, args);
+    const out = handler(name, args);
+    if (typeof out === "object" && out !== null && ("content" in out || "isError" in out)) {
+      return out as OpenComputerUseMcpToolResult;
+    }
+    return ocuText(JSON.stringify(out ?? {}));
+  };
+  return { caller, calls };
+}
+
+function ocuStandardCaller(
+  extra?: (name: string, args: Record<string, unknown>) => OpenComputerUseMcpToolResult | unknown
+) {
+  return makeStrictOcuCaller((name, args) => {
+    const custom = extra?.(name, args);
+    if (custom !== undefined) return custom;
+    if (name === "list_apps") {
+      return ocuText("TextEdit — com.apple.TextEdit [frontmost, running]");
+    }
+    if (name === "list_windows") {
+      return ocuText(
+        JSON.stringify({
+          windows: [
+            { window_id: 4127, title: "Untitled", focused: true, bounds: { x: 0, y: 0, width: 800, height: 600 } }
+          ]
+        })
+      );
+    }
+    if (name === "get_app_state") {
+      if (args.include_screenshot === true) {
+        return {
+          content: [
+            { type: "text", text: OCU_SNAPSHOT_TEXT },
+            { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }
+          ]
+        };
       }
-      if (command !== "ocu") return undefined;
-      if (args[0] === "capabilities") {
-        return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
-      }
-      if (args[0] === "list-apps") {
-        return jsonOk([{ name: "Finder", pid: 5, active: true, windows: [{ id: "9", title: "Home" }] }]);
-      }
-      if (args[0] === "get-app-state") {
-        return jsonOk([
-          {
-            role: "AXWindow",
-            name: "Home",
-            index: 0,
-            children: [{ role: "AXButton", name: "Open", index: 1 }]
-          }
-        ]);
-      }
-      if (args[0] === "click") return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Clicked via ocu." });
-      if (args[0] === "right-click") return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Right-clicked via ocu." });
-      if (args[0] === "screenshot") {
-        return jsonOk({
-          ok: true,
-          screenshot: { data: TINY_PNG_BASE64, width: 640, height: 480, mimeType: "image/png" }
-        });
-      }
-      return undefined;
-    });
-    const driver = new DesktopA11yDriver({ exec, platform: "darwin" });
+      return ocuText(OCU_SNAPSHOT_TEXT);
+    }
+    return ocuText("ok");
+  });
+}
+
+describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract", () => {
+  it("reports capabilities and permissions with an injected MCP caller", async () => {
+    const { caller } = ocuStandardCaller();
+    const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    const driver = new DesktopA11yDriver({ backend });
     const caps = await driver.capabilities();
-    expect(caps.installed).toBe(true);
     expect(caps.backend).toBe("open-computer-use");
-    expect(caps.platform).toBe("darwin");
+    expect(caps.installed).toBe(true);
     expect(caps.permissions).toEqual({ accessibility: true, screenRecording: true });
-
-    const targets = await driver.targets();
-    expect(targets.map((target) => target.target)).toEqual(["desktop:app/Finder", "desktop:window/9"]);
-
-    const target = parseTarget("desktop:app/Finder");
-    const snap = await driver.snapshot(target);
-    expect(snap.text).toContain('Button "Open" [ref=@e1]');
-    const clicked = await driver.act(target, { kind: "click", ref: "@e1" });
-    expect(clicked.sideEffectDelivered).toBe("yes");
-    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
-    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
-    expect(calls.at(-1)).toMatchObject({
-      command: "ocu",
-      args: ["right-click", "--app", "Finder", "--element-index", "1", "--json"]
-    });
-    const shot = await driver.screenshot(target);
-    expect(shot.data).toBe(TINY_PNG_BASE64);
-    expect(shot.width).toBe(640);
-    expect(shot.height).toBe(480);
-
-    const ocuCalls = calls.filter((call) => call.command === "ocu");
-    expect(ocuCalls.some((call) => call.args[0] === "click" && call.args.at(-1) === "--json")).toBe(true);
-    expect(ocuCalls.filter((call) => call.args[0] !== "--version").every((call) => call.args.at(-1) === "--json")).toBe(true);
+    expect(caps.notes).toContain("open-computer-use");
   });
 
+  it("lists apps via list_apps and windows via list_windows on macOS/Windows", async () => {
+    const { caller, calls } = ocuStandardCaller();
+    const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    const driver = new DesktopA11yDriver({ backend });
+    const targets = await driver.targets();
+    expect(targets.map((item) => item.target)).toEqual([
+      "desktop:app/TextEdit",
+      "desktop:window/4127"
+    ]);
+    expect(targets[0]).toMatchObject({ surface: "desktop", title: "TextEdit", active: true });
+    expect(targets[1]).toMatchObject({
+      surface: "desktop",
+      title: "Untitled",
+      active: true,
+      meta: { kind: "window", app: "TextEdit", backend: "open-computer-use" }
+    });
+    expect(calls).toEqual([
+      { name: "list_apps", args: {} },
+      { name: "list_windows", args: { app: "TextEdit" } }
+    ]);
+  });
+
+  it("snapshots through get_app_state with include_ax true and include_screenshot false", async () => {
+    const { caller, calls } = ocuStandardCaller();
+    const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    const driver = new DesktopA11yDriver({ backend });
+    const target = parseTarget("desktop:app/TextEdit");
+    const snap = await driver.snapshot(target);
+
+    expect(snap.text).toContain('button "Save" [ref=@e1]');
+    expect(snap.text).toContain('textfield "Body" value="hello" [ref=@e2]');
+    expect(snap.text).toContain('button "Continue" [disabled] [ref=@e3]');
+    expect(snap.refs["@e1"]).toEqual({ role: "button", name: "Save", key: "1" });
+    expect(snap.refs["@e2"]?.key).toBe("2");
+    expect(calls[0]).toEqual({
+      name: "get_app_state",
+      args: { app: "TextEdit", include_ax: true, include_screenshot: false }
+    });
+  });
+
+  it("resolves window targets by calling list_windows and passes numeric window_id", async () => {
+    const { caller, calls } = ocuStandardCaller();
+    const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    const driver = new DesktopA11yDriver({ backend });
+    await driver.targets();
+    const snap = await driver.snapshot(parseTarget("desktop:window/4127"));
+    expect(snap.refs["@e1"]?.key).toBe("1");
+    expect(calls.at(-1)).toEqual({
+      name: "get_app_state",
+      args: {
+        app: "TextEdit",
+        window_id: 4127,
+        include_ax: true,
+        include_screenshot: false
+      }
+    });
+  });
+
+  it("maps every action to the native 9-tool MCP surface", async () => {
+    const { caller, calls } = ocuStandardCaller();
+    const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    const driver = new DesktopA11yDriver({ backend });
+    const target = parseTarget("desktop:app/TextEdit");
+    await driver.snapshot(target);
+
+    const click = await driver.act(target, { kind: "click", ref: "@e1" });
+    expect(click).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)).toEqual({
+      name: "click",
+      args: { app: "TextEdit", element_index: "1" }
+    });
+
+    const rightClick = await driver.act(target, { kind: "right-click", ref: "@e1" });
+    expect(rightClick.kind).toBe("right-click");
+    expect(calls.at(-1)).toEqual({
+      name: "perform_secondary_action",
+      args: { app: "TextEdit", element_index: "1", action: "Show Menu" }
+    });
+
+    const typed = await driver.act(target, { kind: "type", ref: "@e2", text: "hello world" });
+    expect(typed.sideEffectDelivered).toBe("yes");
+    expect(calls.at(-1)).toEqual({
+      name: "type_text",
+      args: { app: "TextEdit", text: "hello world" }
+    });
+
+    const filled = await driver.act(target, { kind: "fill", ref: "@e2", text: "replaced" });
+    expect(filled.sideEffectDelivered).toBe("yes");
+    expect(calls.at(-1)).toEqual({
+      name: "set_value",
+      args: { app: "TextEdit", element_index: "2", value: "replaced" }
+    });
+
+    await driver.act(target, { kind: "press", key: "Return" });
+    expect(calls.at(-1)).toEqual({
+      name: "press_key",
+      args: { app: "TextEdit", key: "Return" }
+    });
+
+    await driver.act(target, { kind: "scroll", ref: "@e1", direction: "down", amount: 300 });
+    expect(calls.at(-1)).toEqual({
+      name: "scroll",
+      args: { app: "TextEdit", element_index: "1", direction: "down", pages: 1 }
+    });
+
+    await expect(driver.act(target, { kind: "click", ref: "@e99" })).rejects.toMatchObject({ code: "stale_ref" });
+    await expect(driver.act(target, { kind: "hover", ref: "@e1" })).rejects.toMatchObject({
+      code: "unsupported_capability"
+    });
+  });
+
+  it("captures screenshots with include_ax false and include_screenshot true", async () => {
+    const { caller, calls } = ocuStandardCaller();
+    const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    const driver = new DesktopA11yDriver({ backend });
+    const target = parseTarget("desktop:app/TextEdit");
+    const shot = await driver.screenshot(target, { format: "png" });
+    expect(shot).toEqual({
+      data: TINY_PNG_BASE64,
+      mimeType: "image/png",
+      format: "png",
+      width: 1,
+      height: 1
+    });
+    expect(calls.at(-1)).toEqual({
+      name: "get_app_state",
+      args: { app: "TextEdit", include_ax: false, include_screenshot: true }
+    });
+  });
+
+  it("maps MCP tool errors and challenge responses to OmniError", async () => {
+    const cases: Array<[string, string]> = [
+      ["permission denied by tcc", "permission_denied"],
+      ["No app state is available for TextEdit. Run get_app_state before action tools.", "stale_ref"],
+      ["unknown element_index \"9\"", "stale_ref"],
+      ["app not found", "not_found"],
+      ["unsupported tool", "unsupported_capability"],
+      ["Invalid argument: app is required", "invalid_argument"]
+    ];
+    for (const [text, code] of cases) {
+      const { caller } = makeStrictOcuCaller((name) => {
+        if (name === "get_app_state") {
+          return { content: [{ type: "text", text }], isError: true };
+        }
+        return ocuText("{}");
+      });
+      const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+      const driver = new DesktopA11yDriver({ backend });
+      await expectOmniError(
+        driver.snapshot(parseTarget("desktop:app/TextEdit")),
+        code as never
+      );
+    }
+
+    const { caller } = makeStrictOcuCaller((name) => {
+      if (name === "get_app_state") {
+        return ocuText('App=TextEdit\nWindow: "x", App: TextEdit.\n0 view button "Verify you are human"');
+      }
+      return ocuText("ok");
+    });
+    const challengeDriver = new DesktopA11yDriver({
+      backend: new OpenComputerUseMcpBackend({ caller, platform: "darwin" })
+    });
+    await expect(
+      challengeDriver.snapshot(parseTarget("desktop:app/TextEdit"))
+    ).rejects.toMatchObject({ code: "challenge_detected", sideEffectDelivered: "no" });
+  });
+
+  it("close() clears cached state and is safe with an injected caller", async () => {
+    const { caller } = ocuStandardCaller();
+    const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    await backend.targets();
+    await backend.close();
+    await expect(backend.close()).resolves.toBeUndefined();
+  });
+
+  it("parses Linux/macOS multi-word OCU roles, values, disabled flags and brace/eq frames", async () => {
+    const LINUX_SNAPSHOT = [
+      "App=TextEdit (pid 123)",
+      'Window: "Untitled", App: TextEdit.',
+      "\t0 frame Main Frame: {x: 0, y: 0, width: 800, height: 600}",
+      "\t\t1 push button Save Secondary Actions: click, press Frame: {x: 10, y: 40, width: 80, height: 24}",
+      "\t\t2 check box Wrap (checked) Frame: {x: 10, y: 80, width: 24, height: 24}",
+      "\t\t3 entry Search Value: hello Frame: {x: 10, y: 120, width: 200, height: 24}",
+      "\t\t4 push button DisabledOne (disabled) Frame: {x: 10, y: 160, width: 80, height: 24}"
+    ].join("\n");
+    const MAC_SNAPSHOT = [
+      "App=com.apple.TextEdit (pid 7)",
+      'Window: "Note", App: TextEdit.',
+      "0 text field Note Value: hi Frame: x=0, y=0, w=200, h=40"
+    ].join("\n");
+    const { caller, calls } = makeStrictOcuCaller((name, args) => {
+      if (name === "list_apps") return ocuText("TextEdit — com.apple.TextEdit [frontmost, running]");
+      if (name === "list_windows") {
+        return ocuText(JSON.stringify({ windows: [{ window_id: 4127, title: "Note", focused: true }] }));
+      }
+      if (name !== "get_app_state") return ocuText("ok");
+      return ocuText(args.window_id === undefined ? LINUX_SNAPSHOT : MAC_SNAPSHOT);
+    });
+    const backend = new OpenComputerUseMcpBackend({ mcpToolCaller: caller, platform: "linux" });
+    const driver = new DesktopA11yDriver({ backend });
+    const snap = await driver.snapshot(parseTarget("desktop:app/TextEdit"));
+    expect(snap.text).toContain('- frame "Main"');
+    expect(snap.text).toContain('- push button "Save" [ref=@e1]');
+    expect(snap.text).toContain('- check box "Wrap" [ref=@e2]');
+    expect(snap.text).toContain('- entry "Search" value="hello" [ref=@e3]');
+    expect(snap.text).toContain('- push button "DisabledOne" [disabled] [ref=@e4]');
+    expect(snap.refs["@e1"]?.key).toBe("1");
+
+    await driver.act(parseTarget("desktop:app/TextEdit"), { kind: "click", ref: "@e1" });
+    expect(calls.at(-1)).toEqual({
+      name: "click",
+      args: { app: "TextEdit", element_index: "1" }
+    });
+
+    const macBackend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
+    const macDriver = new DesktopA11yDriver({ backend: macBackend });
+    await macDriver.targets();
+    const macSnap = await macDriver.snapshot(parseTarget("desktop:window/4127"));
+    expect(macSnap.text).toContain('- text field "Note" value="hi" [ref=@e1]');
+  });
+
+  it("keeps legacy open-computer-use CLI hints out of install guidance", () => {
+    const guidance = DESKTOP_INSTALL_HINTS.join(" ");
+    expect(guidance).toContain("npm i -g open-computer-use");
+    expect(guidance).toContain("open-computer-use mcp");
+    expect(guidance).not.toContain("pip install");
+  });
+});
+
+describe("desktop engine availability errors", () => {
   it("reports installed:false with install guidance and rejects verbs when no engine is installed", async () => {
     const { exec } = makeExec(() => undefined);
     const driver = new DesktopA11yDriver({ exec, platform: "linux" });
@@ -593,7 +1073,8 @@ describe("official upstream engine availability", () => {
     const guidance = (caps.installHints ?? []).join(" ");
     expect(guidance).toContain("agent-desktop");
     expect(guidance).toContain("orca computer");
-    expect(guidance).toContain("open-computer-use");
+    expect(guidance).toContain("npm i -g open-computer-use");
+    expect(guidance).not.toContain("pip install");
     expect(caps.notes).toContain("Install an official desktop engine");
 
     const info = await driver.backendInfo();
@@ -617,82 +1098,15 @@ describe("official upstream engine availability", () => {
       );
     }
   });
-
-  it("maps upstream background_unavailable and permission_denied responses to OmniError", async () => {
-    let sawForeground = false;
-    const tree = [
-      {
-        role: "AXApplication",
-        name: "Notes",
-        index: 0,
-        children: [{ role: "AXButton", name: "Save", index: 1 }]
-      }
-    ];
-    const { exec } = makeExec((command, args) => {
-      if (command === "agent-desktop" && args[0] === "--version") {
-        return { stdout: "1.0.0", stderr: "", exitCode: 0 };
-      }
-      if (command !== "agent-desktop") return undefined;
-      if (args[0] === "capabilities") {
-        return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
-      }
-      if (args[0] === "get-app-state") return jsonOk({ elements: tree });
-      if (args[0] === "click") {
-        if (!args.includes("--restore-window")) {
-          return jsonOk({
-            ok: false,
-            error: {
-              code: "background_unavailable",
-              message: "Cannot click in the background.",
-              retryable: true,
-              sideEffectDelivered: "no"
-            }
-          });
-        }
-        sawForeground = true;
-        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "Clicked in foreground." });
-      }
-      return undefined;
-    });
-    const driver = new DesktopA11yDriver({ exec, platform: "darwin" });
-    const target = parseTarget("desktop:app/Notes");
-    await driver.snapshot(target);
-
-    const backgroundError = await expectOmniError(
-      driver.act(target, { kind: "click", ref: "@e1" }),
-      "background_unavailable"
-    );
-    expect(backgroundError.sideEffectDelivered).toBe("no");
-    expect(backgroundError.hint).toBe("Pass foreground:true only with explicit user approval.");
-
-    const foreground = await driver.act(target, { kind: "click", ref: "@e1", foreground: true });
-    expect(foreground.sideEffectDelivered).toBe("yes");
-    expect(sawForeground).toBe(true);
-
-    const denied = makeExec((command, args) => {
-      if (command === "agent-desktop" && args[0] === "--version") {
-        return { stdout: "1.0.0", stderr: "", exitCode: 0 };
-      }
-      if (command === "agent-desktop" && args[0] === "capabilities") {
-        return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
-      }
-      if (command === "agent-desktop" && args[0] === "get-app-state") {
-        return { stdout: "", stderr: "permission denied: accessibility is not granted", exitCode: 1 };
-      }
-      return undefined;
-    });
-    const deniedDriver = new DesktopA11yDriver({ exec: denied.exec, platform: "darwin" });
-    const permissionError = await expectOmniError(deniedDriver.snapshot(target), "permission_denied");
-    expect(permissionError.sideEffectDelivered).toBe("no");
-    expect(permissionError.hint).toContain("System Settings");
-  });
 });
 
 describe("DesktopA11yDriver target validation", () => {
   it("rejects non-desktop targets and formats targets canonically", async () => {
     const sim = createAgentDesktopSimulator();
     const { exec } = makeExec(sim.handler);
-    const driver = new DesktopA11yDriver({ exec, platform: "linux" });
+    const driver = new DesktopA11yDriver({
+      backend: new AgentDesktopCliBackend({ exec, platform: "linux" })
+    });
     const browser = parseTarget("browser:chrome:1");
     await expectOmniError(driver.snapshot(browser), "invalid_argument");
     await expectOmniError(driver.act(browser, { kind: "click", ref: "@e1" }), "invalid_argument");
@@ -700,7 +1114,6 @@ describe("DesktopA11yDriver target validation", () => {
     expect(formatTarget(parseTarget("desktop:window/101"))).toBe("desktop:window/101");
   });
 });
-
 
 describe("orca computer real CLI compatibility", () => {
   const ORCA_TREE_TEXT = [
@@ -856,5 +1269,18 @@ describe("orca computer real CLI compatibility", () => {
     const opened = await driver.act(target, { kind: "open" });
     expect(opened.sideEffectDelivered).toBe("yes");
     expect(calls.at(-1)?.args).toEqual(["computer", "launch-app", "chrome", "--json"]);
+  });
+
+  it("keeps orca right-click --mouse-button right --no-screenshot --json intact", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
+    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "click", "--app", "chrome", "--element-index", "42",
+      "--mouse-button", "right", "--no-screenshot", "--json"
+    ]);
   });
 });

@@ -11,38 +11,102 @@ import {
 const TINY_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-const DEVICES = [
-  { platform: "ios", udid: "SIM-1", name: "iPhone 15", kind: "sim", state: "Booted" },
-  { platform: "ios", udid: "DEV-1", name: "My iPhone", kind: "device", state: "device" },
-  { platform: "android", serial: "emulator-5554", name: "Pixel", state: "device" },
-  { platform: "ios", udid: "SIM-2", type: "iOS Simulator", state: "Booted" }
-];
-
-const SCREEN = {
-  nodes: [
-    {
-      role: "Application",
-      name: "Shop",
-      children: [
-        { role: "button", name: "Login", clickable: true, bounds: { x: 20, y: 40, width: 100, height: 40 } },
-        { role: "textbox", name: "Email", clickable: true, bounds: "[10,100][310,150]" },
-        { role: "button", name: "Submit", clickable: true, enabled: false, bounds: "[0,200][100,240]" }
-      ]
-    }
+const DEVICES = {
+  devices: [
+    { id: "SIM-1", name: "iPhone 15", platform: "ios", type: "simulator", version: "17.0", state: "online" },
+    { id: "DEV-1", name: "My iPhone", platform: "ios", type: "real", version: "17.0", state: "online" },
+    { id: "PIXEL-1", name: "Pixel", platform: "android", type: "emulator", version: "14", state: "online" },
+    { id: "SIM-2", name: "iPhone SE", platform: "ios", type: "simulator", version: "17.0", state: "online" }
   ]
 };
+
+const ELEMENTS_TEXT = [
+  "One element per line: @ref Type text= label= name= value= id= at=x,y size=WxH [focused] [selected] [checked] [disabled]",
+  '@e5 Button label="Login" at=20,40 size=100,40',
+  '@e6 TextField label="Email" value="dev@example.com" id="email" at=10,100 size=300,50 focused',
+  '@e7 Button label="Submit" at=0,200 size=100,40 disabled'
+].join("\n");
+
+const COORDINATE_ONLY_TEXT = [
+  "One element per line: @ref Type text= label= name= value= id= at=x,y size=WxH [focused] [selected] [checked] [disabled]",
+  'Button label="Coordinate only" at=100,200 size=40x20'
+].join("\n");
 
 interface Call {
   name: string;
   args: Record<string, unknown>;
 }
 
-function makeCaller(handler: (name: string, args: Record<string, unknown>) => unknown): {
-  caller: MobileMcpCaller;
-  calls: Call[];
-} {
+const MOBILE_MCP_V1023_SCHEMAS: Record<string, { required: string[]; allowed: Set<string> }> = {
+  mobile_list_available_devices: { required: [], allowed: new Set() },
+  mobile_list_elements_on_screen: {
+    required: ["device"],
+    allowed: new Set(["device", "format"])
+  },
+  mobile_click_on_screen_at_coordinates: {
+    required: ["device"],
+    allowed: new Set(["device", "x", "y", "ref"])
+  },
+  mobile_swipe_on_screen: {
+    required: ["device", "direction"],
+    allowed: new Set(["device", "direction", "x", "y", "distance"])
+  },
+  mobile_type_keys: {
+    required: ["device", "text"],
+    allowed: new Set(["device", "text", "submit"])
+  },
+  mobile_fill_text: {
+    required: ["device", "text"],
+    allowed: new Set(["device", "text"])
+  },
+  mobile_press_button: {
+    required: ["device", "button"],
+    allowed: new Set(["device", "button"])
+  },
+  mobile_open_url: {
+    required: ["device", "url"],
+    allowed: new Set(["device", "url"])
+  },
+  mobile_launch_app: {
+    required: ["device", "packageName"],
+    allowed: new Set(["device", "packageName", "locale", "arguments", "environment"])
+  },
+  mobile_take_screenshot: {
+    required: ["device"],
+    allowed: new Set(["device", "maxSize", "scale", "clip"])
+  }
+};
+
+function assertMobileMcpContract(name: string, args: Record<string, unknown>): void {
+  const schema = MOBILE_MCP_V1023_SCHEMAS[name];
+  expect(schema, `unknown @mobilenext/mobile-mcp tool ${name}`).toBeDefined();
+  if (schema === undefined) return;
+  for (const key of Object.keys(args)) {
+    expect(schema.allowed.has(key), `unexpected argument ${key} for ${name}`).toBe(true);
+  }
+  for (const key of schema.required) {
+    expect(args[key], `${name} requires ${key}`).not.toBeUndefined();
+  }
+  expect(args).not.toHaveProperty("deviceId");
+  if (args.device !== undefined) expect(typeof args.device).toBe("string");
+  if (name === "mobile_click_on_screen_at_coordinates") {
+    const hasRef = typeof args.ref === "string";
+    const hasCoord = typeof args.x === "number" && typeof args.y === "number";
+    expect(hasRef || hasCoord).toBe(true);
+    if (hasRef) expect(args.ref).toMatch(/^@\S+$/);
+  }
+  if (name === "mobile_swipe_on_screen") {
+    expect(["up", "down", "left", "right"]).toContain(args.direction);
+    if (args.distance !== undefined) expect(typeof args.distance).toBe("number");
+  }
+}
+
+function makeCaller(
+  handler: (name: string, args: Record<string, unknown>) => unknown
+): { caller: MobileMcpCaller; calls: Call[] } {
   const calls: Call[] = [];
   const caller: MobileMcpCaller = async (name, args = {}) => {
+    assertMobileMcpContract(name, args);
     calls.push({ name, args });
     const out = handler(name, args);
     if (typeof out === "object" && out !== null && ("content" in out || "isError" in out)) {
@@ -58,20 +122,24 @@ function standardCaller(extra?: (name: string, args: Record<string, unknown>) =>
     const custom = extra?.(name, args);
     if (custom !== undefined) return custom;
     if (name === "mobile_list_available_devices") return DEVICES;
-    if (name === "mobile_get_accessibility_snapshot") return SCREEN;
+    if (name === "mobile_list_elements_on_screen") {
+      return { content: [{ type: "text", text: ELEMENTS_TEXT }] };
+    }
     if (name === "mobile_take_screenshot") {
       return { content: [{ type: "image", data: TINY_PNG, mimeType: "image/png" }] };
     }
-    return { ok: true };
+    return { content: [{ type: "text", text: "ok" }] };
   });
 }
 
-const SIM_TARGET = parseTarget("ios:sim/SIM-1");
-const DEVICE_TARGET = parseTarget("ios:device/DEV-1");
+const SIM_DEVICE = "SIM-1";
+const REAL_DEVICE = "DEV-1";
+const SIM_TARGET = parseTarget(`ios:sim/${SIM_DEVICE}`);
+const DEVICE_TARGET = parseTarget(`ios:device/${REAL_DEVICE}`);
 
-describe("IosDriver: thin @mobilenext/mobile-mcp wrapper", () => {
+describe("IosDriver: thin @mobilenext/mobile-mcp v1.0.23 wrapper", () => {
   it("reports capabilities and lists iOS simulators and physical devices only", async () => {
-    const { caller } = standardCaller();
+    const { caller, calls } = standardCaller();
     const driver = createIosDriver({ caller });
     expect(driver).toBeInstanceOf(IosDriver);
     const caps = await driver.capabilities();
@@ -86,66 +154,49 @@ describe("IosDriver: thin @mobilenext/mobile-mcp wrapper", () => {
       permissions: { installed: true }
     });
     expect(caps.notes).toContain("@mobilenext/mobile-mcp");
+
     const targets = await driver.targets();
-    expect(targets.map((item) => item.target)).toEqual(["ios:sim/SIM-1", "ios:device/DEV-1", "ios:sim/SIM-2"]);
-    expect(targets[0]).toMatchObject({ surface: "ios", title: "iPhone 15", active: true });
-    expect(targets[1]).toMatchObject({ surface: "ios", title: "My iPhone", active: false });
-    expect(targets[0]?.meta).toMatchObject({ deviceId: "SIM-1", upstream: "@mobilenext/mobile-mcp" });
+    expect(targets.map((item) => item.target)).toEqual([
+      "ios:sim/SIM-1",
+      "ios:device/DEV-1",
+      "ios:sim/SIM-2"
+    ]);
+    expect(targets[0]).toMatchObject({
+      surface: "ios",
+      title: "iPhone 15",
+      active: true,
+      meta: { deviceId: "SIM-1", upstream: "@mobilenext/mobile-mcp" }
+    });
+    expect(targets[1]).toMatchObject({ surface: "ios", title: "My iPhone", active: true });
+    expect(calls[0]).toEqual({ name: "mobile_list_available_devices", args: {} });
   });
 
-  it("snapshots iOS devices with @eN refs, incremental treeDiff, query and line-format support", async () => {
+  it("snapshots via mobile_list_elements_on_screen preserving upstream refs and legacy line inputs", async () => {
     const { caller, calls } = standardCaller();
     const driver = new IosDriver({ caller });
     const first = await driver.snapshot(SIM_TARGET, {});
-    expect(first.text).toContain('- Application "Shop"');
-    expect(first.text).toContain('- button "Login" [ref=@e1]');
-    expect(first.refs["@e1"]).toMatchObject({ role: "button", name: "Login" });
-    expect(first.nodeCount).toBe(4);
-    expect(calls[0]).toEqual({ name: "mobile_get_accessibility_snapshot", args: { deviceId: "SIM-1" } });
+    expect(first.text).toContain('- Button "Login" [ref=@e1]');
+    expect(first.text).toContain('- TextField "Email" value="dev@example.com" [focused] [ref=@e2]');
+    expect(first.text).toContain('- Button "Submit" [disabled] [ref=@e3]');
+    expect(first.refs["@e1"]).toEqual({ role: "Button", name: "Login", key: "@e5" });
+    expect(first.refs["@e2"]?.key).toBe("@e6");
+    expect(first.refs["@e3"]?.key).toBe("@e7");
+    expect(first.nodeCount).toBe(3);
+    expect(calls[0]).toEqual({
+      name: "mobile_list_elements_on_screen",
+      args: { device: SIM_DEVICE }
+    });
+    expect(calls.some((call) => call.name === "mobile_get_accessibility_snapshot")).toBe(false);
 
     const query = await driver.snapshot(SIM_TARGET, { query: "email", fullTree: true });
-    expect(query.text).toContain('textbox "Email"');
+    expect(query.text).toContain('TextField "Email"');
     expect(query.text).not.toContain("Login");
 
-    const changedCaller = makeCaller((name) => {
-      if (name === "mobile_get_accessibility_snapshot") {
-        return {
-          nodes: [
-            {
-              role: "Application",
-              name: "Shop",
-              children: [{ role: "button", name: "Login now", clickable: true, bounds: "[20,40][120,80]" }]
-            }
-          ]
-        };
-      }
-      return {};
-    });
-    const changedDriver = new IosDriver({ caller: changedCaller.caller });
-    const baseline = await changedDriver.snapshot(SIM_TARGET, {});
-    const deltaCaller = makeCaller((name) => {
-      if (name === "mobile_get_accessibility_snapshot") {
-        return {
-          nodes: [
-            {
-              role: "Application",
-              name: "Shop",
-              children: [{ role: "button", name: "Login later", clickable: true, bounds: "[20,40][120,80]" }]
-            }
-          ]
-        };
-      }
-      return {};
-    });
-    const deltaDriver = new IosDriver({ caller: deltaCaller.caller });
-    const delta = await deltaDriver.snapshot(SIM_TARGET, { previous: baseline.state });
-    expect(delta.treeDiff).toBe(true);
-    expect(delta.text).toContain("~");
-    expect(delta.text).toContain("Login later");
-
     const lineCaller = makeCaller((name) => {
-      if (name === "mobile_get_accessibility_snapshot") return '- Button "Sign in" [clickable]\n- TextField "Email"';
-      return {};
+      if (name === "mobile_list_elements_on_screen") {
+        return { content: [{ type: "text", text: '- Button "Sign in" [clickable]\n- TextField "Email"' }] };
+      }
+      return { content: [{ type: "text", text: "ok" }] };
     });
     const lineDriver = new IosDriver({ caller: lineCaller.caller });
     const lineSnap = await lineDriver.snapshot(SIM_TARGET, {});
@@ -153,7 +204,27 @@ describe("IosDriver: thin @mobilenext/mobile-mcp wrapper", () => {
     expect(lineSnap.refs["@e1"]).toMatchObject({ role: "Button", name: "Sign in" });
   });
 
-  it("maps act kinds to mobile-mcp tools for simulator and device targets", async () => {
+  it("supports incremental treeDiff across element snapshots", async () => {
+    let text = ELEMENTS_TEXT;
+    const { caller } = makeCaller((name) => {
+      if (name === "mobile_list_elements_on_screen") {
+        return { content: [{ type: "text", text }] };
+      }
+      return { content: [{ type: "text", text: "ok" }] };
+    });
+    const driver = new IosDriver({ caller });
+    const base = await driver.snapshot(SIM_TARGET, {});
+    text = text.replace('label="Login"', 'label="Login now"');
+    const delta = await driver.snapshot(SIM_TARGET, { previous: base.state });
+    expect(delta.treeDiff).toBe(true);
+    expect(delta.text).toContain("~");
+    expect(delta.text).toContain("Login now");
+    const unchanged = await driver.snapshot(SIM_TARGET, { previous: delta.state });
+    expect(unchanged.treeDiff).toBe(true);
+    expect(unchanged.text).toContain("No change");
+  });
+
+  it("maps act kinds to real mobile-mcp v1.0.23 tools for simulator and device targets", async () => {
     const { caller, calls } = standardCaller();
     const driver = new IosDriver({ caller });
     await driver.snapshot(SIM_TARGET, {});
@@ -161,39 +232,88 @@ describe("IosDriver: thin @mobilenext/mobile-mcp wrapper", () => {
 
     const click = await driver.act(SIM_TARGET, { kind: "click", ref: "@e1" });
     expect(click).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
-    expect(last()).toEqual({ name: "mobile_click", args: { deviceId: "SIM-1", x: 70, y: 60 } });
+    expect(last()).toEqual({
+      name: "mobile_click_on_screen_at_coordinates",
+      args: { device: SIM_DEVICE, ref: "@e5" }
+    });
 
     await driver.act(SIM_TARGET, { kind: "fill", ref: "@e2", text: "user@example.com" });
-    expect(calls[calls.length - 2]).toEqual({ name: "mobile_click", args: { deviceId: "SIM-1", x: 160, y: 125 } });
-    expect(last()).toEqual({ name: "mobile_fill_text", args: { deviceId: "SIM-1", text: "user@example.com" } });
+    expect(calls[calls.length - 2]).toEqual({
+      name: "mobile_click_on_screen_at_coordinates",
+      args: { device: SIM_DEVICE, ref: "@e6" }
+    });
+    expect(last()).toEqual({
+      name: "mobile_fill_text",
+      args: { device: SIM_DEVICE, text: "user@example.com" }
+    });
 
     await driver.act(DEVICE_TARGET, { kind: "type", text: "hello" });
-    expect(last()).toEqual({ name: "mobile_type_keys", args: { deviceId: "DEV-1", text: "hello" } });
-    await driver.act(DEVICE_TARGET, { kind: "press", key: "Home" });
-    expect(last()).toEqual({ name: "mobile_press_button", args: { deviceId: "DEV-1", button: "Home" } });
+    expect(last()).toEqual({
+      name: "mobile_type_keys",
+      args: { device: REAL_DEVICE, text: "hello", submit: false }
+    });
+    await driver.act(DEVICE_TARGET, { kind: "press", key: "HOME" });
+    expect(last()).toEqual({
+      name: "mobile_press_button",
+      args: { device: REAL_DEVICE, button: "HOME" }
+    });
     await driver.act(DEVICE_TARGET, { kind: "scroll", direction: "down" });
-    expect(last()).toEqual({ name: "mobile_swipe", args: { deviceId: "DEV-1", direction: "down", amount: 300 } });
+    expect(last()).toEqual({
+      name: "mobile_swipe_on_screen",
+      args: { device: REAL_DEVICE, direction: "down" }
+    });
     await driver.act(DEVICE_TARGET, { kind: "navigate", url: "https://example.com" });
-    expect(last()).toEqual({ name: "mobile_open_url", args: { deviceId: "DEV-1", url: "https://example.com" } });
+    expect(last()).toEqual({
+      name: "mobile_open_url",
+      args: { device: REAL_DEVICE, url: "https://example.com" }
+    });
     await driver.act(DEVICE_TARGET, { kind: "open", text: "com.apple.mobilesafari" });
-    expect(last()).toEqual({ name: "mobile_launch_app", args: { deviceId: "DEV-1", appId: "com.apple.mobilesafari" } });
+    expect(last()).toEqual({
+      name: "mobile_launch_app",
+      args: { device: REAL_DEVICE, packageName: "com.apple.mobilesafari" }
+    });
 
-    await expect(driver.act(SIM_TARGET, { kind: "click", ref: "@e9" })).rejects.toMatchObject({ code: "stale_ref" });
+    for (const call of calls) {
+      expect(call.args).not.toHaveProperty("deviceId");
+      expect(call.name).not.toBe("mobile_click");
+      expect(call.name).not.toBe("mobile_swipe");
+    }
+
+    await expect(driver.act(SIM_TARGET, { kind: "click", ref: "@e99" })).rejects.toMatchObject({ code: "stale_ref" });
     await expect(driver.act(SIM_TARGET, { kind: "click", ref: "@e3" })).rejects.toMatchObject({ code: "disabled" });
     await expect(driver.act(SIM_TARGET, { kind: "hover", ref: "@e1" })).rejects.toMatchObject({
       code: "unsupported_capability"
     });
   });
 
-  it("captures screenshots, waits on snapshots and reports wait_timeout", async () => {
-    let now = 0;
-    let screen: unknown = SCREEN;
+  it("uses element center x/y when upstream returned no native ref", async () => {
     const { caller, calls } = makeCaller((name) => {
-      if (name === "mobile_get_accessibility_snapshot") return screen;
+      if (name === "mobile_list_elements_on_screen") {
+        return { content: [{ type: "text", text: COORDINATE_ONLY_TEXT }] };
+      }
+      return { content: [{ type: "text", text: "ok" }] };
+    });
+    const driver = new IosDriver({ caller });
+    const snap = await driver.snapshot(SIM_TARGET, {});
+    expect(snap.refs["@e1"]?.key).toBeUndefined();
+    await driver.act(SIM_TARGET, { kind: "click", ref: "@e1" });
+    expect(calls.at(-1)).toEqual({
+      name: "mobile_click_on_screen_at_coordinates",
+      args: { device: SIM_DEVICE, x: 120, y: 210 }
+    });
+  });
+
+  it("captures screenshots without unsupported format args, waits on snapshots and times out", async () => {
+    let now = 0;
+    let elements = ELEMENTS_TEXT;
+    const { caller, calls } = makeCaller((name) => {
+      if (name === "mobile_list_elements_on_screen") {
+        return { content: [{ type: "text", text: elements }] };
+      }
       if (name === "mobile_take_screenshot") {
         return { content: [{ type: "image", data: TINY_PNG, mimeType: "image/png" }] };
       }
-      return {};
+      return { content: [{ type: "text", text: "ok" }] };
     });
     const driver = new IosDriver({
       caller,
@@ -204,7 +324,10 @@ describe("IosDriver: thin @mobilenext/mobile-mcp wrapper", () => {
     });
     const shot = await driver.screenshot(DEVICE_TARGET, { fullPage: true });
     expect(shot).toMatchObject({ data: TINY_PNG, mimeType: "image/png", format: "png", width: 1, height: 1 });
-    expect(calls[0]).toEqual({ name: "mobile_take_screenshot", args: { deviceId: "DEV-1" } });
+    expect(calls[0]).toEqual({
+      name: "mobile_take_screenshot",
+      args: { device: REAL_DEVICE }
+    });
 
     const textWait = await driver.wait(SIM_TARGET, { text: "Login", timeoutMs: 100, pollIntervalMs: 5 });
     expect(textWait.matched).toEqual({ text: "Login" });
@@ -217,7 +340,10 @@ describe("IosDriver: thin @mobilenext/mobile-mcp wrapper", () => {
       code: "wait_timeout",
       retryable: true
     });
-    screen = { nodes: [{ role: "Application", name: "Other" }] };
+    elements = [
+      "One element per line: @ref Type",
+      '@e1 Button label="Other" at=0,0 size=10x10'
+    ].join("\n");
     await expect(driver.wait(SIM_TARGET, { text: "Never", timeoutMs: 15, pollIntervalMs: 5 })).rejects.toMatchObject({
       code: "wait_timeout"
     });
@@ -229,24 +355,36 @@ describe("IosDriver: thin @mobilenext/mobile-mcp wrapper", () => {
       if (name === "mobile_list_available_devices") {
         return { content: [{ type: "text", text: "Error: xcrun not found" }], isError: true };
       }
-      return {};
+      return { content: [{ type: "text", text: "ok" }] };
     });
-    await expect(new IosDriver({ caller: errorCaller.caller }).targets()).rejects.toMatchObject({ code: "not_found" });
+    await expect(new IosDriver({ caller: errorCaller.caller }).targets()).rejects.toMatchObject({
+      code: "not_found"
+    });
 
     const challengeCaller = makeCaller((name) => {
-      if (name === "mobile_get_accessibility_snapshot") {
+      if (name === "mobile_list_elements_on_screen") {
         return { content: [{ type: "text", text: "Error: challenge_detected by upstream" }], isError: true };
       }
-      return {};
+      return { content: [{ type: "text", text: "ok" }] };
     });
     await expect(new IosDriver({ caller: challengeCaller.caller }).snapshot(SIM_TARGET, {})).rejects.toMatchObject({
       code: "challenge_detected",
       hint: expect.stringContaining("never bypasses")
     });
 
+    const errorTextCaller = makeCaller((name) => {
+      if (name === "mobile_list_elements_on_screen") {
+        return { content: [{ type: "text", text: "Error: unsupported capability" }], isError: true };
+      }
+      return { content: [{ type: "text", text: "ok" }] };
+    });
+    await expect(new IosDriver({ caller: errorTextCaller.caller }).snapshot(SIM_TARGET, {})).rejects.toMatchObject({
+      code: "unsupported_capability"
+    });
+
     const { caller } = standardCaller();
     const driver = new IosDriver({ caller });
-    await expect(driver.snapshot(parseTarget("android:emulator-5554"), {})).rejects.toMatchObject({
+    await expect(driver.snapshot(parseTarget("android:PIXEL-1"), {})).rejects.toMatchObject({
       code: "invalid_argument"
     });
   });
