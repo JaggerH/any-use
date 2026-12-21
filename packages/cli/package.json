@@ -1,0 +1,33 @@
+{
+  "name": "omni-use",
+  "version": "0.1.0",
+  "description": "CLI + SKILL.md + 6-tool MCP entrypoint for omni-use: one unified agent execution surface for Browser, Desktop, Android and iOS.",
+  "license": "LicenseRef-MITNC-1.0",
+  "type": "module",
+  "bin": {
+    "omni-use": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@omni-use/core": "workspace:*",
+    "@omni-use/mcp": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-skill.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}

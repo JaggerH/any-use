@@ -1,0 +1,139 @@
+# omni-use
+
+[![CI](https://github.com/JaggerH/omni-use/actions/workflows/ci.yml/badge.svg)](https://github.com/JaggerH/omni-use/actions/workflows/ci.yml)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0%20(MIT%20%2B%20NO%20CLAUDE)-black.svg)](./LICENSE)
+
+**面向 AI Agent 的四端统一极简执行脚手架：Browser + Desktop + Android + iOS。**
+
+零大脑、零收件箱、零网站 Recipe、零自研 Chrome 扩展。统一 6 个原子动词（`targets` / `snapshot` / `act` / `wait` / `screenshot` / `session`）、统一 Target URI、统一 JSON Envelope；主入口为 **CLI + 一页 `SKILL.md`**，并附带严格仅 6 个工具的 MCP Server（stdio + Streamable HTTP）。
+
+```bash
+omni-use targets --json
+omni-use snapshot browser:chrome:1 -i --json
+omni-use act browser:chrome:1 click --ref @e1 --json
+omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
+```
+
+## 核心特性
+
+- **零自研 Chrome 扩展**：浏览器走 Chrome 144+ / Edge 原生 `DevToolsActivePort` + `--autoConnect`（M2），直接复用真实用户配置与登录态，无需扩展商店审核。
+- **CLI + `SKILL.md` 优先**：核心循环 `targets → snapshot → act → wait`，适配 Orca、Claude Code、Codex、OpenCode、Antigravity 等任意 Agent。
+- **严格 6 工具 MCP**：`omni_targets` / `omni_snapshot` / `omni_act` / `omni_wait` / `omni_screenshot` / `omni_session`，支持 stdio 与 Streamable HTTP。
+- **`@eN` 短引用 + 增量 `treeDiff`**：交互/查询过滤、`maxNodes`/`maxDepth` 截断提示、`~` 变更行与 `-` 移除区间；结构新增/重排自动回落全量树。
+- **可机读错误码 + `sideEffectDelivered`**：16 个标准错误码，明确告诉 Agent 重试是否安全（`no` / `maybe` / `yes`）。
+- **声明式 `wait`**：`--text` / `--gone` / `--enabled` + 超时；`SKILL.md` 严禁 `sleep` 轮询，严禁绕过登录与验证码。
+- **跨 Agent 会话租约**：`session acquire / release / list / status`，防止多个 Agent 同时踩踏同一 target。
+- **离线 MockDriver**：`--mock` 即可体验完整 Browser + Desktop 沙箱，零外部依赖，适合单测与 CI。
+
+## 30 秒上手
+
+需要 Node.js 20+（CI 使用 Node 22）与 pnpm。
+
+```bash
+git clone https://github.com/JaggerH/omni-use.git
+cd omni-use
+pnpm install
+pnpm build
+
+node packages/cli/dist/bin.js targets --mock --json
+node packages/cli/dist/bin.js snapshot browser:chrome:1 --mock -i --json
+node packages/cli/dist/bin.js act browser:chrome:1 click --ref @e1 --mock --json
+node packages/cli/dist/bin.js wait browser:chrome:1 --text "Order placed" --timeout 5000 --mock --json
+```
+
+> 发布后可直接 `npx -y omni-use ...`，二进制与源码构建完全一致。
+
+## CLI 速查
+
+```bash
+omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json] [--mock]
+omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--full-tree] [--json] [--mock]
+omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--foreground] [--json] [--mock]
+omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"按钮名"] [--timeout <ms>] [--json] [--mock]
+omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
+omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
+omni-use skills print
+omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
+omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
+```
+
+- `--json` 始终输出单个 JSON Envelope；成功退出码 `0`，失败退出码 `1`。
+- 动作类型：`click`、`type`（追加）、`fill`（覆盖）、`press`/`key`、`scroll`、`navigate`/`goto`/`open`、`focus`、`hover`。
+- `--mock` 为离线演示驱动（Browser + Desktop），状态持久化在 `~/.omni-use/`，多命令流程可连贯执行。
+
+## Target URI
+
+| 端 | 形式 |
+| --- | --- |
+| Browser | `browser:chrome`、`browser:chrome:<tabId>`、`browser:edge`、`browser:edge:<tabId>` |
+| Desktop | `desktop:app/<name>`、`desktop:window/<id>` |
+| Android | `android:<serial>` |
+| iOS | `ios:sim/<udid>`、`ios:device/<udid>` |
+| 远端 | `remote:<host>/<innerTarget>`，如 `remote:cortana/browser:chrome:123` |
+
+## `SKILL.md` 与 MCP 配置
+
+```bash
+omni-use skills print
+omni-use skills install --agent claude   # ~/.claude/skills/omni-use/SKILL.md
+omni-use skills install --agent codex    # ~/.codex/skills/omni-use/SKILL.md
+omni-use skills install --agent orca     # ~/.orca/skills/omni-use/SKILL.md
+omni-use skills install --dir ./skills   # ./skills/SKILL.md
+```
+
+MCP 仅注册 6 个工具，返回与 CLI 相同的 JSON Envelope：
+
+- Claude Code：`claude mcp add omni-use -- npx -y omni-use mcp`
+- Claude Desktop / `.mcp.json`：
+  ```json
+  { "mcpServers": { "omni-use": { "command": "npx", "args": ["-y", "omni-use", "mcp", "--mock"] } } }
+  ```
+- Codex（`~/.codex/config.toml`）：
+  ```toml
+  [mcp_servers.omni-use]
+  command = "npx"
+  args = ["-y", "omni-use", "mcp"]
+  ```
+- Orca / StreamLine：`omni-use mcp --transport http --host 127.0.0.1 --port 8765`，端点 `http://127.0.0.1:8765/mcp`（显式设置 `keepAliveTimeout=120s` 与 `headersTimeout=125s`，避免 Go `net/http` 客户端 5s 空闲断连 EOF）。
+
+## 架构分层
+
+```
+Orca · Claude Code · Codex · OpenCode · Antigravity · StreamLine
+        │ CLI + SKILL.md              │ MCP stdio / Streamable HTTP
+        ▼                              ▼
+   omni-use CLI                  @omni-use/mcp（严格 6 工具）
+        └──────────────┬───────────────┘
+                       ▼
+        @omni-use/core：Target URI · Envelope · Errors
+        Tree / treeDiff / @eN · Router · SessionLeaseManager
+                       ▼
+   OmniDriver：MockDriver (M1) · Browser CDP (M2)
+   Desktop A11y + Relay (M3) · Android ADB + iOS simctl/WDA (M4)
+```
+
+完整设计见 [`docs/design/architecture.md`](docs/design/architecture.md)，分阶段 TDD 计划见 [`docs/plans/phase1-mvp.md`](docs/plans/phase1-mvp.md)。
+
+## Roadmap
+
+| 里程碑 | 内容 | 状态 |
+| --- | --- | --- |
+| **M1** | 协议内核、MockDriver、CLI + `SKILL.md`、6 工具 MCP、CI、文档 | ✅ 本分支 |
+| **M2** | Browser 原生 CDP（Chrome 144+ / Edge `DevToolsActivePort` + `--autoConnect`） | ⏳ 计划中 |
+| **M3** | Desktop 原生 A11y + `remote:<host>/...` Relay | ⏳ 计划中 |
+| **M4** | Android ADB + iOS `simctl` / WDA | ⏳ 计划中 |
+
+## 开发
+
+```bash
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm test
+pnpm build
+```
+
+## 协议
+
+**MITNC-1.0 (MIT + NO CLAUDE License, LicenseRef-MITNC-1.0)**，详见 [`LICENSE`](./LICENSE)。
+
+本项目采用 MIT + NO CLAUDE License（MITNC-1.0）源码可用协议：明确排除 Anthropic, PBC 及其关联方的一切权利，并包含文本与数据挖掘（TDM）opt-out 条款。使用前请完整阅读 [`LICENSE`](./LICENSE)。

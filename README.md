@@ -1,0 +1,244 @@
+# omni-use
+
+[![CI](https://github.com/JaggerH/omni-use/actions/workflows/ci.yml/badge.svg)](https://github.com/JaggerH/omni-use/actions/workflows/ci.yml)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0%20(MIT%20%2B%20NO%20CLAUDE)-black.svg)](./LICENSE)
+
+**One minimal execution surface for AI agents across Browser, Desktop, Android and iOS — six atomic verbs, one Target URI, one JSON envelope, one-page `SKILL.md`, and a strict 6-tool MCP server.**
+
+No brain. No inbox. No website recipes. No custom Chrome extension.
+
+```bash
+omni-use targets --json
+omni-use snapshot browser:chrome:1 -i --json
+omni-use act browser:chrome:1 click --ref @e1 --json
+omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
+```
+
+---
+
+## Why omni-use?
+
+- **Zero self-built Chrome extension.** Browser control targets Chrome 144+ / Edge's native `DevToolsActivePort` + `--autoConnect` path (M2): your real profile, real login state, nothing to install or get reviewed in a web store.
+- **CLI-first + one-page skill.** Agents learn the whole loop — `targets → snapshot → act → wait` — from a single `SKILL.md`. Works with Orca, Claude Code, Codex, OpenCode, Antigravity and any shell-capable agent.
+- **Strictly 6 MCP tools.** `omni_targets`, `omni_snapshot`, `omni_act`, `omni_wait`, `omni_screenshot`, `omni_session`. Nothing else bloating tool schemas. stdio and Streamable HTTP.
+- **Deterministic `@eN` refs + incremental `treeDiff`.** Compact accessibility trees, interactive/query filters, `maxNodes`/`maxDepth` limit placeholders, and `~` / `-` deltas instead of re-reading the whole page.
+- **Machine-readable errors with `sideEffectDelivered`.** Every failure says whether retrying is safe (`no` / `maybe` / `yes`) and gives a hint — no guessing after a timeout.
+- **Declarative `wait`.** `--text`, `--gone`, `--enabled` with timeouts. `SKILL.md` forbids `sleep` loops.
+- **Concurrent-agent safety.** TTL session leases (`acquire` / `release` / `list` / `status`) prevent two agents from driving the same target at once.
+- **Offline MockDriver.** `--mock` gives a complete Browser + Desktop sandbox for tests, demos and CI — zero dependencies.
+
+### How it compares
+
+| | **omni-use** | Browser-extension agent bridges | Single-surface MCP servers | Ad-hoc Playwright scripts |
+| --- | --- | --- | --- | --- |
+| Surfaces | Browser · Desktop · Android · iOS | Browser only | Usually one | Browser only |
+| Unified Target URI + envelope | ✅ | Varies | Rarely | ❌ |
+| Browser without custom extension | ✅ native DevTools (M2) | ❌ requires install | Sometimes | ✅ but script-local |
+| CLI + one-page `SKILL.md` | ✅ | ❌ / docs | Usually MCP-only | ❌ |
+| MCP | Exactly 6 tools, stdio + Streamable HTTP | Usually many tools | Varies | ❌ |
+| `@eN` refs + incremental `treeDiff` | ✅ | Rarely | Varies | ❌ |
+| Session leases across agents | ✅ | ❌ | ❌ | ❌ |
+| Machine-readable error + `sideEffectDelivered` | ✅ 16 codes | ❌ | Varies | ❌ |
+| Remote relay prefix | ✅ `remote:<host>/<target>` (relay in M3) | ❌ | ❌ | ❌ |
+| Offline mock driver | ✅ | ❌ | Rarely | ❌ |
+
+---
+
+## 30-Second Quickstart
+
+Requires Node.js 20+ (CI uses Node 22) and pnpm.
+
+```bash
+git clone https://github.com/JaggerH/omni-use.git
+cd omni-use
+pnpm install
+pnpm build
+
+# 1. Discover targets (offline demo driver)
+node packages/cli/dist/bin.js targets --mock --json
+
+# 2. Observe: accessibility tree with @eN refs
+node packages/cli/dist/bin.js snapshot browser:chrome:1 --mock -i --json
+
+# 3. Act: dismiss the cookie banner (ref from your snapshot, e.g. @e1)
+node packages/cli/dist/bin.js act browser:chrome:1 click --ref @e1 --mock --json
+
+# 4. Re-observe, act, wait declaratively
+node packages/cli/dist/bin.js snapshot browser:chrome:1 --mock --json
+node packages/cli/dist/bin.js act browser:chrome:1 click --ref @e7 --mock --json
+node packages/cli/dist/bin.js wait browser:chrome:1 --text "Order placed" --timeout 5000 --mock --json
+```
+
+> Published package layout: `npx -y omni-use ...` exposes the same `omni-use` binary. The MockDriver stores state in `~/.omni-use/` so multi-command demo loops behave like a real target.
+
+---
+
+## CLI
+
+```bash
+omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json] [--mock]
+omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--full-tree] [--json] [--mock]
+omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--amount 300] [--foreground] [--json] [--mock]
+omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button"] [--timeout <ms>] [--json] [--mock]
+omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
+omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
+omni-use skills print
+omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
+omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
+```
+
+- `--json` prints one `OmniEnvelope` to stdout; exit code `0` for `ok: true`, `1` for errors.
+- Action kinds: `click`, `type` (append), `fill` (replace), `press`/`key`, `scroll`, `navigate`/`goto`/`open`, `focus`, `hover`.
+- Add `--session <id>` to target commands when a lease is held by your session.
+
+### Target URIs
+
+| Surface | Target URIs |
+| --- | --- |
+| Browser | `browser:chrome`, `browser:chrome:<tabId>`, `browser:edge`, `browser:edge:<tabId>` |
+| Desktop | `desktop:app/<name>`, `desktop:window/<id>` |
+| Android | `android:<serial>` |
+| iOS | `ios:sim/<udid>`, `ios:device/<udid>` |
+| Remote | `remote:<host>/<innerTarget>` e.g. `remote:cortana/browser:chrome:123` |
+
+### SKILL.md for agents
+
+```bash
+omni-use skills print
+omni-use skills install --agent claude   # ~/.claude/skills/omni-use/SKILL.md
+omni-use skills install --agent codex    # ~/.codex/skills/omni-use/SKILL.md
+omni-use skills install --agent orca     # ~/.orca/skills/omni-use/SKILL.md
+omni-use skills install --dir ./skills   # ./skills/SKILL.md
+```
+
+`SKILL.md` teaches the core loop, snapshot/diff semantics, error codes, session leases, and the hard rules: **no `sleep` (use `wait`), never bypass login or CAPTCHA, confirm destructive actions, check `sideEffectDelivered` before retrying.**
+
+---
+
+## MCP Server (exactly 6 tools)
+
+| Tool | Purpose |
+| --- | --- |
+| `omni_targets` | List targets + capability/permission self-check (`surface?`, `includeCapabilities?`) |
+| `omni_snapshot` | Accessibility tree with `@eN` refs, filters, limits and `treeDiff` (`target`, `interactive?`, `query?`, `maxNodes?`, `fullTree?`, `sessionId?`) |
+| `omni_act` | One atomic action (`target`, `kind`, `ref?`, `text?`, `url?`, `key?`, `direction?`, `amount?`, `foreground?`, `sessionId?`) |
+| `omni_wait` | Declarative wait (`target`, `text?`, `gone?`, `enabled?`, `timeoutMs?`, `sessionId?`) |
+| `omni_screenshot` | Base64 image + MIME + dimensions (`target`, `fullPage?`, `format?`, `sessionId?`) |
+| `omni_session` | Leases (`op: acquire|release|list|status`, `target?`, `sessionId?`, `owner?`, `ttlMs?`) |
+
+Every tool returns the same JSON envelope as CLI `--json` (as a text content block, `isError: true` on failure).
+
+### Claude Code / Claude Desktop
+
+```bash
+claude mcp add omni-use -- npx -y omni-use mcp
+```
+
+`claude_desktop_config.json` (or `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "omni-use": {
+      "command": "npx",
+      "args": ["-y", "omni-use", "mcp", "--mock"]
+    }
+  }
+}
+```
+
+Drop `--mock` once native drivers are installed. To use the Streamable HTTP server instead, start `omni-use mcp --transport http --host 127.0.0.1 --port 8765` and point the client at `http://127.0.0.1:8765/mcp`.
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.omni-use]
+command = "npx"
+args = ["-y", "omni-use", "mcp"]
+```
+
+### Orca
+
+```bash
+# stdio: register the command with Orca's tool/MCP registry
+omni-use mcp --mock
+# or run Streamable HTTP and register the URL
+omni-use mcp --transport http --host 127.0.0.1 --port 8765 --mock
+# URL: http://127.0.0.1:8765/mcp   (pass this to `orca bot tools add` for your Orca version)
+```
+
+The HTTP server sets `keepAliveTimeout = 120_000` and `headersTimeout = 125_000` to avoid idle-connection EOFs from Go `net/http` clients.
+
+### StreamLine / any Streamable HTTP client
+
+- Endpoint: `POST http://127.0.0.1:8765/mcp`
+- Stateful MCP sessions via `mcp-session-id`; JSON responses enabled; loopback bind by default.
+
+---
+
+## Architecture
+
+```
+ Hosts / agents: Orca · Claude Code · Codex · OpenCode · Antigravity · StreamLine
+        │  CLI + SKILL.md                      │  MCP stdio / Streamable HTTP
+        ▼                                      ▼
+ ┌─────────────────────────────────────────────────────────────────┐
+ │ Entrypoints: omni-use CLI  ·  @omni-use/mcp (strictly 6 tools)  │
+ └───────────────────────────────┬─────────────────────────────────┘
+                                 ▼
+ ┌─────────────────────────────────────────────────────────────────┐
+ │ @omni-use/core — protocol kernel                                │
+ │ Target URI · OmniEnvelope · OmniError · Tree + treeDiff + @eN   │
+ │ Router · SessionLeaseManager · Snapshot cache                   │
+ └───────────────────────────────┬─────────────────────────────────┘
+                                 ▼
+ ┌─────────────────────────────────────────────────────────────────┐
+ │ OmniDriver per surface                                          │
+ │ MockDriver (M1) · Browser CDP (M2) · Desktop A11y + Relay (M3)  │
+ │ Android ADB + iOS simctl/WDA (M4)                               │
+ └─────────────────────────────────────────────────────────────────┘
+```
+
+- **Layer A** `@omni-use/core` knows nothing about hosts, MCP or CLI UX.
+- **Layer B** CLI/MCP adapt argv/stdio/HTTP to the router; no host-specific types.
+- **Layer C** Orca/StreamLine consume only Target URIs, envelopes, exit codes or MCP tools.
+
+Read the full design: [`docs/design/architecture.md`](docs/design/architecture.md) · delivery plan: [`docs/plans/phase1-mvp.md`](docs/plans/phase1-mvp.md).
+
+---
+
+## Roadmap
+
+| Milestone | Scope | Status |
+| --- | --- | --- |
+| **M1** | Protocol kernel, `MockDriver`, CLI + `SKILL.md`, 6-tool MCP (stdio + Streamable HTTP), CI, docs | ✅ This branch |
+| **M2** | Browser native driver: Chrome 144+ / Edge `DevToolsActivePort` + `--autoConnect` CDP, no extension | ⏳ Planned |
+| **M3** | Desktop native A11y (macOS/Windows/Linux) + `remote:<host>/...` relay | ⏳ Planned |
+| **M4** | Android ADB + iOS `simctl` / WDA drivers | ⏳ Planned |
+
+Error-code reference, diff rules and security model live in [`docs/design/architecture.md`](docs/design/architecture.md).
+
+---
+
+## Development
+
+```bash
+pnpm install --frozen-lockfile
+pnpm typecheck
+pnpm test
+pnpm build
+```
+
+CI runs all four steps on Linux / Node 22 (`pnpm install --frozen-lockfile → typecheck → test → build`).
+
+```
+packages/core   @omni-use/core
+packages/mcp    @omni-use/mcp
+packages/cli    omni-use (bundles SKILL.md)
+```
+
+## License
+
+**MITNC-1.0 (MIT + NO CLAUDE License, LicenseRef-MITNC-1.0)** — see [`LICENSE`](./LICENSE).
+
+This project is source-available under the MIT + NO CLAUDE License (MITNC-1.0); the license expressly excludes Anthropic, PBC and its affiliates from all rights and includes a text-and-data-mining opt-out. Read the full [`LICENSE`](./LICENSE) before using the Work.
