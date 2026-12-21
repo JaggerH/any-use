@@ -144,9 +144,17 @@ export class BrowserDriver implements OmniDriver {
     const result = await adapter.act(browserTarget, req, upstreamRef); assertNoChallengeDeep(result.message, result.data); return result;
   }
 
-  async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> { const browserTarget = this.requireTarget(target); const adapter = await this.requireAdapter(); return adapter.wait(browserTarget, req, this.clock); }
+    async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
+    const browserTarget = this.requireTarget(target);
+    const adapter = await this.requireAdapter();
+    return adapter.wait(browserTarget, req, this.clock);
+  }
 
-  async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> { const browserTarget = this.requireTarget(target); const adapter = await this.requireAdapter(); return adapter.screenshot(browserTarget, req); }
+    async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
+    const browserTarget = this.requireTarget(target);
+    const adapter = await this.requireAdapter();
+    return adapter.screenshot(browserTarget, req);
+  }
 
   async close(): Promise<void> { await this.mcp.close(); }
 }

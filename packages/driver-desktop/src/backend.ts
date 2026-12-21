@@ -93,7 +93,13 @@ function makeTarget(kind: "app" | "window", id: string | undefined): string | un
 const targetArgs = (target: DesktopTarget): string[] =>
   target.kind === "app" ? ["--app", target.id] : ["--window-id", target.id];
 
-function mapKey(key: string): string { const lower = key.toLowerCase(); if (lower === "enter" || lower === "return") return "Return"; if (lower === "esc" || lower === "escape") return "Escape"; if (lower === "space" || key === " ") return "Space"; return key; }
+function mapKey(key: string): string {
+  const lower = key.toLowerCase();
+  if (lower === "enter" || lower === "return") return "Return";
+  if (lower === "esc" || lower === "escape") return "Escape";
+  if (lower === "space" || key === " ") return "Space";
+  return key;
+}
 
 function errorFromText(
   text: string, platform: DesktopPlatform, context: string, fallback: OmniErrorCode = "internal_error"
@@ -296,7 +302,9 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     this.permissionsCache = { value, expiresAt: now + PERMISSIONS_TTL_MS }; return value;
   }
 
-  private async ensurePermission(required: "accessibility" | "screenRecording"): Promise<void> { if (!(await this.permissions())[required]) throw permissionDeniedError(this.platform, [required]); }
+    private async ensurePermission(required: "accessibility" | "screenRecording"): Promise<void> {
+    if (!(await this.permissions())[required]) throw permissionDeniedError(this.platform, [required]);
+  }
 
   async targets(): Promise<DriverTargetInfo[]> {
     await this.ensurePermission("accessibility"); const appsResult = await this.invoke(["list-apps"]); if (appsResult.exitCode !== 0) {
