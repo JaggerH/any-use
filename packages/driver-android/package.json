@@ -1,0 +1,29 @@
+{
+  "name": "@omni-use/driver-android",
+  "version": "0.1.0",
+  "description": "Android OmniDriver for omni-use built on adb and uiautomator (zero external dependencies).",
+  "license": "LicenseRef-MITNC-1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@omni-use/core": "workspace:*"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}
