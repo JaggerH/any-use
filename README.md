@@ -5,7 +5,7 @@
 
 **One minimal execution surface for AI agents across Browser, Desktop, Android and iOS — six atomic verbs, one Target URI, one JSON envelope, one-page `SKILL.md`, and a strict 6-tool MCP server.**
 
-No brain. No inbox. No website recipes. No custom Chrome extension.
+No brain. No inbox. No website recipes. No custom Chrome extension. No hand-rolled driver engines.
 
 ```bash
 omni-use targets --json
@@ -18,7 +18,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 ## Why omni-use?
 
-- **Zero self-built Chrome extension.** Browser control targets Chrome 144+ / Edge's native `DevToolsActivePort` + `--autoConnect` path (M2): your real profile, real login state, nothing to install or get reviewed in a web store.
+- **Thin official upstream wrappers — zero hand-rolled engines.** Browser → Vercel `agent-browser` CLI (default) or Google `chrome-devtools-mcp`; Desktop → `agent-desktop` / `open-computer-use` / `orca computer`; Android + iOS → `@mobilenext/mobile-mcp`. We never re-implement CDP/AX, uiautomator XML, simctl or WDA; drivers only map official tool I/O into the six-verb contract and pass through `challenge_detected` untouched.
 - **CLI-first + one-page skill.** Agents learn the whole loop — `targets → snapshot → act → wait` — from a single `SKILL.md`. Works with Orca, Claude Code, Codex, OpenCode, Antigravity and any shell-capable agent.
 - **Strictly 6 MCP tools.** `omni_targets`, `omni_snapshot`, `omni_act`, `omni_wait`, `omni_screenshot`, `omni_session`. Nothing else bloating tool schemas. stdio and Streamable HTTP.
 - **Deterministic `@eN` refs + incremental `treeDiff`.** Compact accessibility trees, interactive/query filters, `maxNodes`/`maxDepth` limit placeholders, and `~` / `-` deltas instead of re-reading the whole page.
@@ -33,7 +33,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 | --- | --- | --- | --- | --- |
 | Surfaces | Browser · Desktop · Android · iOS | Browser only | Usually one | Browser only |
 | Unified Target URI + envelope | ✅ | Varies | Rarely | ❌ |
-| Browser without custom extension | ✅ native DevTools (M2) | ❌ requires install | Sometimes | ✅ but script-local |
+| Thin official upstream drivers | ✅ agent-browser · chrome-devtools-mcp · mobile-mcp | ❌ requires install | Sometimes | ✅ but script-local |
 | CLI + one-page `SKILL.md` | ✅ | ❌ / docs | Usually MCP-only | ❌ |
 | MCP | Exactly 6 tools, stdio + Streamable HTTP | Usually many tools | Varies | ❌ |
 | `@eN` refs + incremental `treeDiff` | ✅ | Rarely | Varies | ❌ |
@@ -41,6 +41,23 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 | Machine-readable error + `sideEffectDelivered` | ✅ 16 codes | ❌ | Varies | ❌ |
 | Remote relay prefix | ✅ `remote:<host>/<target>` (relay in M3) | ❌ | ❌ | ❌ |
 | Offline mock driver | ✅ | ❌ | Rarely | ❌ |
+
+---
+
+## Thin Official Upstream Wrappers
+
+**Philosophy: wrap official/mainstream upstream engines, never hand-roll a partial engine.**
+
+| Surface | Official/mainstream upstream(s) | omni-use driver |
+| --- | --- | --- |
+| Browser | Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`) · Google `chrome-devtools-mcp` (`npx -y chrome-devtools-mcp@latest --autoConnect`) | `@omni-use/driver-browser` |
+| Desktop | `agent-desktop` · `open-computer-use` · `orca computer` | Desktop driver (M3) |
+| Android + iOS | `@mobilenext/mobile-mcp` (`npx -y @mobilenext/mobile-mcp@latest`) | `@omni-use/driver-android`, `@omni-use/driver-ios` |
+
+- Drivers are thin adapters: they invoke the official CLI/MCP tools, then normalize targets, accessibility trees (`@eN` + `treeDiff` via core `buildSnapshot`), actions, waits, screenshots and errors.
+- `capabilities()` reports `installed: true/false` with upstream install commands; for Chrome/Edge enable remote debugging at `chrome://inspect/#remote-debugging` or pass a CDP URL.
+- Missing upstreams fail clearly with `unsupported_capability` and copy-paste setup guidance instead of silently degrading to a toy engine.
+- All tests are offline: injectable `ExecCommandFn` / `McpToolCaller`, fake local subprocesses and MCP `InMemoryTransport` — no real browser, phone or network required.
 
 ---
 
@@ -194,8 +211,9 @@ The HTTP server sets `keepAliveTimeout = 120_000` and `headersTimeout = 125_000`
                                  ▼
  ┌─────────────────────────────────────────────────────────────────┐
  │ OmniDriver per surface                                          │
- │ MockDriver (M1) · Browser CDP (M2) · Desktop A11y + Relay (M3)  │
- │ Android ADB + iOS simctl/WDA (M4)                               │
+ │ MockDriver · Thin official-upstream wrappers                    │
+ │ Browser: agent-browser / chrome-devtools-mcp · Desktop: agent-  │
+ │ desktop / open-computer-use / orca computer · Mobile: mobile-mcp│
  └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -212,9 +230,9 @@ Read the full design: [`docs/design/architecture.md`](docs/design/architecture.m
 | Milestone | Scope | Status |
 | --- | --- | --- |
 | **M1** | Protocol kernel, `MockDriver`, CLI + `SKILL.md`, 6-tool MCP (stdio + Streamable HTTP), CI, docs | ✅ This branch |
-| **M2** | Browser native driver: Chrome 144+ / Edge `DevToolsActivePort` + `--autoConnect` CDP, no extension | ⏳ Planned |
-| **M3** | Desktop native A11y (macOS/Windows/Linux) + `remote:<host>/...` relay | ⏳ Planned |
-| **M4** | Android ADB + iOS `simctl` / WDA drivers | ⏳ Planned |
+| **M2** | Browser thin wrapper: Vercel `agent-browser` CLI + optional Google `chrome-devtools-mcp`, no extension, no self-built CDP | ✅ Thin wrapper |
+| **M3** | Desktop thin wrapper (`agent-desktop` / `open-computer-use` / `orca computer`) + `remote:<host>/...` relay | ⏳ In progress |
+| **M4** | Android + iOS thin wrapper over official `@mobilenext/mobile-mcp` | ✅ Thin wrapper |
 
 Error-code reference, diff rules and security model live in [`docs/design/architecture.md`](docs/design/architecture.md).
 
@@ -232,9 +250,12 @@ pnpm build
 CI runs all four steps on Linux / Node 22 (`pnpm install --frozen-lockfile → typecheck → test → build`).
 
 ```
-packages/core   @omni-use/core
-packages/mcp    @omni-use/mcp
-packages/cli    omni-use (bundles SKILL.md)
+packages/core           @omni-use/core
+packages/mcp            @omni-use/mcp
+packages/cli            omni-use (bundles SKILL.md)
+packages/driver-browser @omni-use/driver-browser (agent-browser / chrome-devtools-mcp)
+packages/driver-android @omni-use/driver-android (@mobilenext/mobile-mcp)
+packages/driver-ios     @omni-use/driver-ios (@mobilenext/mobile-mcp)
 ```
 
 ## License

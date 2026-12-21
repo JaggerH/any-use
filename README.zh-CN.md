@@ -5,7 +5,7 @@
 
 **面向 AI Agent 的四端统一极简执行脚手架：Browser + Desktop + Android + iOS。**
 
-零大脑、零收件箱、零网站 Recipe、零自研 Chrome 扩展。统一 6 个原子动词（`targets` / `snapshot` / `act` / `wait` / `screenshot` / `session`）、统一 Target URI、统一 JSON Envelope；主入口为 **CLI + 一页 `SKILL.md`**，并附带严格仅 6 个工具的 MCP Server（stdio + Streamable HTTP）。
+零大脑、零收件箱、零网站 Recipe、零自研 Chrome 扩展、零手搓底层引擎。统一 6 个原子动词（`targets` / `snapshot` / `act` / `wait` / `screenshot` / `session`）、统一 Target URI、统一 JSON Envelope；主入口为 **CLI + 一页 `SKILL.md`**，并附带严格仅 6 个工具的 MCP Server（stdio + Streamable HTTP）。
 
 ```bash
 omni-use targets --json
@@ -16,7 +16,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 ## 核心特性
 
-- **零自研 Chrome 扩展**：浏览器走 Chrome 144+ / Edge 原生 `DevToolsActivePort` + `--autoConnect`（M2），直接复用真实用户配置与登录态，无需扩展商店审核。
+- **官方上游薄封装 —— 绝不手搓底层引擎**：Browser → Vercel `agent-browser` CLI（默认）或 Google `chrome-devtools-mcp`；Desktop → `agent-desktop` / `open-computer-use` / `orca computer`；Android + iOS → `@mobilenext/mobile-mcp`。不重写 CDP/AX、uiautomator XML、simctl 或 WDA，只把上游工具 I/O 极薄映射到六动词协议，并原样透传 `challenge_detected`。
 - **CLI + `SKILL.md` 优先**：核心循环 `targets → snapshot → act → wait`，适配 Orca、Claude Code、Codex、OpenCode、Antigravity 等任意 Agent。
 - **严格 6 工具 MCP**：`omni_targets` / `omni_snapshot` / `omni_act` / `omni_wait` / `omni_screenshot` / `omni_session`，支持 stdio 与 Streamable HTTP。
 - **`@eN` 短引用 + 增量 `treeDiff`**：交互/查询过滤、`maxNodes`/`maxDepth` 截断提示、`~` 变更行与 `-` 移除区间；结构新增/重排自动回落全量树。
@@ -24,6 +24,21 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 - **声明式 `wait`**：`--text` / `--gone` / `--enabled` + 超时；`SKILL.md` 严禁 `sleep` 轮询，严禁绕过登录与验证码。
 - **跨 Agent 会话租约**：`session acquire / release / list / status`，防止多个 Agent 同时踩踏同一 target。
 - **离线 MockDriver**：`--mock` 即可体验完整 Browser + Desktop 沙箱，零外部依赖，适合单测与 CI。
+
+## 官方上游薄封装哲学（Thin Official Upstream Wrapper）
+
+**原则：直接薄封装官方/主流上游引擎，严禁手搓半成品底层引擎。**
+
+| 端 | 官方/主流上游引擎 | omni-use 驱动 |
+| --- | --- | --- |
+| Browser | Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`）· Google `chrome-devtools-mcp`（`npx -y chrome-devtools-mcp@latest --autoConnect`） | `@omni-use/driver-browser` |
+| Desktop | `agent-desktop` · `open-computer-use` · `orca computer` | Desktop 驱动（M3） |
+| Android + iOS | `@mobilenext/mobile-mcp`（`npx -y @mobilenext/mobile-mcp@latest`） | `@omni-use/driver-android`、`@omni-use/driver-ios` |
+
+- 驱动只做极薄适配：调用官方 CLI / MCP 工具，再归一化为 Target URI、`@eN` 引用 + `treeDiff`（核心 `buildSnapshot`）、动作、等待、截图与统一错误码。
+- `capabilities()` 自动探测并回报 `installed: true/false` 与官方安装命令；Chrome/Edge 需按提示开启 `chrome://inspect/#remote-debugging` 或传入 CDP URL。
+- 上游缺失时明确返回 `unsupported_capability` 与一键配置指引，绝不悄悄退回半成品自研实现。
+- 全部测试离线：可注入 `ExecCommandFn` / `McpToolCaller`，配合假本地子进程与 MCP `InMemoryTransport`，零真实浏览器/手机/外网依赖。
 
 ## 30 秒上手
 
@@ -108,8 +123,10 @@ Orca · Claude Code · Codex · OpenCode · Antigravity · StreamLine
         @omni-use/core：Target URI · Envelope · Errors
         Tree / treeDiff / @eN · Router · SessionLeaseManager
                        ▼
-   OmniDriver：MockDriver (M1) · Browser CDP (M2)
-   Desktop A11y + Relay (M3) · Android ADB + iOS simctl/WDA (M4)
+   OmniDriver：MockDriver · 官方上游薄封装
+   Browser → agent-browser / chrome-devtools-mcp
+   Desktop → agent-desktop / open-computer-use / orca computer
+   Android + iOS → @mobilenext/mobile-mcp
 ```
 
 完整设计见 [`docs/design/architecture.md`](docs/design/architecture.md)，分阶段 TDD 计划见 [`docs/plans/phase1-mvp.md`](docs/plans/phase1-mvp.md)。
@@ -119,9 +136,20 @@ Orca · Claude Code · Codex · OpenCode · Antigravity · StreamLine
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
 | **M1** | 协议内核、MockDriver、CLI + `SKILL.md`、6 工具 MCP、CI、文档 | ✅ 本分支 |
-| **M2** | Browser 原生 CDP（Chrome 144+ / Edge `DevToolsActivePort` + `--autoConnect`） | ⏳ 计划中 |
-| **M3** | Desktop 原生 A11y + `remote:<host>/...` Relay | ⏳ 计划中 |
-| **M4** | Android ADB + iOS `simctl` / WDA | ⏳ 计划中 |
+| **M2** | Browser 官方上游薄封装：Vercel `agent-browser` CLI + 可选 Google `chrome-devtools-mcp`，零扩展、零自研 CDP | ✅ 薄封装完成 |
+| **M3** | Desktop 官方上游薄封装（`agent-desktop` / `open-computer-use` / `orca computer`）+ `remote:<host>/...` Relay | ⏳ 进行中 |
+| **M4** | Android + iOS 官方上游薄封装 `@mobilenext/mobile-mcp` | ✅ 薄封装完成 |
+
+## 包结构
+
+```
+packages/core           @omni-use/core
+packages/mcp            @omni-use/mcp
+packages/cli            omni-use
+packages/driver-browser @omni-use/driver-browser（agent-browser / chrome-devtools-mcp）
+packages/driver-android @omni-use/driver-android（@mobilenext/mobile-mcp）
+packages/driver-ios     @omni-use/driver-ios（@mobilenext/mobile-mcp）
+```
 
 ## 开发
 
