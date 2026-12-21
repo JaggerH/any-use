@@ -86,7 +86,10 @@ interface RenderableNode {
   depthHidden: number;
 }
 
-function isInteractive(node: A11yNode): boolean { if (typeof node.interactive === "boolean") return node.interactive; return INTERACTIVE_ROLES.has(node.role.toLowerCase()); }
+function isInteractive(node: A11yNode): boolean {
+  if (typeof node.interactive === "boolean") return node.interactive;
+  return INTERACTIVE_ROLES.has(node.role.toLowerCase());
+}
 
 function formatNodeText(rec: AnnotatedNode): string {
   const node = rec.node;
@@ -114,7 +117,10 @@ function validatePositiveInt(name: string, value: number | undefined, allowZero:
   }
 }
 
-function queryTokensOf(query: string | undefined): string[] { if (query === undefined) return []; return query.trim().toLowerCase().split(/\s+/).filter((token) => token.length > 0); }
+function queryTokensOf(query: string | undefined): string[] {
+  if (query === undefined) return [];
+  return query.trim().toLowerCase().split(/\s+/).filter((token) => token.length > 0);
+}
 
 function nodeHaystack(rec: AnnotatedNode): string {
   const node = rec.node;

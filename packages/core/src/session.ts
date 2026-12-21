@@ -163,7 +163,9 @@ export interface StatusOptions {
   sessionId?: string;
 }
 
-function canonicalTarget(target: string | ParsedTarget): string { return typeof target === "string" ? formatTarget(parseTarget(target)) : formatTarget(target); }
+function canonicalTarget(target: string | ParsedTarget): string {
+  return typeof target === "string" ? formatTarget(parseTarget(target)) : formatTarget(target);
+}
 
 /**
  * Prevents multiple agents from trampling the same target at once.
@@ -180,7 +182,11 @@ export class SessionLeaseManager {
   private readonly byTarget = new Map<string, SessionLease>();
   private readonly canonicalCache = new Map<string, string>();
 
-  constructor(options: SessionLeaseManagerOptions = {}) { this.store = options.store ?? new MemoryLeaseStore(); this.now = options.now ?? (() => Date.now()); this.defaultTtlMs = options.defaultTtlMs ?? DEFAULT_SESSION_TTL_MS; }
+    constructor(options: SessionLeaseManagerOptions = {}) {
+    this.store = options.store ?? new MemoryLeaseStore();
+    this.now = options.now ?? (() => Date.now());
+    this.defaultTtlMs = options.defaultTtlMs ?? DEFAULT_SESSION_TTL_MS;
+  }
 
   private canonical(target: string | ParsedTarget): string {
     if (typeof target !== "string") return formatTarget(target);
@@ -236,7 +242,11 @@ export class SessionLeaseManager {
     return lease;
   }
 
-  private saveIndex(): void { const leases = [...this.bySession.values()].map((lease) => ({ ...lease })); this.store.save(leases); this.loadedRef = leases; }
+    private saveIndex(): void {
+    const leases = [...this.bySession.values()].map((lease) => ({ ...lease }));
+    this.store.save(leases);
+    this.loadedRef = leases;
+  }
 
   private withLock<T>(fn: () => T): T { return this.store.transaction !== undefined ? this.store.transaction(fn) : fn(); }
 
@@ -319,7 +329,13 @@ export class SessionLeaseManager {
     });
   }
 
-  list(): SessionLease[] { this.reload(false); const now = this.now(); const out: SessionLease[] = []; for (const lease of this.bySession.values()) if (lease.expiresAt > now) out.push({ ...lease }); return out; }
+    list(): SessionLease[] {
+    this.reload(false);
+    const now = this.now();
+    const out: SessionLease[] = [];
+    for (const lease of this.bySession.values()) if (lease.expiresAt > now) out.push({ ...lease });
+    return out;
+  }
 
   status(query: string | StatusOptions): SessionLease | null {
     const opts: StatusOptions = typeof query === "string" ? { target: query } : query;

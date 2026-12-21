@@ -94,7 +94,12 @@ export class MockDriver implements OmniDriver {
   private readonly now: () => number;
   private readonly store: MockStateStore;
 
-  constructor(options: MockDriverOptions = {}) { this.surface = options.surface ?? "browser"; this.asyncDelayMs = options.asyncDelayMs ?? 30; this.now = options.now ?? (() => Date.now()); this.store = options.store ?? new MemoryMockStateStore(); }
+    constructor(options: MockDriverOptions = {}) {
+    this.surface = options.surface ?? "browser";
+    this.asyncDelayMs = options.asyncDelayMs ?? 30;
+    this.now = options.now ?? (() => Date.now());
+    this.store = options.store ?? new MemoryMockStateStore();
+  }
 
   capabilities(): DriverCapabilities {
     const browser = this.surface !== "desktop"; return {
@@ -163,7 +168,9 @@ export class MockDriver implements OmniDriver {
     return page;
   }
 
-  private getPage(world: MockWorldData, target: ParsedTarget): MockPageState { return target.surface === "desktop" ? this.getDesktopPage(world, target) : this.getBrowserPage(world, target); }
+    private getPage(world: MockWorldData, target: ParsedTarget): MockPageState {
+    return target.surface === "desktop" ? this.getDesktopPage(world, target) : this.getBrowserPage(world, target);
+  }
 
   private browserTree(page: BrowserPageState): A11yNode[] {
     const children: A11yNode[] = [{ role: "heading", name: page.title }]; if (page.challenge) {
@@ -197,7 +204,10 @@ export class MockDriver implements OmniDriver {
     }];
   }
 
-  private treeFor(world: MockWorldData, target: ParsedTarget): A11yNode[] { const page = this.getPage(world, target); return page.kind === "browser" ? this.browserTree(page) : this.desktopTree(page); }
+    private treeFor(world: MockWorldData, target: ParsedTarget): A11yNode[] {
+    const page = this.getPage(world, target);
+    return page.kind === "browser" ? this.browserTree(page) : this.desktopTree(page);
+  }
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const world = this.readWorld();
@@ -271,7 +281,11 @@ export class MockDriver implements OmniDriver {
     this.store.save(world); return result;
   }
 
-  private applyDueBrowserEffects(world: MockWorldData): boolean { let changed = false; for (const page of Object.values(world.browserPages)) if (this.applyDueBrowser(page)) changed = true; return changed; }
+    private applyDueBrowserEffects(world: MockWorldData): boolean {
+    let changed = false;
+    for (const page of Object.values(world.browserPages)) if (this.applyDueBrowser(page)) changed = true;
+    return changed;
+  }
 
   private click(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
     const { ref, key, node } = this.resolveChecked(world, target, page, req);

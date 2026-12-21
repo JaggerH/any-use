@@ -556,8 +556,7 @@ function parseAgentDesktopEnvelope(
   }
   if (result.exitCode !== 0) {
     const combined = [result.stderr, result.stdout].filter((part) => part.trim() !== "").join("\n");
-        throw 
-      errorFromText(combined, platform, `${context} (exit ${result.exitCode})`, result.exitCode === 127 ? "unsupported_capability" : fallbackCode);
+    throw errorFromText(combined, platform, `${context} (exit ${result.exitCode})`, result.exitCode === 127 ? "unsupported_capability" : fallbackCode);
   }
   if (envelope === undefined) {
     throw new OmniError("internal_error", `${context}: agent-desktop returned no JSON envelope`, { sideEffectDelivered: "maybe" });

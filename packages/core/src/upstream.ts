@@ -368,7 +368,8 @@ export async function waitForSnapshot(getSnapshot: () => Promise<SnapshotBuildRe
         if (entry !== undefined && entry.disabled !== true) matched.enabledRef = req.enabled;
         else ok = false;
       } else { const needle = req.enabled.toLowerCase();
-      const entry = snapshot.state.entries.find((item) => item.ref !== undefined && item.disabled !== true && (item.name ?? "").toLowerCase().includes(needle));
+            const entry = 
+        snapshot.state.entries.find((item) => item.ref !== undefined && item.disabled !== true && (item.name ?? "").toLowerCase().includes(needle));
       if (entry !== undefined) matched.enabledKey = req.enabled;
       else ok = false;
       }

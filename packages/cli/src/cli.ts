@@ -307,7 +307,7 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   const target = parsed.positionals[0];
   const kind = parsed.positionals[1];
     if (target === undefined || kind === undefined) {
-    return finishError(io, failure("invalid_argument", "act requires <target> and <kind>", "Example: omni-use act browser:chrome:1 click --ref @e1 --mock --json"), json);
+        return finishError(io, failure("invalid_argument", "act requires <target> and <kind>", "Example: omni-use act browser:chrome:1 click --ref @e1 --mock --json"), json);
   }
   let amount: number | undefined
   const amountRaw = getString(parsed, "amount"); if (amountRaw !== undefined) {
