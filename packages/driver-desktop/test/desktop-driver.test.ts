@@ -471,45 +471,75 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     ]);
   });
 
-  it("maps every action to real agent-desktop subcommands with qualified refs and --headed only on foreground", async () => {
+  it("maps every action to real agent-desktop subcommands and keeps background-first focus routing", async () => {
     const { driver, calls } = setup();
     const target = parseTarget("desktop:app/Notes");
     await driver.snapshot(target);
 
     const click = await driver.act(target, { kind: "click", ref: "@e1" });
-    expect(click).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(click).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes", delivery: "background" });
     expect(calls.at(-1)?.args).toEqual(["click", "@s8f3k2p9:e1"]);
 
     const foreground = await driver.act(target, { kind: "click", ref: "@e1", foreground: true });
     expect(foreground.sideEffectDelivered).toBe("yes");
-    expect(calls.at(-1)?.args).toEqual(["--headed", "click", "@s8f3k2p9:e1"]);
+    expect(foreground.delivery).toBe("background");
+    expect(calls.at(-1)?.args).toEqual(["click", "@s8f3k2p9:e1"]);
 
-    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
-    expect(rightClicked.sideEffectDelivered).toBe("yes");
-    expect(calls.at(-1)?.args).toEqual(["right-click", "@s8f3k2p9:e1"]);
+    const callsBeforeRightClick = calls.length;
+    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    expect(calls.length).toBe(callsBeforeRightClick);
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
+    expect(rightClicked).toMatchObject({
+      kind: "right-click",
+      ref: "@e1",
+      sideEffectDelivered: "yes",
+      delivery: "foreground"
+    });
+    expect(calls.at(-1)?.args).toEqual(["--headed", "right-click", "@s8f3k2p9:e1"]);
 
     const typed = await driver.act(target, { kind: "type", ref: "@e2", text: "hello world" });
     expect(typed.sideEffectDelivered).toBe("maybe");
+    expect(typed.delivery).toBe("background");
     expect(calls.at(-1)?.args).toEqual(["type", "@s8f3k2p9:e2", "--stdin"]);
     expect(calls.at(-1)?.input).toBe("hello world");
 
+    const typeForeground = await driver.act(target, { kind: "type", ref: "@e2", text: " again", foreground: true });
+    expect(typeForeground.delivery).toBe("background");
+    expect(calls.at(-1)?.args).toEqual(["type", "@s8f3k2p9:e2", "--stdin"]);
+    expect(calls.at(-1)?.input).toBe(" again");
+
     const filled = await driver.act(target, { kind: "fill", ref: "@e2", text: "new value" });
     expect(filled.sideEffectDelivered).toBe("no");
+    expect(filled.delivery).toBe("background");
     expect(calls.at(-1)?.args).toEqual(["set-value", "@s8f3k2p9:e2", "new value"]);
 
-    const focused = await driver.act(target, { kind: "focus", ref: "@e1" });
+    const fillForeground = await driver.act(target, { kind: "fill", ref: "@e2", text: "clamped", foreground: true });
+    expect(fillForeground.delivery).toBe("background");
+    expect(calls.at(-1)?.args).toEqual(["set-value", "@s8f3k2p9:e2", "clamped"]);
+
+    const callsBeforeFocus = calls.length;
+    await expectOmniError(driver.act(target, { kind: "focus", ref: "@e1" }), "background_unavailable");
+    expect(calls.length).toBe(callsBeforeFocus);
+    const focused = await driver.act(target, { kind: "focus", ref: "@e1", foreground: true });
     expect(focused.kind).toBe("focus");
-    expect(calls.at(-1)?.args).toEqual(["focus", "@s8f3k2p9:e1"]);
+    expect(focused.delivery).toBe("foreground");
+    expect(calls.at(-1)?.args).toEqual(["--headed", "focus", "@s8f3k2p9:e1"]);
 
-    const pressed = await driver.act(target, { kind: "press", key: "Enter" });
-    expect(calls.at(-1)?.args).toEqual(["press", "return", "--app", "Notes"]);
+    const callsBeforePress = calls.length;
+    await expectOmniError(driver.act(target, { kind: "press", key: "Enter" }), "background_unavailable");
+    expect(calls.length).toBe(callsBeforePress);
+    const pressed = await driver.act(target, { kind: "press", key: "Enter", foreground: true });
+    expect(calls.at(-1)?.args).toEqual(["--headed", "press", "return", "--app", "Notes"]);
     expect(pressed.message).toContain("press");
+    expect(pressed.delivery).toBe("foreground");
 
-    await driver.act(target, { kind: "key", key: "Ctrl+Shift+Z" });
-    expect(calls.at(-1)?.args).toEqual(["press", "ctrl+shift+z", "--app", "Notes"]);
+    const keys = await driver.act(target, { kind: "key", key: "Ctrl+Shift+Z", foreground: true });
+    expect(calls.at(-1)?.args).toEqual(["--headed", "press", "ctrl+shift+z", "--app", "Notes"]);
+    expect(keys.delivery).toBe("foreground");
 
     const scrolled = await driver.act(target, { kind: "scroll", ref: "@e1", direction: "down", amount: 600 });
     expect(scrolled.sideEffectDelivered).toBe("yes");
+    expect(scrolled.delivery).toBe("background");
     expect(calls.at(-1)?.args).toEqual([
       "scroll",
       "@s8f3k2p9:e1",
@@ -524,21 +554,125 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     expect(calls.at(-1)?.args).toEqual(["launch", "Notes"]);
   });
 
+  it("escalates ref click once from background to --headed only when foreground is authorized", async () => {
+    const { driver, state, calls } = setup();
+    const target = parseTarget("desktop:app/Notes");
+    await driver.snapshot(target);
+
+    state.errorByCommand.set(
+      "click",
+      agErrorEnvelope(
+        "click",
+        "POLICY_DENIED",
+        "Physical input requires --headed",
+        { delivery: "not_delivered", retry: "safe" },
+        { suggestion: "Retry with --headed" }
+      )
+    );
+    const before = calls.length;
+    const escalated = await driver.act(target, { kind: "click", ref: "@e1", foreground: true });
+    expect(escalated.delivery).toBe("foreground");
+    expect(escalated.sideEffectDelivered).toBe("yes");
+    const clickCalls = calls
+      .slice(before)
+      .filter((call) => call.args[0] === "click" || call.args[0] === "--headed")
+      .map((call) => call.args);
+    expect(clickCalls).toEqual([
+      ["click", "@s8f3k2p9:e1"],
+      ["--headed", "click", "@s8f3k2p9:e1"]
+    ]);
+
+    state.errorByCommand.set(
+      "click",
+      agErrorEnvelope(
+        "click",
+        "POLICY_DENIED",
+        "Physical input requires --headed",
+        { delivery: "not_delivered", retry: "safe" },
+        { suggestion: "Retry with --headed" }
+      )
+    );
+    const beforeRejected = calls.length;
+    const rejected = await expectOmniError(
+      driver.act(target, { kind: "click", ref: "@e1" }),
+      "background_unavailable"
+    );
+    expect(rejected.retryable).toBe(true);
+    expect(rejected.sideEffectDelivered).toBe("no");
+    const rejectedClicks = calls
+      .slice(beforeRejected)
+      .filter((call) => call.args[0] === "click" || call.args[0] === "--headed");
+    expect(rejectedClicks).toHaveLength(1);
+  });
+
+  it("maps upstream focus-lock errors to window_not_focused without retrying", async () => {
+    const { driver, state, calls } = setup();
+    const target = parseTarget("desktop:app/Notes");
+    await driver.snapshot(target);
+
+    state.errorByCommand.set(
+      "click",
+      agErrorEnvelope(
+        "click",
+        "ACTION_FAILED",
+        "window is not focused",
+        { delivery: "not_delivered", retry: "safe" }
+      )
+    );
+    const before = calls.length;
+    const error = await expectOmniError(
+      driver.act(target, { kind: "click", ref: "@e1", foreground: true }),
+      "window_not_focused"
+    );
+    expect(error.retryable).toBe(false);
+    expect(error.sideEffectDelivered).toBe("no");
+    expect(error.hint).toBe("Bring the target window to the foreground (click it on the taskbar) and retry once.");
+    const clickCalls = calls
+      .slice(before)
+      .filter((call) => call.args[0] === "click" || call.args[0] === "--headed");
+    expect(clickCalls).toHaveLength(1);
+
+    state.errorByCommand.set(
+      "right-click",
+      agErrorEnvelope(
+        "right-click",
+        "WINDOW_NOT_FOCUSED",
+        "restore was already requested",
+        { delivery: "maybe", retry: "safe" }
+      )
+    );
+    const rightError = await expectOmniError(
+      driver.act(target, { kind: "right-click", ref: "@e1", foreground: true }),
+      "window_not_focused"
+    );
+    expect(rightError.retryable).toBe(false);
+    expect(rightError.sideEffectDelivered).toBe("no");
+  });
+
   it("uses focus-window without a ref and window-id for window-targeted press", async () => {
     const { driver, calls } = setup();
     const windowTarget = parseTarget("desktop:window/w-1");
     await driver.snapshot(windowTarget);
 
-    await driver.act(windowTarget, { kind: "focus" });
-    expect(calls.at(-1)?.args).toEqual(["focus-window", "--window-id", "w-1"]);
+    const beforeFocus = calls.length;
+    await expectOmniError(driver.act(windowTarget, { kind: "focus" }), "background_unavailable");
+    expect(calls.length).toBe(beforeFocus);
+    const focused = await driver.act(windowTarget, { kind: "focus", foreground: true });
+    expect(calls.at(-1)?.args).toEqual(["--headed", "focus-window", "--window-id", "w-1"]);
+    expect(focused.delivery).toBe("foreground");
 
-    await driver.act(windowTarget, { kind: "press", key: "Escape" });
-    expect(calls.at(-1)?.args).toEqual(["press", "escape", "--window-id", "w-1"]);
+    const beforePress = calls.length;
+    await expectOmniError(driver.act(windowTarget, { kind: "press", key: "Escape" }), "background_unavailable");
+    expect(calls.length).toBe(beforePress);
+    const pressed = await driver.act(windowTarget, { kind: "press", key: "Escape", foreground: true });
+    expect(calls.at(-1)?.args).toEqual(["--headed", "press", "escape", "--window-id", "w-1"]);
+    expect(pressed.delivery).toBe("foreground");
 
     const appTarget = parseTarget("desktop:app/Notes");
     await driver.snapshot(appTarget);
-    await driver.act(appTarget, { kind: "focus" });
-    expect(calls.at(-1)?.args).toEqual(["focus-window", "--app", "Notes"]);
+    const appFocused = await driver.act(appTarget, { kind: "focus", foreground: true });
+    expect(calls.at(-1)?.args).toEqual(["--headed", "focus-window", "--app", "Notes"]);
+    expect(appFocused.delivery).toBe("foreground");
   });
 
   it("rejects bare @eN refs instead of sending them to agent-desktop", async () => {
@@ -882,7 +1016,7 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
     });
   });
 
-  it("maps every action to the native 9-tool MCP surface", async () => {
+  it("maps every action to the native 9-tool MCP surface with background-first focus routing", async () => {
     const { caller, calls } = ocuStandardCaller();
     const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
     const driver = new DesktopA11yDriver({ backend });
@@ -890,14 +1024,23 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
     await driver.snapshot(target);
 
     const click = await driver.act(target, { kind: "click", ref: "@e1" });
-    expect(click).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(click).toMatchObject({
+      kind: "click",
+      ref: "@e1",
+      sideEffectDelivered: "yes",
+      delivery: "background"
+    });
     expect(calls.at(-1)).toEqual({
       name: "click",
       args: { app: "TextEdit", element_index: "1" }
     });
 
-    const rightClick = await driver.act(target, { kind: "right-click", ref: "@e1" });
+    const beforeRightClick = calls.length;
+    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    expect(calls.length).toBe(beforeRightClick);
+    const rightClick = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
     expect(rightClick.kind).toBe("right-click");
+    expect(rightClick.delivery).toBe("foreground");
     expect(calls.at(-1)).toEqual({
       name: "perform_secondary_action",
       args: { app: "TextEdit", element_index: "1", action: "Show Menu" }
@@ -905,25 +1048,56 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
 
     const typed = await driver.act(target, { kind: "type", ref: "@e2", text: "hello world" });
     expect(typed.sideEffectDelivered).toBe("yes");
+    expect(typed.delivery).toBe("background");
     expect(calls.at(-1)).toEqual({
       name: "type_text",
       args: { app: "TextEdit", text: "hello world" }
     });
 
+    const typedForeground = await driver.act(target, {
+      kind: "type",
+      ref: "@e2",
+      text: " again",
+      foreground: true
+    });
+    expect(typedForeground.delivery).toBe("background");
+    expect(calls.at(-1)).toEqual({
+      name: "type_text",
+      args: { app: "TextEdit", text: " again" }
+    });
+
     const filled = await driver.act(target, { kind: "fill", ref: "@e2", text: "replaced" });
     expect(filled.sideEffectDelivered).toBe("yes");
+    expect(filled.delivery).toBe("background");
     expect(calls.at(-1)).toEqual({
       name: "set_value",
       args: { app: "TextEdit", element_index: "2", value: "replaced" }
     });
 
-    await driver.act(target, { kind: "press", key: "Return" });
+    const filledForeground = await driver.act(target, {
+      kind: "fill",
+      ref: "@e2",
+      text: "foregrounded",
+      foreground: true
+    });
+    expect(filledForeground.delivery).toBe("background");
+    expect(calls.at(-1)).toEqual({
+      name: "set_value",
+      args: { app: "TextEdit", element_index: "2", value: "foregrounded" }
+    });
+
+    const beforePress = calls.length;
+    await expectOmniError(driver.act(target, { kind: "press", key: "Return" }), "background_unavailable");
+    expect(calls.length).toBe(beforePress);
+    const pressed = await driver.act(target, { kind: "press", key: "Return", foreground: true });
+    expect(pressed.delivery).toBe("foreground");
     expect(calls.at(-1)).toEqual({
       name: "press_key",
       args: { app: "TextEdit", key: "Return" }
     });
 
-    await driver.act(target, { kind: "scroll", ref: "@e1", direction: "down", amount: 300 });
+    const scrolled = await driver.act(target, { kind: "scroll", ref: "@e1", direction: "down", amount: 300 });
+    expect(scrolled.delivery).toBe("background");
     expect(calls.at(-1)).toEqual({
       name: "scroll",
       args: { app: "TextEdit", element_index: "1", direction: "down", pages: 1 }
@@ -933,6 +1107,58 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
     await expect(driver.act(target, { kind: "hover", ref: "@e1" })).rejects.toMatchObject({
       code: "unsupported_capability"
     });
+  });
+
+  it("maps focus-lock MCP errors to window_not_focused and retries background-first click once", async () => {
+    for (const text of [
+      "window_not_focused",
+      "window is not focused",
+      "restore was already requested",
+      "SetForegroundWindow failed",
+      "Windows foreground lock prevented activation"
+    ]) {
+      const { caller } = makeStrictOcuCaller((name) => {
+        if (name === "get_app_state") {
+          return { content: [{ type: "text", text }], isError: true };
+        }
+        return ocuText("{}");
+      });
+      const driver = new DesktopA11yDriver({
+        backend: new OpenComputerUseMcpBackend({ caller, platform: "win32" })
+      });
+      const error = await expectOmniError(
+        driver.snapshot(parseTarget("desktop:app/TextEdit")),
+        "window_not_focused"
+      );
+      expect(error.retryable).toBe(false);
+      expect(error.sideEffectDelivered).toBe("no");
+      expect(error.hint).toBe("Bring the target window to the foreground (click it on the taskbar) and retry once.");
+    }
+
+    let clickAttempts = 0;
+    const { caller, calls } = makeStrictOcuCaller((name) => {
+      if (name === "get_app_state") return ocuText(OCU_SNAPSHOT_TEXT);
+      if (name === "click") {
+        clickAttempts += 1;
+        if (clickAttempts === 1) {
+          return {
+            content: [{ type: "text", text: "background_unavailable: requires foreground" }],
+            isError: true
+          };
+        }
+        return ocuText(JSON.stringify({ ok: true }));
+      }
+      return ocuText("{}");
+    });
+    const driver = new DesktopA11yDriver({
+      backend: new OpenComputerUseMcpBackend({ caller, platform: "darwin" })
+    });
+    const target = parseTarget("desktop:app/TextEdit");
+    await driver.snapshot(target);
+    const escalated = await driver.act(target, { kind: "click", ref: "@e1", foreground: true });
+    expect(escalated.delivery).toBe("foreground");
+    expect(clickAttempts).toBe(2);
+    expect(calls.filter((call) => call.name === "click")).toHaveLength(2);
   });
 
   it("captures screenshots with include_ax false and include_screenshot true", async () => {
@@ -1170,16 +1396,29 @@ describe("orca computer real CLI compatibility", () => {
     expect(snap.refs["@e4"]).toMatchObject({ role: "Button", name: "Continue", key: "cli-index-45" });
 
     const clicked = await driver.act(target, { kind: "click", ref: "@e1" });
-    expect(clicked).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
+    expect(clicked).toMatchObject({
+      kind: "click",
+      ref: "@e1",
+      sideEffectDelivered: "yes",
+      delivery: "background"
+    });
     expect(calls.at(-1)?.args).toEqual([
       "computer", "click", "--app", "chrome", "--element-index", "42", "--no-screenshot", "--json"
     ]);
 
-    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
-    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
+    const beforeRightClick = calls.length;
+    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    expect(calls.length).toBe(beforeRightClick);
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
+    expect(rightClicked).toMatchObject({
+      kind: "right-click",
+      ref: "@e1",
+      sideEffectDelivered: "yes",
+      delivery: "foreground"
+    });
     expect(calls.at(-1)?.args).toEqual([
       "computer", "click", "--app", "chrome", "--element-index", "42",
-      "--mouse-button", "right", "--no-screenshot", "--json"
+      "--mouse-button", "right", "--no-screenshot", "--restore-window", "--json"
     ]);
   });
 
@@ -1271,16 +1510,192 @@ describe("orca computer real CLI compatibility", () => {
     expect(calls.at(-1)?.args).toEqual(["computer", "launch-app", "chrome", "--json"]);
   });
 
-  it("keeps orca right-click --mouse-button right --no-screenshot --json intact", async () => {
+  it("requires foreground for right-click and passes --restore-window only on that path", async () => {
     const { exec, calls } = createOrcaSimulator();
     const driver = new DesktopA11yDriver({ exec, platform: "windows" });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
-    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1" });
-    expect(rightClicked).toMatchObject({ kind: "right-click", ref: "@e1", sideEffectDelivered: "yes" });
+
+    const before = calls.length;
+    const rejected = await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    expect(rejected.sideEffectDelivered).toBe("no");
+    expect(calls.length).toBe(before);
+
+    const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
+    expect(rightClicked).toMatchObject({
+      kind: "right-click",
+      ref: "@e1",
+      sideEffectDelivered: "yes",
+      delivery: "foreground"
+    });
     expect(calls.at(-1)?.args).toEqual([
       "computer", "click", "--app", "chrome", "--element-index", "42",
-      "--mouse-button", "right", "--no-screenshot", "--json"
+      "--mouse-button", "right", "--no-screenshot", "--restore-window", "--json"
     ]);
+  });
+
+  it("escalates ref click once and never adds --restore-window for fill/type", async () => {
+    let failBackgroundClick = true;
+    const clickCalls: string[][] = [];
+    const treeText = [
+      'Window "Google Chrome"',
+      '  [42] Button "Stream"',
+      '  [44] TextField "Search" value="hello"'
+    ].join("\n");
+    const { exec, calls } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 3 } } });
+      }
+      if (args[1] === "click") {
+        clickCalls.push([...args]);
+        if (failBackgroundClick && !args.includes("--restore-window")) {
+          failBackgroundClick = false;
+          return { stdout: "", stderr: "background_unavailable: requires foreground", exitCode: 1 };
+        }
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "click completed" });
+      }
+      if (args[1] === "set-value" || args[1] === "type-text") {
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: `${args[1]} completed` });
+      }
+      return undefined;
+    });
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+
+    const escalated = await driver.act(target, { kind: "click", ref: "@e1", foreground: true });
+    expect(escalated.delivery).toBe("foreground");
+    expect(clickCalls).toHaveLength(2);
+    expect(clickCalls[0]).toEqual([
+      "computer", "click", "--app", "chrome",
+      "--element-index", "42", "--no-screenshot", "--json"
+    ]);
+    expect(clickCalls[1]).toEqual([
+      "computer", "click", "--app", "chrome",
+      "--element-index", "42", "--no-screenshot", "--restore-window", "--json"
+    ]);
+
+    const beforeFill = calls.length;
+    const filled = await driver.act(target, { kind: "fill", ref: "@e2", text: "query", foreground: true });
+    expect(filled.delivery).toBe("background");
+    expect(filled.sideEffectDelivered).toBe("yes");
+    const fillCall = calls.slice(beforeFill).find((call) => call.args[1] === "set-value");
+    expect(fillCall?.args).not.toContain("--restore-window");
+    expect(fillCall?.args).toEqual([
+      "computer", "set-value", "--app", "chrome",
+      "--element-index", "44", "--value", "query", "--no-screenshot", "--json"
+    ]);
+
+    const beforeType = calls.length;
+    const typed = await driver.act(target, { kind: "type", ref: "@e2", text: " more", foreground: true });
+    expect(typed.delivery).toBe("background");
+    const typeCall = calls.slice(beforeType).find((call) => call.args[1] === "type-text");
+    expect(typeCall?.args).not.toContain("--restore-window");
+  });
+
+  it("maps orca focus-lock failures to window_not_focused without retrying", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    for (const message of [
+      "window_not_focused",
+      "window is not focused",
+      "restore was already requested",
+      "SetForegroundWindow failed (error 5)",
+      "Windows foreground lock: cannot set foreground window"
+    ]) {
+      const clickCalls: string[][] = [];
+      const { exec } = makeExec((command, args) => {
+        if (command !== "orca" || args[0] !== "computer") return undefined;
+        if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+        if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+        if (args[1] === "list-apps") {
+          return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+        }
+        if (args[1] === "get-app-state") {
+          return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 1 } } });
+        }
+        if (args[1] === "click") {
+          clickCalls.push([...args]);
+          return { stdout: "", stderr: message, exitCode: 1 };
+        }
+        return undefined;
+      });
+      const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+      const target = parseTarget("desktop:app/chrome");
+      await driver.snapshot(target);
+      const error = await expectOmniError(
+        driver.act(target, { kind: "click", ref: "@e1", foreground: true }),
+        "window_not_focused"
+      );
+      expect(error.retryable).toBe(false);
+      expect(error.sideEffectDelivered).toBe("no");
+      expect(error.hint).toBe("Bring the target window to the foreground (click it on the taskbar) and retry once.");
+      expect(clickCalls).toHaveLength(1);
+    }
+  });
+
+  it("maps window_not_focused error payloads and prefers upstream action.delivery", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    let clickResponse: ExecCommandResult | undefined;
+    const { exec } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 1 } } });
+      }
+      if (args[1] === "click") return clickResponse;
+      return undefined;
+    });
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+
+    clickResponse = jsonOk({
+      ok: false,
+      error: {
+        code: "window_not_focused",
+        message: "target window is not focused",
+        retryable: true,
+        sideEffectDelivered: "maybe"
+      }
+    });
+    const error = await expectOmniError(
+      driver.act(target, { kind: "click", ref: "@e1" }),
+      "window_not_focused"
+    );
+    expect(error.retryable).toBe(false);
+    expect(error.sideEffectDelivered).toBe("no");
+    expect(error.hint).toBe("Bring the target window to the foreground (click it on the taskbar) and retry once.");
+
+    clickResponse = jsonOk({
+      ok: true,
+      sideEffectDelivered: "yes",
+      action: { delivery: "foreground" },
+      message: "clicked"
+    });
+    const overridden = await driver.act(target, { kind: "click", ref: "@e1" });
+    expect(overridden.delivery).toBe("foreground");
+  });
+
+  it("reports background_unavailable when a foreground window is not authorized", async () => {
+    const { exec } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+    const error = await expectOmniError(driver.act(target, { kind: "focus" }), "background_unavailable");
+    expect(error.retryable).toBe(true);
+    expect(error.sideEffectDelivered).toBe("no");
+
+    const focused = await driver.act(target, { kind: "focus", foreground: true });
+    expect(focused.delivery).toBe("foreground");
   });
 });

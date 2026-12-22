@@ -4,6 +4,7 @@ import {
   OmniError,
   OmniRouter,
   createMockRouter,
+  formatTarget,
   type OmniEnvelope,
   type OmniSuccessEnvelope,
   type SnapshotView
@@ -523,6 +524,90 @@ describe("OmniRouter + MockDriver", () => {
     const invalidTarget = await router.session({ op: "acquire", target: "browser:firefox" });
     expect(invalidTarget.ok).toBe(false);
     if (!invalidTarget.ok) expect(invalidTarget.error.code).toBe("invalid_argument");
+  });
+
+  it("reports background/foreground delivery and inherits foreground session leases unless overridden", async () => {
+    const router = createMockRouter();
+    const target = "desktop:app/Notes";
+    const snap = unwrap(await router.snapshot(target));
+    const saveRef = refFor(snap.snapshot, "Save");
+
+    const defaultAct = unwrap(await router.act(target, { kind: "right-click", ref: saveRef }));
+    expect(defaultAct.data?.delivery).toBe("background");
+
+    const acquired = unwrap(
+      await router.session({ op: "acquire", target, sessionId: "s_fg", foreground: true, ttlMs: 60_000 })
+    );
+    expect(acquired.data?.lease?.foreground).toBe(true);
+
+    const inherited = unwrap(
+      await router.act(target, { kind: "right-click", ref: saveRef, sessionId: "s_fg" })
+    );
+    expect(inherited.data?.delivery).toBe("foreground");
+
+    const overridden = unwrap(
+      await router.act(target, { kind: "right-click", ref: saveRef, foreground: false, sessionId: "s_fg" })
+    );
+    expect(overridden.data?.delivery).toBe("background");
+
+    await unwrap(await router.session({ op: "release", sessionId: "s_fg" }));
+
+    const edgeTarget = "desktop:window/101";
+    const bgLease = unwrap(
+      await router.session({ op: "acquire", target: edgeTarget, sessionId: "s_bg", foreground: false, ttlMs: 60_000 })
+    );
+    expect(bgLease.data?.lease?.foreground).toBe(false);
+    const edgeSnap = unwrap(await router.snapshot(edgeTarget, { sessionId: "s_bg" }));
+    const windowSaveRef = refFor(edgeSnap.snapshot, "Save");
+    const background = unwrap(
+      await router.act(edgeTarget, { kind: "right-click", ref: windowSaveRef, sessionId: "s_bg" })
+    );
+    expect(background.data?.delivery).toBe("background");
+    const oneStepForeground = unwrap(
+      await router.act(edgeTarget, {
+        kind: "right-click",
+        ref: windowSaveRef,
+        foreground: true,
+        sessionId: "s_bg"
+      })
+    );
+    expect(oneStepForeground.data?.delivery).toBe("foreground");
+  });
+
+  it("invokes optional onSessionRelease hooks best-effort on release", async () => {
+    const router = new OmniRouter();
+    const releasedHooks: Array<{ target: string; sessionId: string; foreground: boolean | undefined }> = [];
+    router.registerDriver({
+      surface: "browser",
+      capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
+      targets: () => [{ target: "browser:chrome:1", surface: "browser" }],
+      snapshot: async () => {
+        throw new OmniError("unsupported_capability", "unused");
+      },
+      act: async () => {
+        throw new OmniError("unsupported_capability", "unused");
+      },
+      wait: async () => {
+        throw new OmniError("unsupported_capability", "unused");
+      },
+      screenshot: async () => {
+        throw new OmniError("unsupported_capability", "unused");
+      },
+      onSessionRelease: (target, lease) => {
+        releasedHooks.push({ target: formatTarget(target), sessionId: lease.sessionId, foreground: lease.foreground });
+        throw new Error("cleanup failed");
+      }
+    });
+
+    const acquired = unwrap(
+      await router.session({ op: "acquire", target: "browser:chrome:1", sessionId: "s_hook", foreground: true })
+    );
+    expect(acquired.ok).toBe(true);
+    const released = unwrap(await router.session({ op: "release", sessionId: "s_hook" }));
+    expect(released.data?.active).toBe(false);
+    expect(releasedHooks).toEqual([
+      { target: "browser:chrome:1", sessionId: "s_hook", foreground: true }
+    ]);
   });
 
   it("handles remote-prefixed targets through the mock driver", async () => {

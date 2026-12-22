@@ -1,4 +1,5 @@
 import type { SideEffectDelivered } from "./errors.js";
+import type { SessionLease } from "./session.js";
 import type { Surface, ParsedTarget } from "./target.js";
 import type { SnapshotBuildResult, SnapshotOptions } from "./tree.js";
 
@@ -55,6 +56,7 @@ export interface ActResult {
   kind: string;
   ref?: string;
   sideEffectDelivered: SideEffectDelivered;
+  readonly delivery?: "background" | "foreground";
   message?: string;
   data?: Record<string, unknown>;
 }
@@ -108,5 +110,6 @@ export interface OmniDriver {
   act(target: ParsedTarget, req: ActRequest): Promise<ActResult>;
   wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult>;
   screenshot(target: ParsedTarget, req?: ScreenshotRequest): Promise<ScreenshotResult>;
+  onSessionRelease?(target: ParsedTarget, lease: SessionLease): void | Promise<void>;
   close?(): Promise<void>;
 }

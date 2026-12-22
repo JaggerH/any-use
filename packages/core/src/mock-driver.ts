@@ -630,7 +630,10 @@ export class MockDriver implements OmniDriver {
         throw new OmniError("invalid_argument", `Unsupported action kind "${kind}"`);
     }
     this.writeWorld(world);
-    return result;
+    return {
+      ...result,
+      delivery: req.foreground === true ? "foreground" : "background"
+    };
   }
 
   private click(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
