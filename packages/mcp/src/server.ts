@@ -209,7 +209,8 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         target: z.string().optional().describe("Target URI (required for acquire; optional for release/status)"),
         sessionId: z.string().optional().describe("Existing or requested lease id"),
         owner: z.string().optional().describe("Human/agent label recorded on the lease"),
-        ttlMs: z.number().int().positive().optional().describe("Lease time-to-live in milliseconds (default 300000)")
+        ttlMs: z.number().int().positive().optional().describe("Lease time-to-live in milliseconds (default 300000)"),
+        foreground: z.boolean().optional().describe("Allow steps in this lease to fall back to foreground when background is unavailable")
       }
     },
     async (args) => {
@@ -218,7 +219,8 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         target: args.target,
         sessionId: args.sessionId,
         owner: args.owner,
-        ttlMs: args.ttlMs
+        ttlMs: args.ttlMs,
+        foreground: args.foreground
       });
       return envelopeToToolResult(envelope);
     }

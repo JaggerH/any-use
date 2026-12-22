@@ -8,6 +8,7 @@ export interface SessionLease {
   sessionId: string;
   target: string;
   owner?: string;
+  foreground?: boolean;
   acquiredAt: number;
   expiresAt: number;
   ttlMs: number;
@@ -80,6 +81,7 @@ export interface AcquireOptions {
   sessionId?: string;
   owner?: string;
   ttlMs?: number;
+  foreground?: boolean;
 }
 
 export interface ReleaseOptions {
@@ -157,7 +159,8 @@ export class SessionLeaseManager {
       target: canonical,
       acquiredAt: existingTarget?.acquiredAt ?? now,
       expiresAt: now + ttlMs,
-      ttlMs
+      ttlMs,
+      foreground: Boolean(opts.foreground)
     };
     if (opts.owner !== undefined && opts.owner.trim() !== "") lease.owner = opts.owner.trim();
     const next = leases.filter((item) => item.sessionId !== sessionId);

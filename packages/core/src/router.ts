@@ -45,6 +45,7 @@ export interface SessionRequest {
   sessionId?: string;
   owner?: string;
   ttlMs?: number;
+  foreground?: boolean;
 }
 
 export interface SessionData {
@@ -269,7 +270,7 @@ export class OmniRouter {
     try {
       parsed = parseTarget(targetRaw);
       const canonical = formatTarget(parsed);
-      this.sessions.checkAccess(canonical, req?.sessionId);
+      const lease = this.sessions.checkAccess(canonical, req?.sessionId);
       const driver = this.requireDriver(parsed.surface);
       await this.ensureCapability(driver, "act");
       if (!req || typeof req.kind !== "string" || req.kind.trim() === "") {
@@ -277,7 +278,11 @@ export class OmniRouter {
           hint: "Supported kinds: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"
         });
       }
-      const result = await driver.act(parsed, req);
+      const effectiveReq: ActRequest =
+        req.foreground === undefined && lease?.foreground === true
+          ? { ...req, foreground: true }
+          : req;
+      const result = await driver.act(parsed, effectiveReq);
       return { ok: true, target: canonical, data: result };
     } catch (error) {
       return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
@@ -347,7 +352,8 @@ export class OmniRouter {
           const lease = this.sessions.acquire(req.target, {
             sessionId: req.sessionId,
             owner: req.owner,
-            ttlMs: req.ttlMs
+            ttlMs: req.ttlMs,
+            foreground: req.foreground
           });
           return { ok: true, target: lease.target, data: { lease, active: true } };
         }
@@ -356,6 +362,7 @@ export class OmniRouter {
             throw new OmniError("invalid_argument", 'session release requires "target" or "sessionId"');
           }
           const lease = this.sessions.release({ target: req.target, sessionId: req.sessionId });
+          await this.notifySessionRelease(lease);
           return { ok: true, target: lease.target, data: { lease, active: false } };
         }
         case "list": {
@@ -381,6 +388,16 @@ export class OmniRouter {
       }
     } catch (error) {
       return toErrorEnvelope(error, targetForError);
+    }
+  }
+
+  private async notifySessionRelease(lease: SessionLease): Promise<void> {
+    try {
+      const parsed = parseTarget(lease.target);
+      const driver = this.drivers.get(parsed.surface);
+      if (driver?.onSessionRelease !== undefined) await driver.onSessionRelease(parsed, lease);
+    } catch {
+      // Best-effort cleanup: release must always succeed even if the hook fails.
     }
   }
 }

@@ -24,6 +24,22 @@ describe("SessionLeaseManager", () => {
     expect(manager.status("browser:chrome:1")).toBeNull();
   });
 
+  it("records the foreground policy on leases with background default", () => {
+    const manager = new SessionLeaseManager();
+    const background = manager.acquire("browser:chrome:1", { sessionId: "s_bg" });
+    expect(background.foreground).toBe(false);
+
+    const foreground = manager.acquire("browser:edge", { sessionId: "s_fg", foreground: true });
+    expect(foreground.foreground).toBe(true);
+
+    const status = manager.status({ sessionId: "s_fg" });
+    expect(status?.foreground).toBe(true);
+    expect(manager.list().find((lease) => lease.sessionId === "s_bg")?.foreground).toBe(false);
+
+    const renewed = manager.acquire("browser:edge", { sessionId: "s_fg", foreground: false });
+    expect(renewed.foreground).toBe(false);
+  });
+
   it("supports releasing by target and rejects invalid release requests", () => {
     const manager = new SessionLeaseManager();
     manager.acquire("browser:chrome:1");

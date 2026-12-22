@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createMockRouter, type OmniEnvelope, type OmniSuccessEnvelope, type SnapshotView } from "@omni-use/core";
+import { OmniError, OmniRouter, createMockRouter, type OmniEnvelope, type OmniSuccessEnvelope, type SnapshotView } from "@omni-use/core";
 import {
   HTTP_HEADERS_TIMEOUT_MS,
   HTTP_KEEP_ALIVE_TIMEOUT_MS,
@@ -78,6 +78,20 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect(actTool?.inputSchema.required).toEqual(expect.arrayContaining(["target", "kind"]));
       const sessionTool = listed.tools.find((tool) => tool.name === "omni_session");
       expect(sessionTool?.inputSchema.required).toContain("op");
+      const sessionSchema = sessionTool?.inputSchema as {
+        properties?: Record<string, { type?: string; enum?: string[] }>;
+      };
+      expect(sessionSchema.properties?.foreground).toBeDefined();
+      expect(sessionSchema.properties?.foreground?.type).toBe("boolean");
+      expect(Object.keys(sessionSchema.properties ?? {}).sort()).toEqual([
+        "foreground",
+        "op",
+        "owner",
+        "sessionId",
+        "target",
+        "ttlMs"
+      ]);
+      expect(OMNI_MCP_TOOL_NAMES).toHaveLength(6);
 
       const prompts = await client.listPrompts().catch(() => ({ prompts: [] }));
       expect(prompts.prompts).toEqual([]);
@@ -236,6 +250,111 @@ describe("omni-use MCP server (in-memory transport)", () => {
       await close();
     }
   }, 15_000);
+
+  it("passes foreground session leases through omni_session and inherits them in omni_act", async () => {
+    const router = createMockRouter();
+    const { client, close } = await connectClient(router);
+    try {
+      const acquired = expectOk(parseToolResult(await client.callTool({
+        name: "omni_session",
+        arguments: {
+          op: "acquire",
+          target: "desktop:app/Notes",
+          sessionId: "s_mcp_fg",
+          foreground: true,
+          ttlMs: 60_000
+        }
+      })));
+      const lease = (acquired.data as { lease: { sessionId: string; foreground: boolean } }).lease;
+      expect(lease.foreground).toBe(true);
+
+      const snap = expectOk(parseToolResult(await client.callTool({
+        name: "omni_snapshot",
+        arguments: { target: "desktop:app/Notes", sessionId: "s_mcp_fg", fullTree: true }
+      })));
+      const saveRef = refByName(snap.snapshot as SnapshotView, "Save");
+
+      const inherited = expectOk(parseToolResult(await client.callTool({
+        name: "omni_act",
+        arguments: {
+          target: "desktop:app/Notes",
+          kind: "right-click",
+          ref: saveRef,
+          sessionId: "s_mcp_fg"
+        }
+      })));
+      expect(inherited.data).toMatchObject({
+        kind: "right-click",
+        ref: saveRef,
+        delivery: "foreground"
+      });
+
+      const overridden = expectOk(parseToolResult(await client.callTool({
+        name: "omni_act",
+        arguments: {
+          target: "desktop:app/Notes",
+          kind: "right-click",
+          ref: saveRef,
+          foreground: false,
+          sessionId: "s_mcp_fg"
+        }
+      })));
+      expect((overridden.data as { delivery: string }).delivery).toBe("background");
+
+      const released = expectOk(parseToolResult(await client.callTool({
+        name: "omni_session",
+        arguments: { op: "release", sessionId: "s_mcp_fg" }
+      })));
+      expect((released.data as { active: boolean }).active).toBe(false);
+    } finally {
+      await close();
+    }
+  });
+
+  it("serializes window_not_focused errors with retryable false and sideEffectDelivered no", async () => {
+    const router = new OmniRouter();
+    router.registerDriver({
+      surface: "desktop",
+      capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
+      targets: () => [{ target: "desktop:app/Notes", surface: "desktop" }],
+      snapshot: async () => {
+        throw new Error("unused");
+      },
+      act: async () => {
+        throw new OmniError("window_not_focused", "The target window is not focused.", {
+          retryable: false,
+          sideEffectDelivered: "no",
+          hint: "Bring the target window to the foreground (click it on the taskbar) and retry once."
+        });
+      },
+      wait: async () => {
+        throw new Error("unused");
+      },
+      screenshot: async () => {
+        throw new Error("unused");
+      }
+    });
+    const { client, close } = await connectClient(router);
+    try {
+      const failed = parseToolResult(await client.callTool({
+        name: "omni_act",
+        arguments: { target: "desktop:app/Notes", kind: "right-click", ref: "@e1" }
+      }));
+      expect(failed.isError).toBe(true);
+      expect(failed.envelope.ok).toBe(false);
+      if (!failed.envelope.ok) {
+        expect(failed.envelope.error).toEqual({
+          code: "window_not_focused",
+          message: "The target window is not focused.",
+          retryable: false,
+          sideEffectDelivered: "no",
+          hint: "Bring the target window to the foreground (click it on the taskbar) and retry once."
+        });
+      }
+    } finally {
+      await close();
+    }
+  });
 
   it("serializes invalid target and validation errors as machine-readable enums", async () => {
     const { client, close } = await connectClient(createMockRouter());

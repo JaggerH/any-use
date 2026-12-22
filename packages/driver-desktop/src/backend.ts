@@ -37,6 +37,7 @@ export interface DesktopBackend {
 }
 
 export const FOREGROUND_APPROVAL_HINT = "Pass foreground:true only with explicit user approval.";
+export const WINDOW_NOT_FOCUSED_HINT = "Bring the target window to the foreground (click it on the taskbar) and retry once.";
 export const DEFAULT_COMMAND_TIMEOUT_MS = 15_000;
 export const UNSUPPORTED_ENGINE_HINT =
   "Install an official desktop engine (e.g. agent-desktop, open-computer-use, or orca computer).";
@@ -72,6 +73,77 @@ export function backgroundUnavailableError(): OmniError {
   return new OmniError("background_unavailable", "This desktop action only supports foreground coordinates/input and cannot run in the background.", {
     retryable: true, sideEffectDelivered: "no", hint: FOREGROUND_APPROVAL_HINT
   });
+}
+export function windowNotFocusedError(message = "The target window could not be brought to the foreground."): OmniError {
+  return new OmniError("window_not_focused", message, {
+    retryable: false, sideEffectDelivered: "no", hint: WINDOW_NOT_FOCUSED_HINT
+  });
+}
+
+const WINDOW_NOT_FOCUSED_PATTERN =
+  /window_not_focused|window is not focused|not focused|restore was already requested|setforegroundwindow|set foreground window|foreground lock|foreground window lock|allowsetforegroundwindow|foreground activation/i;
+
+export function isWindowNotFocusedText(...parts: Array<string | null | undefined>): boolean {
+  return WINDOW_NOT_FOCUSED_PATTERN.test(parts.filter((part) => typeof part === "string" && part !== "").join(" "));
+}
+
+/** Three-tier desktop focus policy: never-switch, background-first, or foreground-required. */
+export type ActFocusTier = "background" | "background-first" | "foreground";
+
+export function classifyActFocusTier(kind: string, hasRef: boolean): ActFocusTier {
+  switch (kind) {
+    case "fill":
+    case "type":
+      return "background";
+    case "click":
+    case "scroll":
+    case "press":
+    case "key":
+      return hasRef ? "background-first" : "foreground";
+    case "right-click":
+    case "focus":
+      return "foreground";
+    default:
+      return "background-first";
+  }
+}
+
+export function isBackgroundUnavailableNoSideEffect(error: unknown): boolean {
+  return error instanceof OmniError && error.code === "background_unavailable" && error.sideEffectDelivered === "no";
+}
+
+type ActDelivery = "background" | "foreground";
+
+function actDeliveryOf(value: unknown): ActDelivery | undefined {
+  if (typeof value !== "string") return undefined;
+  const lowered = value.trim().toLowerCase();
+  return lowered === "background" || lowered === "foreground" ? lowered : undefined;
+}
+
+/** Read upstream `action.delivery` (or an explicit channel delivery) when present. */
+export function extractActDelivery(...sources: unknown[]): ActDelivery | undefined {
+  for (const source of sources) {
+    if (!isRec(source)) continue;
+    if (isRec(source.action)) {
+      const actionDelivery = actDeliveryOf(source.action.delivery);
+      if (actionDelivery !== undefined) return actionDelivery;
+    }
+    if (isRec(source.data) && isRec(source.data.action)) {
+      const nestedDelivery = actDeliveryOf(source.data.action.delivery);
+      if (nestedDelivery !== undefined) return nestedDelivery;
+    }
+    if (isRec(source.result) && isRec(source.result.action)) {
+      const resultDelivery = actDeliveryOf(source.result.action.delivery);
+      if (resultDelivery !== undefined) return resultDelivery;
+    }
+    const direct = actDeliveryOf(source.delivery);
+    if (direct !== undefined) return direct;
+  }
+  return undefined;
+}
+
+export function withActDelivery(result: ActResult, fallback: ActDelivery): ActResult {
+  return result.delivery !== undefined ? result : { ...result, delivery: fallback };
 }
 
 /** Default runner over node:child_process.execFile; non-zero exits resolve with metadata. */
@@ -141,10 +213,11 @@ function errorFromText(text: string, platform: DesktopPlatform, context: string,
   const trimmed = text.trim();
   const lower = trimmed.toLowerCase();
   const msg = trimmed !== "" ? `${context}: ${trimmed.slice(0, 500)}` : `${context}: command failed`;
+  if (isWindowNotFocusedText(trimmed)) return windowNotFocusedError(msg);
   if (/permission denied|not authori[sz]ed|assistive access|accessibility permission|screen recording|operation not permitted|tcc|unauthorized/.test(lower)) {
     return permissionDeniedError(platform, lower.includes("screen") ? ["screenRecording"] : ["accessibility"]);
   }
-  if (/background unavailable|requires foreground|needs foreground|foreground required|restore-window required/.test(lower)) {
+  if (/background_unavailable|background unavailable|requires foreground|needs foreground|foreground required|restore-window required|requires --headed|requires headed/.test(lower)) {
     return backgroundUnavailableError();
   }
   if (/timed out|timeout|wait_timeout/.test(lower)) {
@@ -163,6 +236,10 @@ function errorFromPayload(payload: Record<string, unknown>, platform: DesktopPla
   const raw = payload.error;
   if (!isRec(raw)) return errorFromText(firstStr(raw, payload.message) ?? "", platform, context);
   const code = isOmniCode(raw.code) ? raw.code : undefined;
+  const rawMessage = firstStr(raw.message, raw.detail, payload.message);
+  if (code === "window_not_focused" || isWindowNotFocusedText(firstStr(raw.code), rawMessage)) {
+    return windowNotFocusedError(rawMessage ?? `${context} failed`);
+  }
   const options: OmniErrorOptions = {};
   if (typeof raw.retryable === "boolean") options.retryable = raw.retryable;
   const sideEffect = sideEffectOf(raw.sideEffectDelivered);
@@ -186,10 +263,14 @@ function parseActionResult(result: ExecCommandResult, req: ActRequest, platform:
   if (payload === undefined) return { ...base, sideEffectDelivered: defaultEffect, message: firstStr(result.stdout) ?? `${req.kind} completed` };
   if (isRec(payload)) {
     if (payload.ok === false || payload.error !== undefined) throw errorFromPayload(payload, platform, context);
+    const dataRecord = isRec(payload.data) ? payload.data : undefined;
+    const resultRecord = isRec(payload.result) ? payload.result : undefined;
+    const delivery = extractActDelivery(payload, dataRecord, resultRecord);
     return {
       ...base,
       sideEffectDelivered: sideEffectOf(payload.sideEffectDelivered) ?? defaultEffect,
       message: firstStr(payload.message, payload.summary, payload.status) ?? `${req.kind} completed`,
+      ...(delivery !== undefined ? { delivery } : {}),
       ...(isRec(payload.data) ? { data: payload.data } : {})
     };
   }
@@ -820,66 +901,122 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   }
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
-    await this.ensurePermission("accessibility");
     const kind = req.kind;
-    const cli = await this.resolveTargetArgs(target);
-    const restore = req.foreground === true ? ["--restore-window"] : [];
-    const noScreenshot = this.kind === "orca-computer" ? ["--no-screenshot"] : [];
     const index = this.elementIndexFor(target, context);
-    const element = index !== undefined ? ["--element-index", String(index)] : [];
-    let args: string[];
+    const hasRef = index !== undefined;
+    const noScreenshot = this.kind === "orca-computer" ? ["--no-screenshot"] : [];
+    const element = hasRef ? ["--element-index", String(index)] : [];
+    let keyName = "";
+    let direction = "down";
+    let pages = 1;
+    let openAppName = "";
+
     switch (kind) {
       case "click":
-        if (index === undefined) throw new OmniError("invalid_argument", '"click" requires "ref" (e.g. @e1 from snapshot)');
-        args = ["click", ...cli, ...element, ...noScreenshot, ...restore];
+        if (!hasRef) throw new OmniError("invalid_argument", '"click" requires "ref" (e.g. @e1 from snapshot)');
         break;
       case "right-click":
-        if (index === undefined) throw new OmniError("invalid_argument", '"right-click" requires "ref" (e.g. @e1 from snapshot)');
-        args = this.kind === "orca-computer"
-          ? ["click", ...cli, ...element, "--mouse-button", "right", ...noScreenshot, ...restore]
-          : ["right-click", ...cli, ...element, ...restore];
+        if (!hasRef) throw new OmniError("invalid_argument", '"right-click" requires "ref" (e.g. @e1 from snapshot)');
         break;
       case "type":
-        if (req.text === undefined || req.text.length === 0) throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
-        args = ["type-text", ...cli, ...element, "--text", req.text, ...noScreenshot, ...restore];
+        if (req.text === undefined || req.text.length === 0) {
+          throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
+        }
         break;
       case "fill":
         if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
-        if (index === undefined) throw new OmniError("invalid_argument", '"fill" requires "ref" (e.g. @e1 from snapshot)');
-        args = ["set-value", ...cli, ...element, "--value", req.text, ...noScreenshot, ...restore];
+        if (!hasRef) throw new OmniError("invalid_argument", '"fill" requires "ref" (e.g. @e1 from snapshot)');
         break;
       case "press":
-      case "key": {
-        const keyName = (req.key ?? req.text ?? "").trim();
+      case "key":
+        keyName = (req.key ?? req.text ?? "").trim();
         if (keyName === "") throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
-        args = ["press-key", ...cli, "--key", mapKey(keyName), ...noScreenshot, ...restore];
         break;
-      }
       case "scroll": {
-        const direction = req.direction ?? "down";
-        if (!["up", "down", "left", "right"].includes(direction)) throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+        direction = req.direction ?? "down";
+        if (!["up", "down", "left", "right"].includes(direction)) {
+          throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+        }
         const amount = req.amount ?? 300;
-        if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) throw new OmniError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
-        args = ["scroll", ...cli, ...element, "--direction", direction, "--pages", String(Math.max(1, Math.ceil(amount / 300))), ...noScreenshot, ...restore];
+        if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+          throw new OmniError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
+        }
+        pages = Math.max(1, Math.ceil(amount / 300));
         break;
       }
       case "focus":
-        if (index !== undefined) args = ["click", ...cli, ...element, ...noScreenshot, ...restore];
-        else if (target.kind === "app") args = this.launchAppArgs(target.id, restore);
-        else if (req.foreground === true) args = ["get-app-state", ...cli, "--restore-window"];
-        else throw backgroundUnavailableError();
         break;
       case "open": {
         const appName = firstStr(req.text, target.kind === "app" ? target.id : undefined);
-        if (appName === undefined) throw new OmniError("invalid_argument", 'open on desktop requires a desktop:app/<name> target or "text"');
-        if (req.url !== undefined && req.url.trim() !== "") throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
-        args = this.launchAppArgs(appName, restore);
+        if (appName === undefined) {
+          throw new OmniError("invalid_argument", 'open on desktop requires a desktop:app/<name> target or "text"');
+        }
+        if (req.url !== undefined && req.url.trim() !== "") {
+          throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
+        }
+        openAppName = appName;
         break;
       }
       default:
-        throw new OmniError("invalid_argument", `Unsupported desktop action kind "${String(kind)}"`, { hint: `Supported actions: ${EXTERNAL_CLI_ACTIONS.join(", ")}` });
+        throw new OmniError("invalid_argument", `Unsupported desktop action kind "${String(kind)}"`, {
+          hint: `Supported actions: ${EXTERNAL_CLI_ACTIONS.join(", ")}`
+        });
     }
-    return parseActionResult(await this.invoke(args), req, this.platform, `${this.kind} ${kind} ${target.id}`);
+
+    const tier = classifyActFocusTier(kind, hasRef);
+    if (tier === "foreground" && req.foreground !== true) throw backgroundUnavailableError();
+
+    await this.ensurePermission("accessibility");
+    const cli = await this.resolveTargetArgs(target);
+    const buildArgs = (foregroundPath: boolean): string[] => {
+      const restore = foregroundPath ? ["--restore-window"] : [];
+      switch (kind) {
+        case "click":
+          return ["click", ...cli, ...element, ...noScreenshot, ...restore];
+        case "right-click":
+          return this.kind === "orca-computer"
+            ? ["click", ...cli, ...element, "--mouse-button", "right", ...noScreenshot, ...restore]
+            : ["right-click", ...cli, ...element, ...restore];
+        case "type":
+          return ["type-text", ...cli, ...element, "--text", req.text as string, ...noScreenshot, ...restore];
+        case "fill":
+          return ["set-value", ...cli, ...element, "--value", req.text as string, ...noScreenshot, ...restore];
+        case "press":
+        case "key":
+          return ["press-key", ...cli, "--key", mapKey(keyName), ...noScreenshot, ...restore];
+        case "scroll":
+          return [
+            "scroll", ...cli, ...element, "--direction", direction, "--pages", String(pages), ...noScreenshot, ...restore
+          ];
+        case "focus":
+          if (hasRef) return ["click", ...cli, ...element, ...noScreenshot, ...restore];
+          if (target.kind === "app") return this.launchAppArgs(target.id, restore);
+          return ["get-app-state", ...cli, ...restore];
+        case "open":
+          return this.launchAppArgs(openAppName, restore);
+        default:
+          throw new OmniError("invalid_argument", `Unsupported desktop action kind "${String(kind)}"`);
+      }
+    };
+    const contextLabel = `${this.kind} ${kind} ${target.id}`;
+    if (tier === "background") {
+      const result = parseActionResult(await this.invoke(buildArgs(false)), req, this.platform, contextLabel);
+      return withActDelivery(result, "background");
+    }
+    if (tier === "foreground") {
+      const result = parseActionResult(await this.invoke(buildArgs(true)), req, this.platform, contextLabel);
+      return withActDelivery(result, "foreground");
+    }
+    try {
+      const result = parseActionResult(await this.invoke(buildArgs(false)), req, this.platform, contextLabel);
+      return withActDelivery(result, "background");
+    } catch (error) {
+      if (req.foreground === true && isBackgroundUnavailableNoSideEffect(error)) {
+        const result = parseActionResult(await this.invoke(buildArgs(true)), req, this.platform, contextLabel);
+        return withActDelivery(result, "foreground");
+      }
+      throw error;
+    }
   }
 
   async screenshot(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
@@ -956,6 +1093,9 @@ function mapAgentDesktopErrorPayload(
   const rawCode = (firstStr(payload.code) ?? "").toUpperCase();
   const message = firstStr(payload.message, payload.detail) ?? `${context} failed`;
   const suggestion = firstStr(payload.suggestion, payload.hint);
+  if (rawCode === "WINDOW_NOT_FOCUSED" || rawCode === "NOT_FOCUSED" || isWindowNotFocusedText(rawCode, message, suggestion)) {
+    return windowNotFocusedError(message);
+  }
   const disposition = isRec(payload.disposition) ? payload.disposition : undefined;
   const sideEffect = mapAgentDesktopDelivery(disposition?.delivery ?? payload.delivery);
   const retryRaw = firstStr(disposition?.retry, payload.retry)?.toLowerCase();
@@ -1513,124 +1653,153 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   }
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
-    await this.ensurePermission("accessibility");
     const kind = req.kind;
-    const headed = req.foreground === true ? ["--headed"] : [];
-    const ref = (label: string): string => agentDesktopRefFor(req, context, label);
-    let args: string[];
-    let input: string | undefined;
-    switch (kind) {
-      case "click":
-        args = ["click", ref("click")];
-        break;
-      case "right-click":
-        args = ["right-click", ref("right-click")];
-        break;
-      case "type": {
-        if (req.text === undefined) {
-          throw new OmniError("invalid_argument", '"type" requires "text" (use "fill" to clear a field)');
+    const hasRef = firstStr(context?.key, context?.node?.key, req.ref) !== undefined;;
+    const ref = (label: string) => agentDesktopRefFor(req, context, label);
+
+    const buildArgs = (foregroundPath: boolean): { args: string[]; input?: string } => {
+      let args: string[];
+      let input: string | undefined;;
+      switch (kind) {
+        case "click":
+          args = ["click", ref("click")];
+          break;
+        case "right-click":
+          args = ["right-click", ref("right-click")];
+          break;
+        case "type": {
+          if (req.text === undefined) {
+            throw new OmniError("invalid_argument", '"type" requires "text" (use "fill" to clear a field)');
+          }
+          // Real agent-desktop `type <ref> --stdin` keeps text out of process
+          // arguments (and supports secrets); defaultExecCommand forwards input.
+          args = ["type", ref("type"), "--stdin"];
+          input = req.text;
+          break;
         }
-        // Real agent-desktop `type <ref> --stdin` keeps text out of process
-        // arguments (and supports secrets); defaultExecCommand forwards input.
-        args = ["type", ref("type"), "--stdin"];
-        input = req.text;
-        break;
-      }
-      case "fill": {
-        if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
-        args = ["set-value", ref("fill"), req.text];
-        break;
-      }
-      case "focus": {
-        const key = context?.key ?? context?.node?.key;
-        if (key !== undefined && key.trim() !== "") {
-          args = ["focus", ref("focus")];
-        } else if (target.kind === "window") {
-          args = ["focus-window", "--window-id", target.id];
-        } else {
-          args = ["focus-window", "--app", target.id];
+        case "fill": {
+          if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
+          args = ["set-value", ref("fill"), req.text];
+          break;
         }
-        break;
-      }
-      case "press":
-      case "key": {
-        const rawKey = (req.key ?? req.text ?? "").trim();
-        if (rawKey === "") {
-          throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
+        case "focus": {
+          const key = context?.key ?? context?.node?.key;
+          if (key !== undefined && key.trim() !== "") {
+            args = ["focus", ref("focus")];
+          } else if (target.kind === "window") {
+            args = ["focus-window", "--window-id", target.id];
+          } else {
+            args = ["focus-window", "--app", target.id];
+          }
+          break;
         }
-        const combo = normalizeAgentDesktopCombo(rawKey);
-        if (combo === "") {
-          throw new OmniError("invalid_argument", `${kind} requires a non-empty key combo`);
+        case "press":
+        case "key": {
+          const rawKey = (req.key ?? req.text ?? "").trim();
+          if (rawKey === "") {
+            throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
+          }
+          const combo = normalizeAgentDesktopCombo(rawKey);
+          if (combo === "") {
+            throw new OmniError("invalid_argument", `${kind} requires a non-empty key combo`);
+          }
+          const scope = target.kind === "app" ? ["--app", target.id] : ["--window-id", target.id];
+          args = ["press", combo, ...scope];
+          break;
         }
-        const scope = target.kind === "app" ? ["--app", target.id] : ["--window-id", target.id];
-        args = ["press", combo, ...scope];
-        break;
-      }
-      case "scroll": {
-        const direction = req.direction ?? "down";
-        if (!["up", "down", "left", "right"].includes(direction)) {
-          throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+        case "scroll": {
+          const direction = req.direction ?? "down";
+          if (!["up", "down", "left", "right"].includes(direction)) {
+            throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+          }
+          const amount = req.amount ?? 300;
+          if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+            throw new OmniError(
+              "invalid_argument",
+              `Scroll amount must be a positive number, got ${String(amount)}`
+            );
+          }
+          args = [
+            "scroll",
+            ref("scroll"),
+            "--direction",
+            direction,
+            "--amount",
+            String(Math.max(1, Math.trunc(amount)))
+          ];
+          break;
         }
-        const amount = req.amount ?? 300;
-        if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+        case "open": {
+          const appName = firstStr(req.text, target.kind === "app" ? target.id : undefined);
+          if (appName === undefined) {
+            throw new OmniError(
+              "invalid_argument",
+              'open on desktop requires a desktop:app/<name> target or "text"'
+            );
+          }
+          if (req.url !== undefined && req.url.trim() !== "") {
+            throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
+          }
+          args = ["launch", appName];
+          break;
+        }
+        default:
           throw new OmniError(
             "invalid_argument",
-            `Scroll amount must be a positive number, got ${String(amount)}`
+            `Unsupported desktop action kind "${String(kind)}"`,
+            { hint: `Supported actions: ${EXTERNAL_CLI_ACTIONS.join(", ")}` }
           );
-        }
-        args = [
-          "scroll",
-          ref("scroll"),
-          "--direction",
-          direction,
-          "--amount",
-          String(Math.max(1, Math.trunc(amount)))
-        ];
-        break;
       }
-      case "open": {
-        const appName = firstStr(req.text, target.kind === "app" ? target.id : undefined);
-        if (appName === undefined) {
-          throw new OmniError(
-            "invalid_argument",
-            'open on desktop requires a desktop:app/<name> target or "text"'
-          );
-        }
-        if (req.url !== undefined && req.url.trim() !== "") {
-          throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
-        }
-        args = ["launch", appName];
-        break;
-      }
-      default:
-        throw new OmniError(
-          "invalid_argument",
-          `Unsupported desktop action kind "${String(kind)}"`,
-          { hint: `Supported actions: ${EXTERNAL_CLI_ACTIONS.join(", ")}` }
-        );
-    }
-    const result = await this.invoke(
-      [...headed, ...args],
-      input !== undefined ? { input } : {}
-    );
-    const { data } = parseAgentDesktopEnvelope(
-      result,
-      this.platform,
-      `${this.kind} ${kind} ${target.id}`
-    );
-    const record = isRec(data) ? data : undefined;
-    const disposition = record !== undefined && isRec(record.disposition) ? record.disposition : undefined;
-    const delivery =
-      mapAgentDesktopDelivery(disposition?.delivery) ?? mapAgentDesktopDelivery(record?.delivery);
-    const defaultEffect: SideEffectDelivered = kind === "focus" || kind === "scroll" ? "no" : "yes";
-    const out: ActResult = {
-      kind,
-      ...(req.ref !== undefined ? { ref: req.ref } : {}),
-      sideEffectDelivered: delivery ?? defaultEffect,
-      message: firstStr(record?.message, record?.summary, record?.status) ?? `${this.kind} ${kind} completed`
+      // `foregroundPath` is accepted so callers can share one builder; the
+      // --headed flag itself is prefixed at invocation time.
+      void foregroundPath;
+      return { args, ...(input !== undefined ? { input } : {}) };
     };
-    if (record !== undefined) out.data = record;
-    return out;
+
+    const contextLabel = `${this.kind} ${kind} ${target.id}`;
+    const runAttempt = async (foregroundPath: boolean): Promise<ActResult> => {
+      const built = buildArgs(foregroundPath);
+      const result = await this.invoke(
+        foregroundPath ? ["--headed", ...built.args] : built.args,
+        built.input !== undefined ? { input: built.input } : {}
+      );
+      const { data, envelope } = parseAgentDesktopEnvelope(result, this.platform, contextLabel);
+      const record = isRec(data) ? data : undefined;
+      const disposition =
+        record !== undefined && isRec(record.disposition)
+          ? record.disposition
+          : undefined;
+      const sideEffect =
+        mapAgentDesktopDelivery(disposition?.delivery) ?? mapAgentDesktopDelivery(record?.delivery);
+      const defaultEffect: SideEffectDelivered = kind === "focus" || kind === "scroll" ? "no" : "yes";
+      const upstreamDelivery = extractActDelivery(record, envelope);
+      const out: ActResult = {
+        kind,
+        ...(req.ref !== undefined ? { ref: req.ref } : {}),
+        sideEffectDelivered: sideEffect ?? defaultEffect,
+        delivery: upstreamDelivery ?? (foregroundPath ? "foreground" : "background"),
+        message: firstStr(record?.message, record?.summary, record?.status) ?? `${this.kind} ${kind} completed`
+      };
+      if (record !== undefined) out.data = record;
+      return out;
+    };
+
+    // Validate refs/arguments locally before permission probes or any upstream call.
+    buildArgs(false);
+    const tier = classifyActFocusTier(kind, hasRef);
+    if (tier === "foreground" && req.foreground !== true) throw backgroundUnavailableError();
+    await this.ensurePermission("accessibility");
+
+    if (tier === "background") return runAttempt(false);
+    if (tier === "foreground") return runAttempt(true);
+    try {
+      return await runAttempt(false);
+    } catch (error) {
+      if (req.foreground === true && isBackgroundUnavailableNoSideEffect(error)) {
+        return runAttempt(true);
+      }
+      throw error;
+    }
   }
 
   async screenshot(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
@@ -2267,6 +2436,16 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       message = firstStr(err.message, err.error) ?? JSON.stringify(err);
     }
     const lower = message.toLowerCase();
+    if (isWindowNotFocusedText(message)) {
+      return windowNotFocusedError(message);
+    }
+    if (/background_unavailable|background unavailable|requires foreground|needs foreground|foreground required|restore-window required|requires --headed|requires headed/.test(lower)) {
+      return new OmniError("background_unavailable", message, {
+        retryable: true,
+        sideEffectDelivered: "no",
+        hint: FOREGROUND_APPROVAL_HINT
+      });
+    }
     if (/challenge_detected|just a moment|checking your browser|captcha|verify (?:that )?you are (?:a )?human/.test(lower)) {
       return new OmniError("challenge_detected", message, {
         sideEffectDelivered: "no",
@@ -2435,61 +2614,109 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   }
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
-    const app = await this.resolveTargetApp(target);
-    const index = this.elementIndexFor(context);
     const kind = req.kind;
-    let tool: string;
-    let args: Record<string, unknown>;
-    switch (kind) {
-      case "click": {
-        if (index !== undefined) {
-          tool = "click";
-          args = { app, element_index: index };
-        } else {
-          const center = this.centerOf(context?.node);
-          if (center === undefined) {
+    const index = this.elementIndexFor(context);
+    const hasRef = index !== undefined;
+    const center = this.centerOf(context?.node);
+
+    const validated = (() => {
+      switch (kind) {
+        case "click":
+          if (!hasRef && center === undefined) {
             throw new OmniError(
               "invalid_argument",
               '"click" requires "ref" (e.g. @e1 from snapshot)',
               { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
             );
           }
+          return true;
+        case "right-click":
+          if (!hasRef) {
+            throw new OmniError(
+              "invalid_argument",
+              '"right-click" requires "ref" (e.g. @e1 from snapshot)',
+              { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
+            );
+          }
+          return true;
+        case "type":
+          if (req.text === undefined) throw new OmniError("invalid_argument", '"type" requires "text"');
+          return true;
+        case "fill":
+          if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
+          if (!hasRef) {
+            throw new OmniError(
+              "invalid_argument",
+              '"fill" requires "ref" (e.g. @e1 from snapshot)',
+              { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
+            );
+          }
+          return true;
+        case "press":
+        case "key":
+          if ((req.key ?? req.text ?? "").trim() === "") {
+            throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Return, Tab, Escape)`);
+          }
+          return true;
+        case "scroll": {
+          const direction = req.direction ?? "down";
+          if (!["up", "down", "left", "right"].includes(direction)) {
+            throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+          }
+          const amount = req.amount ?? 300;
+          if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+            throw new OmniError(
+              "invalid_argument",
+              `Scroll amount must be a positive number, got ${String(amount)}`
+            );
+          }
+          return true;
+        }
+        case "focus":
+        case "open":
+          return true;
+        default:
+          throw new OmniError(
+            "unsupported_capability",
+            `Action kind "${String(kind)}" is not mapped to open-computer-use.`,
+            {
+              retryable: false,
+              sideEffectDelivered: "no",
+              hint: "Mapped actions: click, right-click, type, fill, press, key, scroll."
+            }
+          );
+      }
+    })();
+    void validated;
+
+    const tier = classifyActFocusTier(kind, hasRef);
+    if (tier === "foreground" && req.foreground !== true) throw backgroundUnavailableError();
+
+    const app = await this.resolveTargetApp(target);
+    let tool: string;
+    let args: Record<string, unknown>;
+    switch (kind) {
+      case "click": {
+        if (hasRef) {
           tool = "click";
-          args = { app, ...center };
+          args = { app, element_index: index };
+        } else {
+          tool = "click";
+          args = { app, ...(center as { x: number; y: number }) };
         }
         break;
       }
       case "right-click": {
-        if (index === undefined) {
-          throw new OmniError(
-            "invalid_argument",
-            '"right-click" requires "ref" (e.g. @e1 from snapshot)',
-            { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
-          );
-        }
         tool = "perform_secondary_action";
-        args = { app, element_index: index, action: this.secondaryActionFor(target, index, req) };
+        args = { app, element_index: index, action: this.secondaryActionFor(target, index as string, req) };
         break;
       }
       case "type": {
-        if (req.text === undefined) {
-          throw new OmniError("invalid_argument", '"type" requires "text"');
-        }
         tool = "type_text";
         args = { app, text: req.text };
         break;
       }
       case "fill": {
-        if (req.text === undefined) {
-          throw new OmniError("invalid_argument", '"fill" requires "text"');
-        }
-        if (index === undefined) {
-          throw new OmniError(
-            "invalid_argument",
-            '"fill" requires "ref" (e.g. @e1 from snapshot)',
-            { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
-          );
-        }
         tool = "set_value";
         args = { app, element_index: index, value: req.text };
         break;
@@ -2497,29 +2724,17 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       case "press":
       case "key": {
         const key = (req.key ?? req.text ?? "").trim();
-        if (key === "") {
-          throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Return, Tab, Escape)`);
-        }
         tool = "press_key";
         args = { app, key };
         break;
       }
       case "scroll": {
         const direction = req.direction ?? "down";
-        if (!["up", "down", "left", "right"].includes(direction)) {
-          throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
-        }
         const amount = req.amount ?? 300;
-        if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-          throw new OmniError(
-            "invalid_argument",
-            `Scroll amount must be a positive number, got ${String(amount)}`
-          );
-        }
         tool = "scroll";
         args = {
           app,
-          ...(index !== undefined ? { element_index: index } : {}),
+          ...(hasRef ? { element_index: index } : {}),
           direction,
           pages: Math.max(1, Math.ceil(amount / 300))
         };
@@ -2556,21 +2771,37 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
           }
         );
     }
-    const result = await this.rawTool(tool, args);
-    const text = ocuResultText(result);
-    if (/challenge_detected|verify (?:that )?you are (?:a )?human|captcha/i.test(text)) {
-      throw new OmniError("challenge_detected", text, {
-        sideEffectDelivered: "no",
-        hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks."
-      });
-    }
-    return {
-      kind,
-      ...(req.ref !== undefined ? { ref: req.ref } : {}),
-      sideEffectDelivered: kind === "scroll" ? "no" : "yes",
-      message: `open-computer-use ${tool} completed`,
-      data: { upstream: "open-computer-use", tool }
+
+    const runAttempt = async (pathDelivery: "background" | "foreground"): Promise<ActResult> => {
+      const result = await this.rawTool(tool, args);
+      const text = ocuResultText(result);
+      if (/challenge_detected|verify (?:that )?you are (?:a )?human|captcha/i.test(text)) {
+        throw new OmniError("challenge_detected", text, {
+          sideEffectDelivered: "no",
+          hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks."
+        });
+      }
+      const upstreamDelivery = extractActDelivery(ocuResultJson(result));
+      return {
+        kind,
+        ...(req.ref !== undefined ? { ref: req.ref } : {}),
+        sideEffectDelivered: kind === "scroll" ? "no" : "yes",
+        delivery: upstreamDelivery ?? pathDelivery,
+        message: `open-computer-use ${tool} completed`,
+        data: { upstream: "open-computer-use", tool }
+      };
     };
+
+    if (tier === "background") return runAttempt("background");
+    if (tier === "foreground") return runAttempt("foreground");
+    try {
+      return await runAttempt("background");
+    } catch (error) {
+      if (req.foreground === true && isBackgroundUnavailableNoSideEffect(error)) {
+        return runAttempt("foreground");
+      }
+      throw error;
+    }
   }
 
   async screenshot(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {

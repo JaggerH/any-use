@@ -46,7 +46,7 @@ omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>]
 omni-use act <target> <kind> --ref @e1 [--text "..."] [--url "..."] [--key Enter] [--direction down] [--foreground] [--json]
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
-omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
+omni-use session acquire|release|list|status [target] [--foreground] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
 omni-use doctor [--json]
 omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
 omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
@@ -82,9 +82,14 @@ Every tool accepts the same parameters as its CLI counterpart and returns a JSON
 
 - **Never use `sleep` or fixed delays.** Use `wait --text`, `wait --gone`, or `wait --enabled`; if it times out (`wait_timeout`), take a fresh snapshot and reassess.
 - **Never try to bypass login walls, CAPTCHAs, or human verification.** On `needs_login`, ask the user to sign in. On `challenge_detected`, stop and ask the user to complete the verification manually. Do not retry or script around it.
+- **Two-policy desktop focus model (background by default):**
+  - Default to **background** (`foreground` is off): snapshots, waits, screenshots, `fill`, ref-based `type`, and ref-based `click`/`scroll` never raise or switch windows; `act` reports `delivery: "background"` (or `"foreground"` only when a foreground path was actually used).
+  - If a desktop action needs foreground and fails with `background_unavailable`, acquire **one** foreground lease (`session acquire <target> --foreground` / MCP `omni_session` with `foreground: true`) and run the following steps with that lease's `sessionId` — do not pass `--foreground` per step.
+  - If an authorized foreground action reports `window_not_focused`, **never retry in a loop** (`retryable: false`): ask the user to click the target window once (bring it to the front), then retry at most once.
+  - Web pages always use `browser:*` targets and stay in pure background (`agent-browser` / `chrome-devtools-mcp`); never move a tab into `desktop:*` or request foreground for DOM work.
 - **Check `sideEffectDelivered` before retrying any failed act.** `yes` = the effect definitely landed; `maybe` = re-snapshot to verify before retrying; `no` = safe to retry after fixing the cause.
-- **Handle error codes, don't guess:** `invalid_argument`, `not_found`, `stale_ref`, `covered`, `disabled`, `outside_viewport`, `background_unavailable`, `permission_denied`, `needs_login`, `challenge_detected`, `unsupported_capability`, `wait_timeout`, `verification_failed`, `target_offline`, `session_conflict`, `internal_error`.
-- **One agent per target.** When several agents share targets, `session acquire` a lease (or MCP `omni_session`) and pass its `sessionId` to `snapshot`/`act`/`wait`/`screenshot`; release it when done. A `session_conflict` means another session owns the target.
+- **Handle error codes, don't guess:** `invalid_argument`, `not_found`, `stale_ref`, `covered`, `disabled`, `outside_viewport`, `background_unavailable`, `window_not_focused`, `permission_denied`, `needs_login`, `challenge_detected`, `unsupported_capability`, `wait_timeout`, `verification_failed`, `target_offline`, `session_conflict`, `internal_error`.
+- **One agent per target.** When several agents share targets, `session acquire` a lease (or MCP `omni_session`) and pass its `sessionId` to `snapshot`/`act`/`wait`/`screenshot`; add `--foreground` when the lease should allow foreground fallback for its steps, then pass only the `sessionId`. Release it when done. A `session_conflict` means another session owns the target.
 - **Destructive actions** (buy, delete, send, publish, transfer) require explicit confirmation from the user unless they already asked for that exact action.
 - Prefer `--json` in scripts and parse the envelope; CLI exit code is `0` for `ok: true`, `1` for errors.
 

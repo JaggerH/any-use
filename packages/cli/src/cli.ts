@@ -314,8 +314,9 @@ Commands:
   screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
       Capture a screenshot (saved to --out or ./omni-use-screenshot.<format>).
 
-  session <acquire|release|list|status> [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
-      Manage cross-agent session leases for targets.
+  session <acquire|release|list|status> [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--foreground] [--json]
+      Manage cross-agent session leases for targets. Acquire with --foreground to let
+      steps in that lease fall back to foreground when background is unavailable.
 
   doctor [--json]
       Diagnose Node version, all 4 official upstream drivers, and configured relays.
@@ -539,7 +540,7 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     key: getString(parsed, "key"),
     ...(direction !== undefined ? { direction: direction as "up" | "down" | "left" | "right" } : {}),
     ...(amount !== undefined ? { amount } : {}),
-    foreground: getBool(parsed, "foreground"),
+    ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {}),
     sessionId: getString(parsed, "session")
   });
   return finishEnvelope(io, envelope, json, () => {
@@ -649,7 +650,8 @@ async function handleSession(io: CliIO, argv: string[]): Promise<number> {
     { name: "json", type: "boolean" },
     { name: "owner", type: "string" },
     { name: "session", type: "string" },
-    { name: "ttl", type: "string" }
+    { name: "ttl", type: "string" },
+    { name: "foreground", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
@@ -674,7 +676,8 @@ async function handleSession(io: CliIO, argv: string[]): Promise<number> {
     ...(target !== undefined ? { target } : {}),
     sessionId: getString(parsed, "session"),
     owner: getString(parsed, "owner"),
-    ...(ttlMs !== undefined ? { ttlMs } : {})
+    ...(ttlMs !== undefined ? { ttlMs } : {}),
+    ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {})
   });
   return finishEnvelope(io, envelope, json, () => {
     if (envelope.ok) renderSession(io, envelope.data as SessionData | undefined, envelope.target);
