@@ -28,8 +28,12 @@ import {
   type RunningRelayServer
 } from "@omni-use/relay";
 import {
+  attachRelayTargetsProvider,
   buildDoctorReport,
+  createDefaultDrivers,
   registerDefaultDrivers,
+  resolveAssemblyRelays,
+  type DefaultDrivers,
   type DoctorReportData
 } from "./assembly.js";
 import {
@@ -50,6 +54,8 @@ export interface CliIO {
   homeDir: string;
   /** Test hook: capture a started `relay serve` server instead of installing process signal handlers. */
   onRelayServer?: (running: RunningRelayServer) => void;
+  /** Test hook: observe routers created for CLI commands (e.g. to assert close()). */
+  onRouter?: (router: OmniRouter) => void;
 }
 
 type IOInput = Partial<CliIO>;
@@ -61,7 +67,8 @@ function createIO(io: IOInput = {}): CliIO {
     cwd: io.cwd ?? process.cwd(),
     env: io.env ?? process.env,
     homeDir: io.homeDir ?? os.homedir(),
-    ...(io.onRelayServer !== undefined ? { onRelayServer: io.onRelayServer } : {})
+    ...(io.onRelayServer !== undefined ? { onRelayServer: io.onRelayServer } : {}),
+    ...(io.onRouter !== undefined ? { onRouter: io.onRouter } : {})
   };
 }
 
@@ -300,12 +307,21 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
   const leaseManager = new SessionLeaseManager({ store: new FileLeaseStore(sessionsFilePath(io)) });
   const snapshotCacheStore = new FileSnapshotCacheStore(snapshotCachePath(io));
   if (mock) {
-    return createMockRouter({
+    const router = createMockRouter({
       leaseManager,
       store: new FileMockStateStore(mockStatePath(io)),
       snapshotCacheStore,
       ...(options.security !== undefined ? { security: options.security } : {})
     });
+    attachRelayTargetsProvider(
+      router,
+      io,
+      resolveAssemblyRelays(io, {
+        ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {})
+      })
+    );
+    io.onRouter?.(router);
+    return router;
   }
   const router = new OmniRouter({
     leaseManager,
@@ -316,6 +332,7 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
     ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}),
     ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {})
   });
+  io.onRouter?.(router);
   return router;
 }
 
@@ -349,8 +366,10 @@ Usage: omni-use <command> [options]
 Core loop: targets -> snapshot -> act -> wait -> snapshot
 
 Commands:
-  targets [--surface <surface>] [--capabilities] [--json] [--mock]
+  targets [--surface <surface>] [--host <name|all>] [--capabilities] [--json] [--mock]
       List controllable targets with Target URIs and optional capability self-check.
+      --host <name> forwards /v1/targets to a configured relay and prefixes URIs with remote:<name>/;
+      --host all aggregates local targets plus every configured relay host.
 
   snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--root @eN] [--full-tree] [--json] [--mock]
       Print the accessibility tree with @eN refs; --root limits to one subtree; incremental treeDiff on repeat calls.
@@ -408,6 +427,7 @@ Environment:
   OMNI_USE_ALLOW_EVAL=1                  Allow eval on relay/mcp (denied by default)
   OMNI_USE_UPLOAD_DIRS=/a:/b             Allowed upload dirs on relay/mcp (empty = denied)
   OMNI_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
+  (~/.config/omni-use/relays.json is auto-loaded when OMNI_USE_RELAYS is unset)
 
 Examples:
   omni-use targets --mock --json
@@ -507,6 +527,7 @@ async function handleTargets(io: CliIO, argv: string[]): Promise<number> {
   const specs: OptionSpec[] = [
     ...COMMON_TARGET_SPECS,
     { name: "surface", type: "string" },
+    { name: "host", type: "string" },
     { name: "capabilities", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
@@ -514,14 +535,20 @@ async function handleTargets(io: CliIO, argv: string[]): Promise<number> {
   if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
   const router = routerFromParsed(io, parsed, json);
   if (typeof router === "number") return router;
-  const surface = getString(parsed, "surface");
-  const envelope = await router.targets({
-    ...(surface !== undefined ? { surface: surface as Surface } : {}),
-    includeCapabilities: getBool(parsed, "capabilities")
-  });
-  return finishEnvelope(io, envelope, json, () => {
-    if (envelope.ok) renderTargets(io, envelope.data as TargetsData | undefined);
-  });
+  try {
+    const surface = getString(parsed, "surface");
+    const host = getString(parsed, "host");
+    const envelope = await router.targets({
+      ...(surface !== undefined ? { surface: surface as Surface } : {}),
+      ...(host !== undefined ? { host } : {}),
+      includeCapabilities: getBool(parsed, "capabilities")
+    });
+    return finishEnvelope(io, envelope, json, () => {
+      if (envelope.ok) renderTargets(io, envelope.data as TargetsData | undefined);
+    });
+  } finally {
+    await router.close();
+  }
 }
 
 async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
@@ -551,19 +578,25 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
   }
   const router = routerFromParsed(io, parsed, json, target);
   if (typeof router === "number") return router;
-  const envelope = await router.snapshot(target, {
-    interactive: getBool(parsed, "interactive"),
-    ...(getString(parsed, "query") !== undefined ? { query: getString(parsed, "query") } : {}),
-    ...(maxNodes !== undefined ? { maxNodes } : {}),
-    ...(getString(parsed, "root") !== undefined ? { rootRef: getString(parsed, "root") } : {}),
-    fullTree: getBool(parsed, "full-tree"),
-    sessionId: getString(parsed, "session")
-  });
-  return finishEnvelope(io, envelope, json, () => {
-    if (envelope.ok && envelope.snapshot) {
-      emit(io, envelope.snapshot.text === "" ? "(empty accessibility tree)" : envelope.snapshot.text);
-    }
-  });
+  try {
+    const query = getString(parsed, "query");
+    const root = getString(parsed, "root");
+    const envelope = await router.snapshot(target, {
+      interactive: getBool(parsed, "interactive"),
+      ...(query !== undefined ? { query } : {}),
+      ...(maxNodes !== undefined ? { maxNodes } : {}),
+      ...(root !== undefined ? { rootRef: root } : {}),
+      fullTree: getBool(parsed, "full-tree"),
+      sessionId: getString(parsed, "session")
+    });
+    return finishEnvelope(io, envelope, json, () => {
+      if (envelope.ok && envelope.snapshot) {
+        emit(io, envelope.snapshot.text === "" ? "(empty accessibility tree)" : envelope.snapshot.text);
+      }
+    });
+  } finally {
+    await router.close();
+  }
 }
 
 async function handleAct(io: CliIO, argv: string[]): Promise<number> {
@@ -625,31 +658,37 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   );
   const router = routerFromParsed(io, parsed, json, target, security);
   if (typeof router === "number") return router;
-  const envelope = await router.act(target, {
-    kind,
-    ref: getString(parsed, "ref"),
-    text: getString(parsed, "text"),
-    url: getString(parsed, "url"),
-    key: getString(parsed, "key"),
-    ...(direction !== undefined ? { direction: direction as "up" | "down" | "left" | "right" } : {}),
-    ...(amount !== undefined ? { amount } : {}),
-    ...(x !== undefined ? { x } : {}),
-    ...(y !== undefined ? { y } : {}),
-    ...(getString(parsed, "expression") !== undefined ? { expression: getString(parsed, "expression") } : {}),
-    ...(files.length > 0 ? { paths: files } : {}),
-    ...(getString(parsed, "selector") !== undefined ? { selector: getString(parsed, "selector") } : {}),
-    ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {}),
-    sessionId: getString(parsed, "session")
-  });
-  return finishEnvelope(io, envelope, json, () => {
-    if (envelope.ok && envelope.data) {
-      const data = envelope.data as { kind: string; ref?: string; message?: string; sideEffectDelivered: string };
-      emit(
-        io,
-        `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})`
-      );
-    }
-  });
+  try {
+    const expression = getString(parsed, "expression");
+    const selector = getString(parsed, "selector");
+    const envelope = await router.act(target, {
+      kind,
+      ref: getString(parsed, "ref"),
+      text: getString(parsed, "text"),
+      url: getString(parsed, "url"),
+      key: getString(parsed, "key"),
+      ...(direction !== undefined ? { direction: direction as "up" | "down" | "left" | "right" } : {}),
+      ...(amount !== undefined ? { amount } : {}),
+      ...(x !== undefined ? { x } : {}),
+      ...(y !== undefined ? { y } : {}),
+      ...(expression !== undefined ? { expression } : {}),
+      ...(files.length > 0 ? { paths: files } : {}),
+      ...(selector !== undefined ? { selector } : {}),
+      ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {}),
+      sessionId: getString(parsed, "session")
+    });
+    return finishEnvelope(io, envelope, json, () => {
+      if (envelope.ok && envelope.data) {
+        const data = envelope.data as { kind: string; ref?: string; message?: string; sideEffectDelivered: string };
+        emit(
+          io,
+          `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})`
+        );
+      }
+    });
+  } finally {
+    await router.close();
+  }
 }
 
 async function handleWait(io: CliIO, argv: string[]): Promise<number> {
@@ -678,16 +717,20 @@ async function handleWait(io: CliIO, argv: string[]): Promise<number> {
   }
   const router = routerFromParsed(io, parsed, json, target);
   if (typeof router === "number") return router;
-  const envelope = await router.wait(target, {
-    text: getString(parsed, "text"),
-    gone: getString(parsed, "gone"),
-    enabled: getString(parsed, "enabled"),
-    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-    sessionId: getString(parsed, "session")
-  });
-  return finishEnvelope(io, envelope, json, () => {
-    if (envelope.ok) renderWait(io, envelope.data as WaitResult | undefined);
-  });
+  try {
+    const envelope = await router.wait(target, {
+      text: getString(parsed, "text"),
+      gone: getString(parsed, "gone"),
+      enabled: getString(parsed, "enabled"),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      sessionId: getString(parsed, "session")
+    });
+    return finishEnvelope(io, envelope, json, () => {
+      if (envelope.ok) renderWait(io, envelope.data as WaitResult | undefined);
+    });
+  } finally {
+    await router.close();
+  }
 }
 
 async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
@@ -707,34 +750,38 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
   const format = getString(parsed, "format");
   const router = routerFromParsed(io, parsed, json, target);
   if (typeof router === "number") return router;
-  const envelope = await router.screenshot(target, {
-    fullPage: getBool(parsed, "full-page"),
-    ...(format !== undefined ? { format: format as "png" | "jpeg" | "webp" } : {}),
-    sessionId: getString(parsed, "session")
-  });
-  if (!envelope.ok) return finishFailure(io, envelope, json);
-  const data = envelope.data as { data: string; mimeType: string; format: "png" | "jpeg" | "webp"; width: number; height: number };
-  const outOption = getString(parsed, "out");
-  const outPath = outOption !== undefined
-    ? (isAbsolute(outOption) ? outOption : resolve(io.cwd, outOption))
-    : resolve(io.cwd, `omni-use-screenshot.${data.format}`);
   try {
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, Buffer.from(data.data, "base64"));
-  } catch (error) {
-    return finishError(
-      io,
-      failure("internal_error", `Failed to write screenshot to ${outPath}: ${error instanceof Error ? error.message : String(error)}`, undefined, target),
-      json
-    );
+    const envelope = await router.screenshot(target, {
+      fullPage: getBool(parsed, "full-page"),
+      ...(format !== undefined ? { format: format as "png" | "jpeg" | "webp" } : {}),
+      sessionId: getString(parsed, "session")
+    });
+    if (!envelope.ok) return finishFailure(io, envelope, json);
+    const data = envelope.data as { data: string; mimeType: string; format: "png" | "jpeg" | "webp"; width: number; height: number };
+    const outOption = getString(parsed, "out");
+    const outPath = outOption !== undefined
+      ? (isAbsolute(outOption) ? outOption : resolve(io.cwd, outOption))
+      : resolve(io.cwd, `omni-use-screenshot.${data.format}`);
+    try {
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, Buffer.from(data.data, "base64"));
+    } catch (error) {
+      return finishError(
+        io,
+        failure("internal_error", `Failed to write screenshot to ${outPath}: ${error instanceof Error ? error.message : String(error)}`, undefined, target),
+        json
+      );
+    }
+    const bytes = Buffer.from(data.data, "base64").length;
+    if (json) {
+      emitJson(io, { ...envelope, data: { ...data, savedTo: outPath } });
+    } else {
+      emit(io, `Saved screenshot to ${outPath} (${data.format}, ${data.width}x${data.height}, ${bytes} bytes)`);
+    }
+    return 0;
+  } finally {
+    await router.close();
   }
-  const bytes = Buffer.from(data.data, "base64").length;
-  if (json) {
-    emitJson(io, { ...envelope, data: { ...data, savedTo: outPath } });
-  } else {
-    emit(io, `Saved screenshot to ${outPath} (${data.format}, ${data.width}x${data.height}, ${bytes} bytes)`);
-  }
-  return 0;
 }
 
 function finishFailure(io: CliIO, envelope: OmniFailureEnvelope, json: boolean): number {
@@ -942,12 +989,20 @@ async function handleDoctor(io: CliIO, argv: string[]): Promise<number> {
   const parsed = parseArgs(argv, [{ name: "json", type: "boolean" }]);
   const json = getBool(parsed, "json");
   if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
-  let envelope: OmniEnvelope<DoctorReportData>;
+  let drivers: DefaultDrivers | undefined;
+  let router: OmniRouter | undefined;
+  let envelope: OmniEnvelope<DoctorReportData> | undefined;
   try {
-    envelope = await buildDoctorReport(io, { version: CLI_VERSION });
+    drivers = createDefaultDrivers(io, {});
+    router = new OmniRouter();
+    for (const driver of Object.values(drivers)) router.registerDriver(driver);
+    envelope = await buildDoctorReport(io, { version: CLI_VERSION, drivers });
   } catch (error) {
     return finishError(io, toErrorEnvelope(error), json);
+  } finally {
+    await router?.close();
   }
+  if (envelope === undefined) return 1;
   if (!envelope.ok) return finishError(io, envelope, json);
   if (json) emitJson(io, envelope);
   else if (envelope.data !== undefined) renderDoctor(io, envelope.data);

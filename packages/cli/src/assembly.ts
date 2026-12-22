@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   OmniError,
   type ActRequest,
@@ -7,6 +9,7 @@ import {
   type OmniDriver,
   type OmniEnvelope,
   type ParsedTarget,
+  type RemoteTargetsProvider,
   type ScreenshotRequest,
   type ScreenshotResult,
   type SnapshotBuildResult,
@@ -45,6 +48,8 @@ export const MOBILE_MCP_UPSTREAM = "@mobilenext/mobile-mcp";
 
 export interface CliRuntimeIO {
   env: NodeJS.ProcessEnv;
+  /** Home directory used to auto-load ~/.config/omni-use/relays.json (kept injectable for tests). */
+  homeDir?: string;
   onRelayServer?: (running: RunningRelayServer) => void;
 }
 
@@ -177,11 +182,46 @@ export function parseRelayEnv(raw: string | undefined): RelayConfig {
   return config;
 }
 
+/** Default per-user relay map path (`~/.config/omni-use/relays.json`). */
+export function relaysConfigFilePath(homeDir: string): string {
+  return join(homeDir, ".config", "omni-use", "relays.json");
+}
+
+/**
+ * Load relays from `~/.config/omni-use/relays.json` when present. Missing or
+ * malformed files are ignored so a broken config never breaks local commands.
+ */
+export function loadRelayConfigFile(homeDir?: string): RelayConfig {
+  if (homeDir === undefined || homeDir.trim() === "") return {};
+  let raw: string;
+  try {
+    raw = readFileSync(relaysConfigFilePath(homeDir), "utf8");
+  } catch {
+    return {};
+  }
+  if (raw.trim() === "") return {};
+  try {
+    return parseRelayEnv(raw);
+  } catch {
+    return {};
+  }
+}
+
+export interface ResolveRelayConfigOptions {
+  /** When set, auto-load `~/.config/omni-use/relays.json` if OMNI_USE_RELAYS is unset. */
+  homeDir?: string;
+}
+
 export function resolveRelayConfig(
   env: NodeJS.ProcessEnv,
-  relayFlags: string[] = []
+  relayFlags: string[] = [],
+  options: ResolveRelayConfigOptions = {}
 ): RelayConfig {
-  const config = parseRelayEnv(env.OMNI_USE_RELAYS);
+  const envRaw = env.OMNI_USE_RELAYS;
+  const config =
+    envRaw !== undefined && envRaw.trim() !== ""
+      ? parseRelayEnv(envRaw)
+      : loadRelayConfigFile(options.homeDir);
   for (const flag of relayFlags) {
     const { host, endpoint } = parseRelayFlag(flag);
     const previous = config[host];
@@ -341,17 +381,46 @@ function remoteEnvelopeError(envelope: OmniEnvelope<unknown>): OmniError {
 
 export interface DefaultRouterLike {
   registerDriver(driver: OmniDriver): unknown;
+  setRemoteTargetsProvider?(provider: RemoteTargetsProvider | undefined): unknown;
+}
+
+export function resolveAssemblyRelays(
+  io: Pick<CliRuntimeIO, "env" | "homeDir">,
+  options: AssemblyOptions = {}
+): RelayConfig {
+  return (
+    options.relays ??
+    resolveRelayConfig(io.env, options.relayFlags ?? [], {
+      ...(io.homeDir !== undefined ? { homeDir: io.homeDir } : {})
+    })
+  );
+}
+
+export function attachRelayTargetsProvider(
+  router: DefaultRouterLike,
+  io: Pick<CliRuntimeIO, "env">,
+  relays: RelayConfig,
+  proxy?: RemoteDriverProxy
+): void {
+  if (typeof router.setRemoteTargetsProvider !== "function") return;
+  const driverProxy = proxy ?? new RemoteDriverProxy(createRelayClient(io, relays));
+  const hosts = Object.keys(relays);
+  router.setRemoteTargetsProvider({
+    hosts: () => hosts,
+    targets: (host, targetsOptions) => driverProxy.targets({ host, ...targetsOptions })
+  });
 }
 
 export function registerDefaultDrivers(
   router: DefaultRouterLike,
-  io: Pick<CliRuntimeIO, "env">,
+  io: Pick<CliRuntimeIO, "env" | "homeDir">,
   options: AssemblyOptions = {}
 ): DefaultDrivers {
   const drivers = createDefaultDrivers(io, options);
-  const relays = options.relays ?? resolveRelayConfig(io.env, options.relayFlags ?? []);
+  const relays = resolveAssemblyRelays(io, options);
   const client = createRelayClient(io, relays);
   const proxy = new RemoteDriverProxy(client);
+  attachRelayTargetsProvider(router, io, relays, proxy);
   router.registerDriver(new RemoteAwareDriver(drivers.browser, proxy));
   router.registerDriver(new RemoteAwareDriver(drivers.desktop, proxy));
   router.registerDriver(new RemoteAwareDriver(drivers.android, proxy));
@@ -495,11 +564,11 @@ function prepareSurfaceReport(
 }
 
 export async function buildDoctorReport(
-  io: Pick<CliRuntimeIO, "env">,
+  io: Pick<CliRuntimeIO, "env" | "homeDir">,
   options: DoctorOptions = {}
 ): Promise<OmniEnvelope<DoctorReportData>> {
   const drivers = options.drivers ?? createDefaultDrivers(io, options.assembly ?? {});
-  const relayConfig = options.assembly?.relays ?? resolveRelayConfig(io.env, options.assembly?.relayFlags ?? []);
+  const relayConfig = resolveAssemblyRelays(io, options.assembly ?? {});
   const relays: Record<string, DoctorRelayReport> = {};
   const capabilityPromise = Promise.all([
     safeCapabilities(drivers.browser),

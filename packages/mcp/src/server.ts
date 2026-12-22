@@ -77,9 +77,13 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
     {
       title: "List controllable targets",
       description:
-        "List targets across Browser, Desktop, Android and iOS (optionally filtered by surface). Returns Target URIs plus a driver capability/permission self-check. Call this first.",
+        "List targets across Browser, Desktop, Android and iOS (optionally filtered by surface). Supports configured remote relay hosts: pass host \"<name>\" to query that relay (Target URIs are prefixed with remote:<name>/) or host \"all\" to aggregate local plus every configured relay host. Returns Target URIs plus a driver capability/permission self-check. Call this first.",
       inputSchema: {
         surface: z.enum(["browser", "desktop", "android", "ios"]).optional().describe("Filter targets to one surface"),
+        host: z
+          .string()
+          .optional()
+          .describe("Configured relay host name to query, or \"all\" to aggregate local and every configured relay host"),
         includeCapabilities: z
           .boolean()
           .optional()
@@ -89,6 +93,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
     async (args) => {
       const envelope = await router.targets({
         surface: args.surface,
+        ...(args.host !== undefined ? { host: args.host } : {}),
         includeCapabilities: args.includeCapabilities
       });
       return envelopeToToolResult(envelope);

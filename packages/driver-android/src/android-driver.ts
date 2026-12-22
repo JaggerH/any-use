@@ -67,10 +67,25 @@ export async function createMobileMcpCaller(
 ): Promise<MobileMcpCaller & { close(): Promise<void> }> {
   const transport = new StdioClientTransport({
     command: options.command ?? "npx",
-    args: [...(options.prefixArgs ?? []), ...(options.args ?? MOBILE_MCP_ARGS)]
+    args: [...(options.prefixArgs ?? []), ...(options.args ?? MOBILE_MCP_ARGS)],
+    // Pipe child stderr so upstream startup logs (e.g. "mobile-mcp ... server
+    // running on stdio") never bleed onto omni-use stdout/stderr; keep a small
+    // tail for startup failure diagnostics.
+    stderr: "pipe"
+  });
+  let stderrTail = "";
+  transport.stderr?.on("data", (chunk: unknown) => {
+    stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
   const client = new Client({ name: "omni-use-driver-mobile", version: "0.1.0" });
-  await client.connect(transport);
+  try {
+    await client.connect(transport);
+  } catch (error) {
+    await client.close().catch(() => {});
+    const detail = stderrTail.trim().split(/\r?\n/).slice(-5).join(" | ");
+    const message = error instanceof Error ? error.message : String(error);
+    throw detail !== "" ? new Error(`${message} (stderr: ${detail})`, { cause: error }) : error;
+  }
   const caller = (async (
     name: string,
     args?: Record<string, unknown>
@@ -79,7 +94,11 @@ export async function createMobileMcpCaller(
     close(): Promise<void>;
   };
   caller.close = async (): Promise<void> => {
-    await client.close();
+    try {
+      await client.close();
+    } finally {
+      await transport.close().catch(() => {});
+    }
   };
   return caller;
 }
