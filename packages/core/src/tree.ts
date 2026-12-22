@@ -46,6 +46,7 @@ export interface SnapshotEntry {
   key?: string;
   ref?: string;
   disabled?: boolean;
+  rect?: A11yRect;
 }
 
 /** Serializable snapshot state used as `previous` for the next treeDiff. */
@@ -92,6 +93,8 @@ interface AnnotatedNode {
   interactive: boolean;
   ref?: string;
   children: AnnotatedNode[];
+  /** Raw descendants cut off at maxDepth (not annotated to keep pruning cheap). */
+  hiddenDescendants?: number;
 }
 
 interface FilteredNode {
@@ -152,6 +155,15 @@ function countSubtree(nodes: FilteredNode[]): number {
   return count;
 }
 
+function countRawSubtree(nodes: A11yNode[] | undefined): number {
+  if (nodes === undefined || nodes.length === 0) return 0;
+  let count = 0;
+  for (const node of nodes) {
+    count += 1 + countRawSubtree(node.children);
+  }
+  return count;
+}
+
 /**
  * Build a deterministic accessibility-tree snapshot with `@eN` refs, filtering,
  * maxNodes/maxDepth truncation and optional incremental treeDiff.
@@ -168,6 +180,7 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
 
   const usedIds = new Set<string>();
   let refCounter = 0;
+  const maxDepth = opts.maxDepth;
 
   function uniqueId(base: string): string {
     if (!usedIds.has(base)) {
@@ -201,8 +214,13 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
         refCounter += 1;
         ref = `@e${refCounter}`;
       }
-      const children = annotateSiblings(node.children ?? [], id, depth + 1);
+      const truncatedHere = maxDepth !== undefined && depth >= maxDepth;
+      const children = truncatedHere ? [] : annotateSiblings(node.children ?? [], id, depth + 1);
       const rec: AnnotatedNode = { node, id, depth, interactive, children };
+      if (truncatedHere) {
+        const hidden = countRawSubtree(node.children);
+        if (hidden > 0) rec.hiddenDescendants = hidden;
+      }
       if (ref !== undefined) rec.ref = ref;
       annotated.push(rec);
     }
@@ -237,13 +255,12 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     if (kept) filtered.push(kept);
   }
 
-  const maxDepth = opts.maxDepth;
   const flat: RenderableNode[] = [];
   function flatten(list: FilteredNode[], depth: number): void {
     for (const item of list) {
       if (maxDepth !== undefined && depth > maxDepth) return;
-      const depthHidden = maxDepth !== undefined && depth === maxDepth && item.children.length > 0
-        ? countSubtree(item.children)
+      const depthHidden = maxDepth !== undefined && depth === maxDepth
+        ? (item.rec.hiddenDescendants ?? countSubtree(item.children))
         : 0;
       flat.push({ rec: item.rec, depth, depthHidden });
       if (depthHidden === 0 && item.children.length > 0) flatten(item.children, depth + 1);
@@ -297,12 +314,14 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     if (rec.node.key !== undefined) entry.key = rec.node.key;
     if (rec.node.disabled !== undefined) entry.disabled = rec.node.disabled;
     if (rec.ref !== undefined) entry.ref = rec.ref;
+    if (rec.node.rect !== undefined) entry.rect = { ...rec.node.rect };
     entries.push(entry);
 
     if (rec.ref !== undefined) {
       const info: SnapshotRefInfo = { role: rec.node.role };
       if (rec.node.name !== undefined) info.name = rec.node.name;
       if (rec.node.key !== undefined) info.key = rec.node.key;
+      if (rec.node.rect !== undefined) info.rect = { ...rec.node.rect };
       refs[rec.ref] = info;
     }
 

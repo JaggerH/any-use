@@ -475,7 +475,8 @@ describe("BrowserDriver new primitives: chrome-devtools-mcp upstream", () => {
     expect(calls.find((call) => call.name === "upload_file")?.args).toEqual({
       pageId: 1,
       uid: "1_1",
-      filePaths: ["/tmp/a.pdf", "/tmp/b.pdf"]
+      filePaths: ["/tmp/a.pdf", "/tmp/b.pdf"],
+      includeSnapshot: true
     });
     expect(result.data).toEqual({
       upstream: "chrome-devtools-mcp",

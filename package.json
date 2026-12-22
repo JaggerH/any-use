@@ -15,7 +15,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "pnpm run typecheck",
-    "verify:platform": "node scripts/verify-platform.mjs"
+    "verify:platform": "node scripts/verify-platform.mjs",
+    "bench:latency": "node scripts/bench-latency.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

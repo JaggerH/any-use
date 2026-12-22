@@ -1,10 +1,13 @@
 import type { OmniErrorPayload } from "./errors.js";
+import type { A11yRect } from "./tree.js";
 
 /** Lightweight description of a snapshot ref exposed to clients. */
 export interface SnapshotRefInfo {
   role: string;
   name?: string;
   key?: string;
+  /** Cached element bounds from the upstream tree, when available. */
+  rect?: A11yRect;
 }
 
 /** The snapshot portion of a successful envelope. */

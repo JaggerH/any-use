@@ -87,11 +87,18 @@ export async function createChromeDevtoolsMcpCaller(
 export interface ChromeDevtoolsMcpOptions {
   browser: "chrome" | "edge";
   caller?: McpToolCaller;
+  /** Injectable factory for the owned stdio client (used to rebuild after an abnormal exit). */
+  callerFactory?: () => Promise<McpToolCaller & { close(): Promise<void> }>;
   command: string;
   args: string[];
   prefixArgs?: string[];
   exec: ExecCommandFn;
   timeoutMs: number;
+}
+
+export interface ChromeDevtoolsActResult extends ActResult {
+  /** Internal post-action snapshot nodes extracted from includeSnapshot responses. */
+  postSnapshotNodes?: A11yNode[];
 }
 
 interface ParsedPage {
@@ -181,6 +188,31 @@ function requireUploadPaths(req: ActRequest): string[] {
   return paths;
 }
 
+function extractCdtSnapshotNodes(result: McpToolResult): A11yNode[] | undefined {
+  const data = mcpData(result);
+  if (isRecord(data)) {
+    if (data.snapshot !== undefined && data.snapshot !== null) {
+      const nodes = nodesFromAny(data.snapshot);
+      if (nodes.length > 0) return nodes;
+    }
+    if (typeof data.role === "string" || Array.isArray(data.children)) {
+      const nodes = nodesFromAny(data);
+      if (nodes.length > 0) return nodes;
+    }
+  }
+  const text = mcpText(result);
+  const marker = "## Latest page snapshot";
+  const index = text.indexOf(marker);
+  if (index >= 0) {
+    const section = text.slice(index + marker.length).trim();
+    if (section !== "") {
+      const nodes = nodesFromAny(section);
+      if (nodes.length > 0) return nodes;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Thin wrapper around official Google `chrome-devtools-mcp` (v1.17.0).
  *
@@ -215,30 +247,54 @@ export class ChromeDevtoolsMcpUpstream {
   }
 
   async close(): Promise<void> {
-    if (this.ownedCaller !== undefined) {
-      await this.ownedCaller.close();
-      this.ownedCaller = undefined;
-      this.caller = undefined;
+    await this.dropOwnedCaller();
+  }
+
+  private async ensureCaller(): Promise<McpToolCaller> {
+    if (this.caller !== undefined) return this.caller;
+    const factory = this.opts.callerFactory ?? (() => createChromeDevtoolsMcpCaller({
+      command: this.opts.command,
+      args: this.opts.args,
+      ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {})
+    }));
+    this.ownedCaller = await factory();
+    this.caller = this.ownedCaller;
+    return this.caller;
+  }
+
+  private async dropOwnedCaller(): Promise<void> {
+    const owned = this.ownedCaller;
+    this.ownedCaller = undefined;
+    if (this.caller === owned) this.caller = undefined;
+    if (owned !== undefined) {
+      try { await owned.close(); } catch { /* already gone */ }
     }
   }
 
-  private async tool(name: string, args: Record<string, unknown> = {}): Promise<McpToolResult> {
-    if (this.caller === undefined) {
-      this.ownedCaller = await createChromeDevtoolsMcpCaller({
-        command: this.opts.command,
-        args: this.opts.args,
-        ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {})
-      });
-      this.caller = this.ownedCaller;
+  private async invokeTool(caller: McpToolCaller, name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+    const result = await caller(name, args);
+    if (result.isError === true) {
+      throw mapUpstreamError(mcpText(result) || `chrome-devtools-mcp tool ${name} failed`);
     }
+    return result;
+  }
+
+  private async tool(name: string, args: Record<string, unknown> = {}): Promise<McpToolResult> {
+    const caller = await this.ensureCaller();
     try {
-      const result = await this.caller(name, args);
-      if (result.isError === true) {
-        throw mapUpstreamError(mcpText(result) || `chrome-devtools-mcp tool ${name} failed`);
-      }
-      return result;
+      return await this.invokeTool(caller, name, args);
     } catch (error) {
-      throw mapUpstreamError(error);
+      // A semantic MCP tool error is final; only a broken owned stdio
+      // connection is rebuilt once lazily before retrying.
+      const owned = this.ownedCaller !== undefined && caller === this.ownedCaller;
+      if (!owned || error instanceof OmniError) throw mapUpstreamError(error);
+      await this.dropOwnedCaller();
+      const rebuilt = await this.ensureCaller();
+      try {
+        return await this.invokeTool(rebuilt, name, args);
+      } catch (retryError) {
+        throw mapUpstreamError(retryError);
+      }
     }
   }
 
@@ -344,7 +400,7 @@ export class ChromeDevtoolsMcpUpstream {
   async snapshot(
     target: BrowserTarget,
     opts: SnapshotRequestOptions
-  ): Promise<{ result: SnapshotBuildResult; nodes: A11yNode[] }> {
+  ): Promise<{ result: SnapshotBuildResult; nodes: A11yNode[]; rawText?: string }> {
     const pageId = await this.pageIdFor(target);
     await this.selectPage(target, pageId);
     const result = await this.tool("take_snapshot", { pageId });
@@ -480,7 +536,7 @@ export class ChromeDevtoolsMcpUpstream {
       });
     }
     await this.selectPage(target, pageId);
-    await this.tool("upload_file", { pageId, uid, filePaths: paths });
+    await this.tool("upload_file", { pageId, uid, filePaths: paths, includeSnapshot: true });
     return {
       kind: req.kind,
       ...(req.ref !== undefined ? { ref: req.ref } : {}),
@@ -493,8 +549,10 @@ export class ChromeDevtoolsMcpUpstream {
   async act(
     target: BrowserTarget,
     req: ActRequest,
-    upstreamRef: string | undefined
-  ): Promise<ActResult> {
+    upstreamRef: string | undefined,
+    _state?: { previousText?: string }
+  ): Promise<ChromeDevtoolsActResult> {
+    void _state;
     if (req.kind === "tab-open") return this.openTab(req);
     if (req.kind === "tab-close") return this.closeTab(target, req);
     const uploadPaths = req.kind === "upload" ? requireUploadPaths(req) : [];
@@ -527,7 +585,7 @@ export class ChromeDevtoolsMcpUpstream {
     switch (req.kind) {
       case "click":
         tool = "click";
-        args = { pageId, uid: requireUid() };
+        args = { pageId, uid: requireUid(), includeSnapshot: true };
         break;
       case "right-click":
         // chrome-devtools-mcp v1.17.0 `click` only accepts uid/dblClick/
@@ -546,7 +604,7 @@ export class ChromeDevtoolsMcpUpstream {
       case "fill":
       case "type":
         tool = "fill";
-        args = { pageId, uid: requireUid(), value: req.text ?? "" };
+        args = { pageId, uid: requireUid(), value: req.text ?? "", includeSnapshot: true };
         break;
       case "press":
       case "key": {
@@ -555,7 +613,7 @@ export class ChromeDevtoolsMcpUpstream {
           throw new OmniError("invalid_argument", `act "${req.kind}" requires --key.`);
         }
         tool = "press_key";
-        args = { pageId, key };
+        args = { pageId, key, includeSnapshot: true };
         break;
       }
       case "scroll":
@@ -570,7 +628,7 @@ export class ChromeDevtoolsMcpUpstream {
           );
         }
         tool = "press_key";
-        args = { pageId, key: req.direction === "up" ? "PageUp" : "PageDown" };
+        args = { pageId, key: req.direction === "up" ? "PageUp" : "PageDown", includeSnapshot: true };
         break;
       case "navigate":
       case "goto": {
@@ -595,7 +653,7 @@ export class ChromeDevtoolsMcpUpstream {
       }
       case "hover":
         tool = "hover";
-        args = { pageId, uid: requireUid() };
+        args = { pageId, uid: requireUid(), includeSnapshot: true };
         break;
       default:
         throw new OmniError(
@@ -609,13 +667,16 @@ export class ChromeDevtoolsMcpUpstream {
     }
     const result = await this.tool(tool, args);
     assertNoChallenge(mcpText(result));
-    return {
+    const out: ChromeDevtoolsActResult = {
       kind: req.kind,
       sideEffectDelivered: "yes",
       message: `chrome-devtools-mcp ${tool} completed`,
       data: { upstream: "chrome-devtools-mcp", tool },
       ...(req.ref !== undefined ? { ref: req.ref } : {})
     };
+    const postNodes = extractCdtSnapshotNodes(result);
+    if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+    return out;
   }
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {

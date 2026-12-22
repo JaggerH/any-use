@@ -111,6 +111,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         interactive: z.boolean().optional().describe("Only include interactive elements (plus ancestors)"),
         query: z.string().optional().describe("Case-insensitive text filter; matching nodes keep their ancestors"),
         maxNodes: z.number().int().positive().optional().describe("Maximum node lines before a truncation placeholder"),
+        maxDepth: z.number().int().positive().optional().describe("Maximum rendered tree depth (roots are level 1); prunes deeper subtrees"),
         rootRef: z.string().optional().describe("Optional subtree root ref (@eN from the latest snapshot); scans only that element and its descendants"),
         fullTree: z.boolean().optional().describe("Ignore the previous snapshot and return the full tree"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
@@ -122,6 +123,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         query: args.query,
         rootRef: args.rootRef,
         maxNodes: args.maxNodes,
+        maxDepth: args.maxDepth,
         fullTree: args.fullTree,
         sessionId: args.sessionId
       });

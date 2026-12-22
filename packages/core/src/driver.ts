@@ -74,6 +74,10 @@ export interface ActResult {
   readonly delivery?: "background" | "foreground";
   message?: string;
   data?: Record<string, unknown>;
+  /** Fresh post-action snapshot captured from the upstream response (avoids a second snapshot round-trip). */
+  snapshot?: SnapshotBuildResult;
+  /** Optional latency breakdown: full act handling time and time spent in the upstream engine. */
+  timingsMs?: { total: number; upstream?: number };
 }
 
 export interface WaitRequest {

@@ -627,6 +627,7 @@ export class MockDriver implements OmniDriver {
   }
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
+    const actStarted = this.now();
     const kind = req.kind;
     if (typeof kind !== "string" || !(ACT_KINDS as readonly string[]).includes(kind)) {
       throw new OmniError("invalid_argument", `Unsupported action kind "${String(kind)}"`, {
@@ -705,10 +706,22 @@ export class MockDriver implements OmniDriver {
       default:
         throw new OmniError("invalid_argument", `Unsupported action kind "${kind}"`);
     }
+    const canonical = formatTarget(target);
+    let snapshot: SnapshotBuildResult | undefined;
+    if (kind !== "tab-close") {
+      const previousState = world.lastSnapshots[canonical];
+      snapshot = buildSnapshot(this.treeFor(world, target), {
+        ...(previousState !== undefined ? { previous: previousState } : {})
+      });
+      world.lastSnapshots[canonical] = snapshot.state;
+    }
     this.writeWorld(world);
+    const elapsedMs = Math.max(0, this.now() - actStarted);
     return {
       ...result,
-      delivery: req.foreground === true ? "foreground" : "background"
+      delivery: req.foreground === true ? "foreground" : "background",
+      ...(snapshot !== undefined ? { snapshot } : {}),
+      timingsMs: { total: elapsedMs, upstream: elapsedMs }
     };
   }
 

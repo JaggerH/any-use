@@ -44,7 +44,7 @@ Official upstream engines ship **inside omni-use** — install only `omni-use`; 
 
 ```bash
 omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json]
-omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--root @eN] [--full-tree] [--json]
+omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json]
 omni-use act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--expression <js>] [--file <path>]... [--selector <css>] [--foreground] [--json]
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
@@ -81,6 +81,8 @@ Every tool accepts the same parameters as its CLI counterpart and returns a JSON
 - After the first snapshot, unchanged trees return `"No change in accessibility tree"` with `treeDiff: true`. Changed lines are prefixed `~`, removed ranges `-`. Added/reparented nodes fall back to the full tree (`treeDiff: false`) — always check `treeDiff` before assuming the text is the whole tree.
 - Use `--query <text>` (case-insensitive, keeps ancestors) or `-i/--interactive` to keep context small. Use `--root @eN` to snapshot only that element and its descendants (on Orca this maps to `get-app-state --element-index <n>`, much faster on heavy web pages). Use `--full-tree` to force a full snapshot.
 - Truncation shows `... N more not shown (snapshot limit)`; narrow with `--query` instead of raising limits blindly.
+- **Fast path — reuse the action snapshot:** when an upstream action returns a post-action tree (Orca `result.snapshot.treeText`, agent-desktop snapshots, `agent-browser --observe`, or `chrome-devtools-mcp` `includeSnapshot`), `omni_act` refreshes the `@eN` ref table and returns it as `data.snapshot` (`text`, `refs`, `treeDiff`, `nodeCount`, `truncated`, plus `data.timingsMs`). Act on the new `refs` straight from that reply instead of issuing an extra `snapshot`; if the reply carries no tree or says `"No change in the accessibility tree"`, the previous `@eN` refs stay valid.
+- **Prune deep trees on big desktop windows:** use `--root @eN` to scope a `snapshot` to one subtree, or `--max-depth <n>` (CLI/MCP `maxDepth`) to cut deep subtrees before they reach the agent; desktop UIA trees can otherwise drag thousands of web-page DOM nodes into view. On agent-browser, `maxDepth` is forwarded to the native `--depth` flag.
 
 ## Hard rules
 

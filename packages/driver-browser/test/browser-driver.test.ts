@@ -534,15 +534,15 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     await driver.act(target, { kind: "open", url: "https://example.com/new" });
 
     const byName = (name: string) => calls.filter((call) => call.name === name);
-    expect(byName("click").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1" }]);
+    expect(byName("click").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1", includeSnapshot: true }]);
     expect(byName("fill").map((call) => call.args)).toEqual([
-      { pageId: 2, uid: "1_2", value: "a@b.c" },
-      { pageId: 2, uid: "1_2", value: "more" }
+      { pageId: 2, uid: "1_2", value: "a@b.c", includeSnapshot: true },
+      { pageId: 2, uid: "1_2", value: "more", includeSnapshot: true }
     ]);
-    expect(byName("hover").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1" }]);
+    expect(byName("hover").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1", includeSnapshot: true }]);
     expect(byName("press_key").map((call) => call.args)).toEqual([
-      { pageId: 2, key: "Enter" },
-      { pageId: 2, key: "PageDown" }
+      { pageId: 2, key: "Enter", includeSnapshot: true },
+      { pageId: 2, key: "PageDown", includeSnapshot: true }
     ]);
     expect(byName("navigate_page").map((call) => call.args)).toEqual([
       { pageId: 2, type: "url", url: "https://example.com/next" },
