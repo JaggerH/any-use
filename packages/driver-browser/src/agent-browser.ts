@@ -4,8 +4,9 @@ import { assertNoChallenge, findField, imageDimensions, isRecord, mapUpstreamErr
 export interface AgentBrowserOptions { exec: ExecCommandFn; bin: string; prefixArgs?: string[]; browser: "chrome" | "edge"; cdpUrl?: string; autoConnect: boolean; session: string; timeoutMs: number }
 /** Thin wrapper around the official Vercel `agent-browser` CLI (`--json` mode). */
 export class AgentBrowserUpstream {
-  private readonly selectedTabs = new Set<string>(); constructor(private readonly opts: AgentBrowserOptions) {}
+  private selectedTabId?: string; constructor(private readonly opts: AgentBrowserOptions) {}
   private prefixArgs(): string[] { return this.opts.prefixArgs ?? []; }
+  private tabRef(tabId: string): string { return /^\d+$/.test(tabId) ? `t${tabId}` : tabId; }
   async available(): Promise<boolean> { return (await this.opts.exec(this.opts.bin, [...this.prefixArgs(), "--version"], { timeoutMs: 5000 })).exitCode === 0; }
   private commandArgs(args: string[]): string[] {
     const connection = this.opts.cdpUrl !== undefined ? ["--cdp", this.opts.cdpUrl] : this.opts.autoConnect ? ["--auto-connect"] : []; return ["--json", ...connection, "--session", this.opts.session, ...args];
@@ -13,12 +14,23 @@ export class AgentBrowserUpstream {
   private async invoke(args: string[], timeoutMs?: number): Promise<Record<string, unknown>> {
     const result = await this.opts.exec(this.opts.bin, [...this.prefixArgs(), ...this.commandArgs(args)], { timeoutMs: timeoutMs ?? this.opts.timeoutMs }); const stdout = result.stdout.trim(); let parsed: unknown;
     try { parsed = stdout !== "" ? (JSON.parse(stdout) as unknown) : {}; } catch { parsed = { text: stdout }; }
-    if (result.exitCode !== 0) throw mapUpstreamError(findField(parsed, ["error", "message"]) ?? (result.stderr.trim() || `agent-browser exited with code ${result.exitCode}`)); const env = isRecord(parsed) ? parsed : { data: parsed };
+    if (result.exitCode !== 0) {
+      const upstreamError = isRecord(parsed) && (parsed.error !== undefined || parsed.message !== undefined)
+        ? parsed
+        : (result.stderr.trim() || `agent-browser exited with code ${result.exitCode}`);
+      throw mapUpstreamError(upstreamError);
+    }
+    const env = isRecord(parsed) ? parsed : { data: parsed };
     if (env.error !== undefined && env.error !== null && env.error !== false) throw mapUpstreamError(env.error);
     if (env.success === false || env.ok === false) throw mapUpstreamError(findField(env, ["message", "error"]) ?? "agent-browser reported failure"); return env;
   }
   private async ensureTab(target?: BrowserTarget): Promise<void> {
-    const tabId = target?.tabId; if (tabId === undefined || this.selectedTabs.has(tabId)) return; await this.invoke(["tab", "select", tabId]); this.selectedTabs.add(tabId);
+    const rawTabId = target?.tabId;
+    if (rawTabId === undefined) return;
+    const tabId = this.tabRef(rawTabId);
+    if (this.selectedTabId === tabId) return;
+    await this.invoke(["tab", tabId]);
+    this.selectedTabId = tabId;
   }
   private async call(args: string[], target?: BrowserTarget, timeoutMs?: number): Promise<Record<string, unknown>> {
     await this.ensureTab(target); return this.invoke(args, timeoutMs);
@@ -64,6 +76,8 @@ export class AgentBrowserUpstream {
       throw new OmniError("internal_error", "agent-browser tab new returned no tab id.");
     }
     this.explicitPageMeta(env);
+    // `tab new` may activate the new tab; force the next command to re-sync.
+    this.selectedTabId = undefined;;
     return {
       kind: req.kind,
       sideEffectDelivered: "yes",
@@ -72,14 +86,15 @@ export class AgentBrowserUpstream {
     };
   }
   private async closeTab(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
-    const tabId = target.tabId;
-    if (tabId === undefined || tabId.trim() === "") {
+    const rawTabId = target.tabId;
+    if (rawTabId === undefined || rawTabId.trim() === "") {
       throw new OmniError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:t2', {
         hint: "Pass the tab id returned by tab-open or listed by targets."
       });
     }
+    const tabId = this.tabRef(rawTabId);
     const env = await this.invoke(["tab", "close", tabId]);
-    this.selectedTabs.delete(tabId);
+    this.selectedTabId = undefined;;
     this.explicitPageMeta(env);
     return {
       kind: req.kind,
@@ -95,8 +110,10 @@ export class AgentBrowserUpstream {
         hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
       });
     }
-    // execFile passes argv directly (no shell), so the expression reaches the CLI verbatim.
-    const env = await this.call(["eval", expression], target);
+    // Pass the script as base64 (`eval -b`) so quotes, newlines and flag-shaped
+    // expressions reach the CLI intact without shell escaping.
+    const encoded = Buffer.from(expression, "utf8").toString("base64");
+    const env = await this.call(["eval", "-b", encoded], target);
     const payload = isRecord(env.data) ? env.data : env;
     this.explicitPageMeta(env);
     let value: unknown;
@@ -133,7 +150,7 @@ export class AgentBrowserUpstream {
         hint: "Pass the @eN ref of a file input or a CSS selector."
       });
     }
-    const env = await this.call(["upload", uploadTarget, ...paths], target);
+    const env = await this.call(["upload", "--", uploadTarget, ...paths], target);
     this.explicitPageMeta(env);
     return {
       kind: req.kind,
@@ -149,8 +166,8 @@ export class AgentBrowserUpstream {
     }; let args: string[]; switch (req.kind) {
       case "click": args = ["click", requireRef()]; break;
       case "right-click": args = ["click", requireRef(), "--button", "right"]; break;
-      case "fill": args = ["fill", requireRef(), req.text ?? ""]; break;
-      case "type": args = ["type", requireRef(), req.text ?? ""]; break;
+      case "fill": args = ["fill", requireRef(), "--", req.text ?? ""]; break;
+      case "type": args = ["type", requireRef(), "--", req.text ?? ""]; break;
       case "press": case "key": {
         const key = req.key ?? req.text; if (key === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --key.`); args = ["press", key]; break;
       }
@@ -172,13 +189,23 @@ export class AgentBrowserUpstream {
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
     const conditions = waitConditions(req); if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
     if (req.text !== undefined && req.gone === undefined && req.enabled === undefined) {
-      const start = clock.now(), timeout = req.timeoutMs !== undefined ? req.timeoutMs + 500 : undefined; await this.call(["wait", "--text", req.text], target, timeout);
+      const start = clock.now();
+      const args = ["wait", "--text", req.text];
+      if (req.timeoutMs !== undefined) args.push("--timeout", String(req.timeoutMs));
+      const timeout = req.timeoutMs !== undefined ? req.timeoutMs + 1_000 : undefined;;
+      await this.call(args, target, timeout);
       return { satisfied: true, elapsedMs: clock.now() - start, conditions, matched: { text: req.text } };
     }
     return waitForSnapshot(() => this.snapshot(target, { fullTree: true }).then((out) => out.result), req, clock);
   }
   async screenshot(target: BrowserTarget, req: ScreenshotRequest): Promise<ScreenshotResult> {
-    const format = normalizeFormat(req.format); const args = ["screenshot", ...(req.fullPage === true ? ["--full-page"] : []), ...(req.format !== undefined ? ["--format", req.format] : [])];
+    const format = normalizeFormat(req.format);
+    if (format === "webp") {
+      throw new OmniError("unsupported_capability", "agent-browser screenshot supports png and jpeg only.", {
+        hint: "Pass --format png or --format jpeg."
+      });
+    }
+    const args = ["screenshot", ...(req.fullPage === true ? ["--full"] : []), ...(req.format !== undefined ? ["--screenshot-format", format] : [])];
     const env = await this.call(args, target), payload = isRecord(env.data) ? env.data : env; let base64 = str(findField(payload, ["data", "base64", "image", "screenshot"]));
     if (base64 === undefined) { const path = str(findField(payload, ["path", "file"])); if (path !== undefined) base64 = readFileSync(path).toString("base64"); }
     if (base64 === undefined) throw new OmniError("internal_error", "agent-browser screenshot returned no image data."); base64 = stripDataUrl(base64); const detected = imageDimensions(base64);

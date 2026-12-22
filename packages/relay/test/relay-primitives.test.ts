@@ -49,7 +49,7 @@ describe("relay forwarding of browser primitives", () => {
       upstream: "mock",
       tool: "tab-open",
       tabId: "3",
-      target: "browser:chrome:3",
+      target: "remote:cortana/browser:chrome:3",
       url: "https://example.com/relay"
     });
 
@@ -94,7 +94,8 @@ describe("relay forwarding of browser primitives", () => {
     expect(closed.data?.data).toMatchObject({
       tool: "tab-close",
       closed: true,
-      tabId: "3"
+      tabId: "3",
+      target: "remote:cortana/browser:chrome:3"
     });
 
     // Direct client call also forwards the raw fields.

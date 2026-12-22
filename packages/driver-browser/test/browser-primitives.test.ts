@@ -117,7 +117,10 @@ describe("BrowserDriver new primitives: agent-browser upstream", () => {
     calls: string[][];
   } {
     const { exec, calls } = makeExec((args) => {
-      if (args.includes("tab") && args.includes("select")) return { success: true, data: {} };
+      const tail = commandTail(args);
+      if (tail[0] === "tab" && !["list", "new", "close", "keep"].includes(tail[1] ?? "")) {
+        return { success: true, data: {} };
+      }
       return handler(args);
     });
     return { driver: new BrowserDriver({ exec, env: {} }), calls };
@@ -201,7 +204,9 @@ describe("BrowserDriver new primitives: agent-browser upstream", () => {
       value: ["title", 1]
     });
     const evalCall = calls.find((call) => commandTail(call)[0] === "eval") as string[];
-    expect(commandTail(evalCall)).toEqual(["eval", "document.title"]);
+    const evalTail = commandTail(evalCall);
+    expect(evalTail.slice(0, 2)).toEqual(["eval", "-b"]);
+    expect(Buffer.from(evalTail[2] ?? "", "base64").toString("utf8")).toBe("document.title");
 
     const unserializable = agentDriver(() => ({
       success: true,
@@ -246,6 +251,7 @@ describe("BrowserDriver new primitives: agent-browser upstream", () => {
     });
     expect(commandTail(calls.at(-1) as string[])).toEqual([
       "upload",
+      "--",
       "e2",
       "/tmp/a.pdf",
       "/tmp/b.png"
@@ -258,6 +264,7 @@ describe("BrowserDriver new primitives: agent-browser upstream", () => {
     });
     expect(commandTail(calls.at(-1) as string[])).toEqual([
       "upload",
+      "--",
       "#file-input",
       "/tmp/only.pdf"
     ]);

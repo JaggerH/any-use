@@ -126,6 +126,36 @@ describe("relays.json auto-load and multi-host targets", () => {
     expect(targets.every((target) => target.startsWith("remote:cortana/"))).toBe(true);
   });
 
+  it("prefixes remote:<host>/ on remote tab-open data.target", async () => {
+    const relay = await startMockRelay("s3cret");
+    const ctx = createCliContext();
+    writeRelaysFile(ctx.io.homeDir, {
+      cortana: { url: relay.url, token: "s3cret" }
+    });
+
+    expect(
+      await ctx.run([
+        "act",
+        "remote:cortana/browser:chrome:1",
+        "tab-open",
+        "--url",
+        "https://example.com/remote-tab",
+        "--json"
+      ])
+    ).toBe(0);
+    const envelope = parseJson<{
+      kind: string;
+      data?: { tabId?: string; target?: string; url?: string };
+    }>(ctx.stdout());
+    expect(envelope.ok).toBe(true);
+    if (!envelope.ok) return;
+    expect(envelope.data?.data).toMatchObject({
+      tabId: "3",
+      target: "remote:cortana/browser:chrome:3",
+      url: "https://example.com/remote-tab"
+    });
+  });
+
   it("prefers OMNI_USE_RELAYS over the relays.json file", async () => {
     const relay = await startMockRelay("s3cret");
     const ctx = createCliContext({
