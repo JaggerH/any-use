@@ -68,9 +68,19 @@ describe("relay default-safe eval/upload security", () => {
     writeFileSync(insideFile, "ok");
     writeFileSync(outsideFile, "secret");
     const linkFile = join(allowed, "escape.pdf");
-    symlinkSync(outsideFile, linkFile);
+    let fileLinkCreated = true;
+    try {
+      symlinkSync(outsideFile, linkFile);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "ENOSYS")) {
+        fileLinkCreated = false;
+      } else {
+        throw error;
+      }
+    }
     const linkDir = join(allowed, "escape-dir");
-    symlinkSync(outside, linkDir);
+    symlinkSync(outside, linkDir, process.platform === "win32" ? "junction" : "dir");
 
     const client = await start({ security: { allowEval: true, uploadDirs: [allowed] } });
     const target = "browser:chrome:1";
@@ -92,12 +102,13 @@ describe("relay default-safe eval/upload security", () => {
     expect(uploaded.ok).toBe(true);
     if (uploaded.ok) expect(uploaded.data?.data).toMatchObject({ paths: [insideFile] });
 
-    for (const badPath of [
+    const badPaths = [
       outsideFile,
       join(allowed, "..", "outside", "secret.pdf"),
-      linkFile,
+      ...(fileLinkCreated ? [linkFile] : []),
       join(linkDir, "secret.pdf")
-    ]) {
+    ];
+    for (const badPath of badPaths) {
       const denied = await client.act("localhost", target, {
         kind: "upload",
         selector: "#file-input",

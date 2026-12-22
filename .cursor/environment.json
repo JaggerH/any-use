@@ -1,0 +1,4 @@
+{
+  "platform": "macos",
+  "install": "(command -v pnpm >/dev/null 2>&1 || corepack enable) && pnpm install --frozen-lockfile && pnpm build"
+}

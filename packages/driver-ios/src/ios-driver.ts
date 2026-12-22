@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   INTERACTIVE_ROLES,
+  closeStdioClient,
   OMNI_ERROR_CODES,
   OmniError,
   buildSnapshot,
@@ -81,7 +82,7 @@ export async function createMobileMcpCaller(
   try {
     await client.connect(transport);
   } catch (error) {
-    await client.close().catch(() => {});
+    await closeStdioClient(client, transport);
     const detail = stderrTail.trim().split(/\r?\n/).slice(-5).join(" | ");
     const message = error instanceof Error ? error.message : String(error);
     throw detail !== "" ? new Error(`${message} (stderr: ${detail})`, { cause: error }) : error;
@@ -94,11 +95,7 @@ export async function createMobileMcpCaller(
     close(): Promise<void>;
   };
   caller.close = async (): Promise<void> => {
-    try {
-      await client.close();
-    } finally {
-      await transport.close().catch(() => {});
-    }
+    await closeStdioClient(client, transport);
   };
   return caller;
 }

@@ -31,7 +31,7 @@ export function findSkillFile(): string {
 }
 
 export function readSkillContent(): string {
-  return readFileSync(findSkillFile(), "utf8");
+  return readFileSync(findSkillFile(), "utf8").replace(/\r\n/g, "\n");
 }
 
 export interface SkillInstallOptions {

@@ -129,9 +129,19 @@ describe("router act security policy", () => {
     writeFileSync(insideFile, "ok");
     writeFileSync(outsideFile, "secret");
     const linkFile = join(allowed, "escape.txt");
-    symlinkSync(outsideFile, linkFile);
+    let fileLinkCreated = true;
+    try {
+      symlinkSync(outsideFile, linkFile);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "ENOSYS")) {
+        fileLinkCreated = false;
+      } else {
+        throw error;
+      }
+    }
     const linkDir = join(allowed, "escape-dir");
-    symlinkSync(outside, linkDir);
+    symlinkSync(outside, linkDir, process.platform === "win32" ? "junction" : "dir");
 
     const router = createMockRouter({ security: { allowEval: true, uploadDirs: [allowed] } });
     const ok = await router.act("browser:chrome:1", {
@@ -141,13 +151,14 @@ describe("router act security policy", () => {
     });
     expect(ok.ok).toBe(true);
 
-    for (const badPath of [
+    const badPaths = [
       outsideFile,
       join(allowed, "..", "outside", "secret.txt"),
-      linkFile,
+      ...(fileLinkCreated ? [linkFile] : []),
       join(linkDir, "secret.txt"),
       allowed
-    ]) {
+    ];
+    for (const badPath of badPaths) {
       const denied = await router.act("browser:chrome:1", {
         kind: "upload",
         selector: "#file",
