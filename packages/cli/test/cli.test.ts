@@ -463,6 +463,56 @@ describe("omni-use CLI", () => {
     expect(await badTtl.run(["session", "acquire", "browser:edge", "--ttl", "soon", "--json"])).toBe(1);
   });
 
+  it("supports --foreground session leases with inherited foreground and per-step override", async () => {
+    const ctx = createContext();
+    const defaultLease = createContext();
+    expect(await defaultLease.run(["session", "acquire", "browser:edge", "--json"])).toBe(0);
+    const background = parseJson<{ lease: { foreground: boolean } }>(defaultLease.stdout());
+    expect(background.ok).toBe(true);
+    if (background.ok) expect(background.data?.lease.foreground).toBe(false);
+
+    expect(
+      await ctx.run([
+        "session", "acquire", "desktop:app/Notes",
+        "--session", "s_cli_fg", "--foreground", "--ttl", "60000", "--json"
+      ])
+    ).toBe(0);
+    const acquired = parseJson<{ lease: { sessionId: string; foreground: boolean } }>(ctx.stdout());
+    expect(acquired.ok).toBe(true);
+    if (!acquired.ok || !acquired.data?.lease) throw new Error("expected a foreground lease");
+    expect(acquired.data.lease.foreground).toBe(true);
+
+    expect(
+      await ctx.run(["snapshot", "desktop:app/Notes", "--mock", "--session", "s_cli_fg", "--json"])
+    ).toBe(0);
+    const snap = parseJson(ctx.stdout());
+    expect(snap.ok).toBe(true);
+    if (!snap.ok) return;
+    const ref = refFor(snap.snapshot, "Save");
+
+    expect(
+      await ctx.run([
+        "act", "desktop:app/Notes", "right-click", "--ref", ref,
+        "--mock", "--session", "s_cli_fg", "--json"
+      ])
+    ).toBe(0);
+    const inherited = parseJson<{ kind: string; delivery: string }>(ctx.stdout());
+    expect(inherited.ok).toBe(true);
+    if (inherited.ok) expect(inherited.data).toMatchObject({ kind: "right-click", delivery: "foreground" });
+
+    expect(
+      await ctx.run([
+        "act", "desktop:app/Notes", "right-click", "--ref", ref,
+        "--mock", "--session", "s_cli_fg", "--foreground=false", "--json"
+      ])
+    ).toBe(0);
+    const overridden = parseJson<{ delivery: string }>(ctx.stdout());
+    expect(overridden.ok).toBe(true);
+    if (overridden.ok) expect(overridden.data?.delivery).toBe("background");
+
+    expect(await ctx.run(["session", "release", "--session", "s_cli_fg", "--json"])).toBe(0);
+  });
+
   it("prints and installs SKILL.md for agents and explicit directories", async () => {
     const ctx = createContext();
     expect(await ctx.run(["skills", "print"])).toBe(0);
@@ -471,6 +521,8 @@ describe("omni-use CLI", () => {
     expect(content).toContain("## Core loop");
     expect(content).toContain("Never use `sleep`");
     expect(content).toContain("challenge_detected");
+    expect(content).toContain("window_not_focused");
+    expect(content).toContain("--foreground");
 
     const installDir = join(ctx.dir, "custom-skills");
     expect(await ctx.run(["skills", "install", "--dir", installDir, "--json"])).toBe(0);

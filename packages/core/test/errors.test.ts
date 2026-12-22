@@ -9,7 +9,7 @@ import {
 } from "@omni-use/core";
 
 describe("errors and envelopes", () => {
-  it("exposes the 16 standard error codes", () => {
+  it("exposes the 17 standard error codes", () => {
     expect(OMNI_ERROR_CODES).toEqual([
       "invalid_argument",
       "not_found",
@@ -18,6 +18,7 @@ describe("errors and envelopes", () => {
       "disabled",
       "outside_viewport",
       "background_unavailable",
+      "window_not_focused",
       "permission_denied",
       "needs_login",
       "challenge_detected",
@@ -28,6 +29,22 @@ describe("errors and envelopes", () => {
       "session_conflict",
       "internal_error"
     ]);
+  });
+
+  it("defines background_unavailable and window_not_focused metadata", () => {
+    const background = new OmniError("background_unavailable", "needs foreground");
+    expect(background.retryable).toBe(true);
+    expect(background.sideEffectDelivered).toBe("no");
+
+    const unfocused = new OmniError("window_not_focused", "target window is not focused");
+    expect(unfocused.retryable).toBe(false);
+    expect(unfocused.sideEffectDelivered).toBe("no");
+    expect(unfocused.toPayload()).toEqual({
+      code: "window_not_focused",
+      message: "target window is not focused",
+      retryable: false,
+      sideEffectDelivered: "no"
+    });
   });
 
   it("constructs every code with defaults and serializes to a payload", () => {

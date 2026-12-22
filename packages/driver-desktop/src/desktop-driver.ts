@@ -24,6 +24,8 @@ import {
 import {
   DESKTOP_INSTALL_HINTS,
   UNSUPPORTED_ENGINE_HINT,
+  backgroundUnavailableError,
+  classifyActFocusTier,
   detectDesktopBackend,
   normalizeDesktopPlatform,
   unsupportedDesktopEngineError,
@@ -407,7 +409,16 @@ export class DesktopA11yDriver implements OmniDriver {
             node: resolved.node
           }
         : undefined;
+    const focusTier = classifyActFocusTier(kind, resolved !== undefined);
+    if (focusTier === "foreground" && req.foreground !== true) {
+      throw backgroundUnavailableError();
+    }
     return backend.act(desktop, backendReq, context);
+  }
+
+  onSessionRelease(target: ParsedTarget): void {
+    if (target.surface !== "desktop") return;
+    this.lastSnapshots.delete(formatTarget(target));
   }
 
   async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {

@@ -471,6 +471,115 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     }
   });
 
+  it("relays foreground session leases and act delivery fields losslessly", async () => {
+    const router = createMockRouter();
+    const running = await startRelayServer(router, {
+      token: TOKEN,
+      host: "127.0.0.1",
+      port: 0,
+      env: EMPTY_ENV
+    });
+    closers.push(() => running.close());
+    const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
+    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
+    const remoteTarget = "remote:cortana/desktop:app/Notes";
+
+    const acquired = expectOk(
+      await proxy.session({
+        op: "acquire",
+        target: remoteTarget,
+        sessionId: "s_relay_fg",
+        foreground: true,
+        ttlMs: 60_000
+      })
+    );
+    expect(acquired.data?.lease?.foreground).toBe(true);
+    expect(acquired.data?.lease?.target).toBe("desktop:app/Notes");
+
+    const snap = expectOk(await proxy.snapshot(remoteTarget, { sessionId: "s_relay_fg", fullTree: true }));
+    const saveRef = refFor(snap.snapshot, "Save");
+
+    const inherited = expectOk(
+      await proxy.act(remoteTarget, { kind: "right-click", ref: saveRef, sessionId: "s_relay_fg" })
+    );
+    expect(inherited.data).toMatchObject({
+      kind: "right-click",
+      ref: saveRef,
+      sideEffectDelivered: "yes",
+      delivery: "foreground"
+    });
+
+    const overridden = expectOk(
+      await proxy.act(remoteTarget, {
+        kind: "right-click",
+        ref: saveRef,
+        foreground: false,
+        sessionId: "s_relay_fg"
+      })
+    );
+    expect(overridden.data?.delivery).toBe("background");
+
+    const inheritedClick = expectOk(
+      await proxy.act(remoteTarget, { kind: "click", ref: saveRef, sessionId: "s_relay_fg" })
+    );
+    expect(inheritedClick.data?.delivery).toBe("foreground");
+
+    const released = expectOk(await proxy.session({ op: "release", target: remoteTarget }));
+    expect(released.data?.lease?.foreground).toBe(true);
+  });
+
+  it("relays window_not_focused error metadata without changing retryability or side effects", async () => {
+    const router = createMockRouter();
+    router.registerDriver({
+      surface: "desktop",
+      capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
+      targets: () => [{ target: "desktop:app/Notes", surface: "desktop" }],
+      snapshot: async () => {
+        throw new Error("unused");
+      },
+      act: async () => {
+        throw new OmniError("window_not_focused", "The target window could not be focused.", {
+          retryable: false,
+          sideEffectDelivered: "no",
+          hint: "Bring the target window to the foreground (click it on the taskbar) and retry once."
+        });
+      },
+      wait: async () => {
+        throw new Error("unused");
+      },
+      screenshot: async () => {
+        throw new Error("unused");
+      }
+    });
+    const running = await startRelayServer(router, {
+      token: TOKEN,
+      host: "127.0.0.1",
+      port: 0,
+      env: EMPTY_ENV
+    });
+    closers.push(() => running.close());
+    const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
+    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
+
+    const remote = await proxy.act("remote:cortana/desktop:app/Notes", { kind: "click", ref: "@e1" });
+    expect(remote.ok).toBe(false);
+    if (!remote.ok) {
+      expect(remote.error).toEqual({
+        code: "window_not_focused",
+        message: "The target window could not be focused.",
+        retryable: false,
+        sideEffectDelivered: "no",
+        hint: "Bring the target window to the foreground (click it on the taskbar) and retry once."
+      });
+      const rebuilt = envelopeToOmniError(remote);
+      expect(rebuilt).toBeInstanceOf(OmniError);
+      expect(rebuilt?.code).toBe("window_not_focused");
+      expect(rebuilt?.retryable).toBe(false);
+      expect(rebuilt?.sideEffectDelivered).toBe("no");
+      expect(rebuilt?.hint).toBe(remote.error.hint);
+    }
+  });
+
   it("reports target_offline as OmniError from the client and as an envelope from the proxy", async () => {
     const temporary = await startRelayServer(createMockRouter(), {
       token: TOKEN,
