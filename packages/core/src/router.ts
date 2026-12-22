@@ -25,6 +25,7 @@ import type {
 import { SessionLeaseManager, type SessionLease } from "./session.js";
 import { SURFACES, formatTarget, parseTarget, type ParsedTarget, type Surface } from "./target.js";
 import type { SnapshotBuildResult, SnapshotState } from "./tree.js";
+import { SnapshotCache, type SnapshotCacheStats } from "./snapshot-cache.js";
 
 export interface TargetInfo extends DriverTargetInfo {
   capabilities?: DriverCapabilities;
@@ -67,12 +68,18 @@ export interface RemoteTargetsProvider {
   ): Promise<OmniEnvelope<TargetsData>>;
   /** Forward a whole deterministic batch to a relay host in one HTTP round-trip. */
   batch?(target: string, req: BatchRequest): Promise<OmniEnvelope<BatchResult>>;
+  /** Optional cleanup for pooled connections/clients owned by the provider. */
+  close?(): void | Promise<void>;
 }
 
 export interface SnapshotEnvelopeData {
   treeDiff: boolean;
   nodeCount: number;
   truncated: boolean;
+  /** Cache metadata; present when served from the in-memory snapshot cache. */
+  meta?: Record<string, unknown>;
+  /** Latency breakdown; cache hits report total: 0 and cacheHit: true. */
+  timingsMs?: { total: number; cacheHit?: boolean; };
 }
 
 export interface SessionRequest {
@@ -147,6 +154,14 @@ export interface OmniRouterOptions {
   leaseManager?: SessionLeaseManager;
   now?: () => number;
   snapshotCacheStore?: SnapshotCacheStore;
+  /** Optional shared bounded in-memory snapshot cache (defaults to a fresh 64-target / 2s cache). */
+  snapshotCache?: SnapshotCache;
+  /** Short-window TTL for the in-memory snapshot cache in ms (default: 2000). */
+  snapshotCacheTtlMs?: number;
+  /** Maximum cached targets in the in-memory snapshot cache (default: 64). */
+  snapshotCacheMaxTargets?: number;
+  /** Maximum filter variants cached per target (default: 32). */
+  snapshotCacheMaxEntriesPerTarget?: number;
   /** Optional policy gating high-risk act primitives (`eval`/`upload`). Omit for permissive local use. */
   security?: ActSecurityPolicy;
 }
@@ -197,6 +212,8 @@ function snapshotCacheKey(canonical: string, opts: SnapshotRequestOptions): stri
 export class OmniRouter {
   private readonly drivers = new Map<Surface, OmniDriver>();
   private readonly snapshotCacheStore: SnapshotCacheStore;
+  private readonly snapshotCache: SnapshotCache;
+  private driverUnsubscribers = new Map<Surface, () => void>();
   private readonly security: ActSecurityPolicy | undefined;
   private readonly now: () => number;
   private remoteTargetsProvider?: RemoteTargetsProvider;
@@ -206,11 +223,33 @@ export class OmniRouter {
     this.now = options.now ?? (() => Date.now());
     this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now });
     this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore();
+    this.snapshotCache =
+      options.snapshotCache ??
+      new SnapshotCache({
+        ...(options.snapshotCacheTtlMs !== undefined ? { ttlMs: options.snapshotCacheTtlMs } : {}),
+        ...(options.snapshotCacheMaxTargets !== undefined ? { maxTargets: options.snapshotCacheMaxTargets } : {}),
+        ...(options.snapshotCacheMaxEntriesPerTarget !== undefined
+          ? { maxEntriesPerTarget: options.snapshotCacheMaxEntriesPerTarget }
+          : {}),
+        now: this.now
+      });
     this.security = options.security;
   }
 
   registerDriver(driver: OmniDriver): this {
+    const previous = this.driverUnsubscribers.get(driver.surface);
+    if (previous !== undefined) {
+      try { previous(); } catch { /* best-effort */ }
+      this.driverUnsubscribers.delete(driver.surface);
+    }
     this.drivers.set(driver.surface, driver);
+    if (typeof driver.onTargetChange === "function") {
+      const off = driver.onTargetChange((target) => {
+        if (target === undefined || target === "") this.snapshotCache.invalidateAll();
+        else this.snapshotCache.invalidate(target);
+      });
+      if (typeof off === "function") this.driverUnsubscribers.set(driver.surface, off);
+    }
     return this;
   }
 
@@ -219,8 +258,12 @@ export class OmniRouter {
     return this;
   }
 
-  /** Close every registered driver, ignoring individual cleanup failures. */
+  /** Close every registered driver and the remote relay provider, ignoring individual cleanup failures. */
   async close(): Promise<void> {
+    for (const off of this.driverUnsubscribers.values()) {
+      try { off(); } catch { /* best-effort */ }
+    }
+    this.driverUnsubscribers.clear();
     const drivers = [...this.drivers.values()];
     for (const driver of drivers) {
       try {
@@ -229,6 +272,14 @@ export class OmniRouter {
         // Best-effort cleanup: one failing driver must not leak the others.
       }
     }
+    if (this.remoteTargetsProvider?.close !== undefined) {
+      try {
+        await this.remoteTargetsProvider.close();
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    this.snapshotCache.invalidateAll();
   }
 
   getDriver(surface: Surface): OmniDriver | undefined {
@@ -241,14 +292,30 @@ export class OmniRouter {
 
   clearSnapshotCache(target?: string): void {
     if (target === undefined) {
+      this.snapshotCache.invalidateAll();
       this.snapshotCacheStore.save({});
       return;
     }
+    this.snapshotCache.invalidate(target);
     const entries = this.snapshotCacheStore.load();
+    let changed = false;
     for (const key of Object.keys(entries)) {
-      if (key.startsWith(`${target}|`)) delete entries[key];
+      if (key.startsWith(`${target}|`)) {
+        delete entries[key];
+        changed = true;
+      }
     }
-    this.snapshotCacheStore.save(entries);
+    if (changed) this.snapshotCacheStore.save(entries);
+  }
+
+  /** Invalidate any cached snapshot (memory + persisted treeDiff baseline) for a target. */
+  invalidateSnapshotCache(target?: string): void {
+    this.clearSnapshotCache(target);
+  }
+
+  /** Expose in-memory snapshot cache counters for diagnostics/benchmarks. */
+  snapshotCacheStats(): SnapshotCacheStats {
+    return this.snapshotCache.stats();
   }
 
   private requireDriver(surface: Surface): OmniDriver {
@@ -457,6 +524,42 @@ export class OmniRouter {
       this.sessions.checkAccess(canonical, options.sessionId);
       const driver = this.requireDriver(parsed.surface);
       await this.ensureCapability(driver, "snapshot");
+      const bypass = options.noCache === true || options.fullTree === true;
+      if (bypass) {
+        // Explicit full-tree / no-cache forces a fresh scan and invalidates the
+        // in-memory cache so subsequent cached reads cannot be stale.
+        this.snapshotCache.invalidate(canonical);
+      } else {
+        const hit = this.snapshotCache.get(canonical, options);
+        if (hit !== null) {
+          if (typeof driver.restoreSnapshotState === "function") {
+            try {
+              driver.restoreSnapshotState(parsed, options, hit);
+            } catch {
+              // A failed ref-table resync must never turn a cache hit into an error.
+            }
+          }
+          const hitView: SnapshotView = {
+            text: hit.text,
+            treeDiff: hit.treeDiff,
+            refs: { ...hit.refs },
+            nodeCount: hit.nodeCount,
+            truncated: hit.truncated
+          };
+          return {
+            ok: true,
+            target: canonical,
+            data: {
+              treeDiff: hit.treeDiff,
+              nodeCount: hit.nodeCount,
+              truncated: hit.truncated,
+              meta: { cacheHit: true },
+              timingsMs: { total: 0, cacheHit: true }
+            },
+            snapshot: hitView
+          };
+        }
+      }
       const cacheKey = snapshotCacheKey(canonical, options);
       const cache = this.snapshotCacheStore.load();
       const cached = options.fullTree ? undefined : cache[cacheKey];
@@ -464,6 +567,7 @@ export class OmniRouter {
       const result = await driver.snapshot(parsed, { ...options, previous });
       cache[cacheKey] = result.state;
       this.snapshotCacheStore.save(cache);
+      if (!bypass) this.snapshotCache.set(canonical, options, result);
       const view: SnapshotView = {
         text: result.text,
         treeDiff: result.treeDiff,
@@ -487,6 +591,7 @@ export class OmniRouter {
     req: ActRequest & { sessionId?: string }
   ): Promise<OmniEnvelope<ActResult>> {
     let parsed: ParsedTarget | undefined;
+    let dispatched = false;
     try {
       parsed = parseTarget(targetRaw);
       const canonical = formatTarget(parsed);
@@ -503,11 +608,53 @@ export class OmniRouter {
           ? { ...req, foreground: true }
           : req;
       assertActSecurity(this.security, effectiveReq);
+      dispatched = true;
       const result = await driver.act(parsed, effectiveReq);
+      this.applyActToSnapshotCache(canonical, effectiveReq.kind, result);
       return { ok: true, target: canonical, data: result };
     } catch (error) {
+      if (dispatched && parsed !== undefined) {
+        // Never leave a potentially stale tree cached after a dispatched write.
+        this.snapshotCache.invalidate(formatTarget(parsed));
+      }
       return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
     }
+  }
+
+  private applyActToSnapshotCache(canonical: string, kind: string, result: ActResult): void {
+    if (result.snapshot !== undefined && result.snapshot !== null) {
+      this.refreshSnapshotCacheFromPostSnapshot(canonical, result.snapshot);
+      return;
+    }
+    const unchanged =
+      result.snapshotUnchanged === true ||
+      /\bno\s+change\b|\bunchanged\b/i.test(result.message ?? "");
+    if (unchanged) return;
+    this.snapshotCache.invalidate(canonical);
+    void kind;
+  }
+
+  private refreshSnapshotCacheFromPostSnapshot(
+    canonical: string,
+    snapshot: SnapshotBuildResult
+  ): void {
+    const normalized: SnapshotBuildResult =
+      snapshot.state !== undefined &&
+      typeof snapshot.state === "object" &&
+      snapshot.state !== null &&
+      Array.isArray(snapshot.state.entries)
+        ? snapshot
+        : snapshotBuildFromView({
+            text: snapshot.text,
+            treeDiff: snapshot.treeDiff,
+            refs: snapshot.refs ?? {},
+            nodeCount: snapshot.nodeCount,
+            truncated: snapshot.truncated
+          });
+    // Refresh the in-memory default variant; keep the persisted treeDiff
+    // baseline from the last explicit snapshot call so a later cold
+    // snapshot still reports an incremental delta from what the caller saw.
+    this.snapshotCache.setDefault(canonical, normalized);
   }
 
   async wait(
@@ -515,6 +662,7 @@ export class OmniRouter {
     req: WaitRequest & { sessionId?: string }
   ): Promise<OmniEnvelope<WaitResult>> {
     let parsed: ParsedTarget | undefined;
+    let dispatched = false;
     try {
       parsed = parseTarget(targetRaw);
       const canonical = formatTarget(parsed);
@@ -526,9 +674,14 @@ export class OmniRouter {
           hint: 'Example: omni-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
         });
       }
+      dispatched = true;
       const result = await driver.wait(parsed, req);
+      this.snapshotCache.invalidate(canonical);
       return { ok: true, target: canonical, data: result };
     } catch (error) {
+      if (dispatched && parsed !== undefined) {
+        this.snapshotCache.invalidate(formatTarget(parsed));
+      }
       return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
     }
   }
@@ -747,6 +900,7 @@ export class OmniRouter {
       const parsed = parseTarget(lease.target);
       const driver = this.drivers.get(parsed.surface);
       if (driver?.onSessionRelease !== undefined) await driver.onSessionRelease(parsed, lease);
+      this.snapshotCache.invalidate(lease.target);
     } catch {
       // Best-effort cleanup: release must always succeed even if the hook fails.
     }

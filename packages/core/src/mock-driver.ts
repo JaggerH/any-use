@@ -513,6 +513,16 @@ export class MockDriver implements OmniDriver {
     return page.kind === "browser" ? this.browserTree(page) : this.desktopTree(page);
   }
 
+  restoreSnapshotState(
+    target: ParsedTarget,
+    _opts: SnapshotRequestOptions,
+    result: SnapshotBuildResult
+  ): void {
+    const world = this.readWorld();
+    world.lastSnapshots[formatTarget(target)] = result.state;
+    this.writeWorld(world);
+  }
+
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const world = this.readWorld();
     if (opts.rootRef !== undefined && opts.rootRef.trim() !== "") {

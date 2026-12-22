@@ -6,6 +6,8 @@ export * from "./envelope.js";
 export * from "./tree.js";
 export * from "./session.js";
 export * from "./driver.js";
+export * from "./snapshot-cache.js";
+export * from "./handle-table.js";
 export * from "./security.js";
 export * from "./router.js";
 export * from "./mock-driver.js";

@@ -25,6 +25,7 @@ import {
   type WaitResult
 } from "@omni-use/core";
 import { RELAY_DEFAULT_PORT, RELAY_TOKEN_ENV, type RelayHealth } from "./server.js";
+import { HttpKeepAlivePool, RelayWebSocketChannel } from "./transport.js";
 
 export interface RemoteRelayEndpoint {
   baseUrl: string;
@@ -43,6 +44,18 @@ export interface RemoteRelayClientOptions {
   headers?: Record<string, string>;
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
+  /** Reuse pooled keep-alive TCP sockets via Node http/https Agents (default true). */
+  keepAlive?: boolean;
+  /** Keep-alive idle socket interval in ms (default 30000). */
+  keepAliveMsecs?: number;
+  /** Maximum pooled sockets per origin (default 16). */
+  maxSockets?: number;
+  /** Short-window dedupe TTL for read-only /health and /v1/targets probes in ms (default 0; ETag revalidation stays on). */
+  readCacheTtlMs?: number;
+  /** Protected request transport: "http" (default keep-alive) or "websocket" (/v1/ws duplex frames). */
+  transport?: "http" | "websocket";
+  /** Auto-reconnect the persistent WebSocket channel after disconnects (default true). */
+  wsReconnect?: boolean;
 }
 
 export interface RemoteCallOptions {
@@ -151,18 +164,33 @@ export function envelopeToOmniError(envelope: OmniEnvelope<unknown>): OmniError 
  * `OmniError('target_offline', ...)`.
  */
 export class RemoteRelayClient {
-  private readonly options: RemoteRelayClientOptions;
-  private readonly fetchImpl: typeof fetch;
-  private readonly defaultToken: string | undefined;
-  private readonly timeoutMs: number;
+  private options: RemoteRelayClientOptions;
+  private fetchImpl: typeof fetch;
+  private defaultToken: string | undefined;
+  private timeoutMs: number;
+  private useCustomFetch: boolean;
+  private pool: HttpKeepAlivePool | null;
+  private channels = new Map<string, RelayWebSocketChannel>();
+  private etagCache = new Map<string, { etag: string; payload: unknown }>();
+  private readCache = new Map<string, { expiresAt: number; value: unknown }>();
+  private readCacheTtlMs: number;
 
   constructor(options: RemoteRelayClientOptions = {}) {
     this.options = options;
     const fetchSource = options.fetch ?? globalThis.fetch;
+    this.useCustomFetch = options.fetch !== undefined;
     this.fetchImpl = (input, init) => fetchSource(input, init);
-    const rawToken =
+    this.pool =
+      !this.useCustomFetch && options.keepAlive !== false
+        ? new HttpKeepAlivePool({
+            ...(options.keepAliveMsecs !== undefined ? { keepAliveMsecs: options.keepAliveMsecs } : {}),
+            ...(options.maxSockets !== undefined ? { maxSockets: options.maxSockets } : {})
+          })
+        : null;
+    this.readCacheTtlMs = Math.max(0, options.readCacheTtlMs ?? 0);
+    const tokenRaw =
       options.token ?? options.env?.[RELAY_TOKEN_ENV] ?? process.env[RELAY_TOKEN_ENV];
-    this.defaultToken = rawToken !== undefined && rawToken !== "" ? rawToken : undefined;
+    this.defaultToken = tokenRaw !== undefined && tokenRaw !== "" ? tokenRaw : undefined;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
@@ -185,7 +213,7 @@ export class RemoteRelayClient {
     return { baseUrl: normalized, ...(token !== undefined ? { token } : {}) };
   }
 
-  private async requestJson(
+  private async jsonRequest(
     host: string,
     method: "GET" | "POST",
     path: string,
@@ -195,13 +223,25 @@ export class RemoteRelayClient {
     const endpoint = this.endpointFor(host, call);
     const url = `${endpoint.baseUrl}${path}`;
     const timeoutMs = call?.timeoutMs ?? this.timeoutMs;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (timeoutMs > 0) timer = setTimeout(() => controller.abort(), timeoutMs);
-    const onExternalAbort = (): void => controller.abort();
-    if (call?.signal !== undefined) {
-      if (call.signal.aborted) controller.abort();
-      else call.signal.addEventListener("abort", onExternalAbort, { once: true });
+    const bodyText = body !== undefined ? JSON.stringify(body) : undefined;
+    const isReadProbe = path === "/health" || path === "/v1/targets";
+    const packedKey = isReadProbe
+      ? `${endpoint.baseUrl}|${path}|${bodyText ?? ""}|${endpoint.token !== undefined ? "auth" : "anon"}`
+      : undefined;
+    if (isReadProbe && this.readCacheTtlMs > 0 && packedKey !== undefined) {
+      const cached = this.readCache.get(packedKey);
+      if (cached !== undefined && cached.expiresAt > Date.now()) {
+        return { status: 200, ok: true, payload: structuredClone(cached.value) };
+      }
+    }
+
+    if (this.options.transport === "websocket") {
+      const channel = await this.openWebSocket(host, call);
+      const response = await channel.request(path, (body ?? {}) as Record<string, unknown>, {
+        ...(timeoutMs > 0 ? { timeoutMs } : {}),
+        ...(call?.signal !== undefined ? { signal: call.signal } : {})
+      });
+      return { status: response.status, ok: response.ok, payload: response.payload };
     }
 
     const headers: Record<string, string> = {
@@ -210,28 +250,83 @@ export class RemoteRelayClient {
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(endpoint.token !== undefined ? { Authorization: `Bearer ${endpoint.token}` } : {})
     };
+    const cachedEtag = packedKey !== undefined ? this.etagCache.get(packedKey) : undefined;
+    if (cachedEtag !== undefined) headers["If-None-Match"] = cachedEtag.etag;
 
-    let response: Response;
+    let status: number;
+    let ok: boolean;
     let text: string;
-    try {
-      response = await this.fetchImpl(url, {
-        method,
-        headers,
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        signal: controller.signal
-      });
-      text = await response.text();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new OmniError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
-        retryable: true,
-        sideEffectDelivered: "no",
-        hint: "Check that the remote omni-use relay is running, the host address is reachable, then retry.",
-        cause: error
-      });
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      call?.signal?.removeEventListener("abort", onExternalAbort);
+    let etag: string | undefined;
+    if (this.useCustomFetch) {
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (timeoutMs > 0) timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onExternalAbort = (): void => controller.abort();
+      if (call?.signal !== undefined) {
+        if (call.signal.aborted) controller.abort();
+        else call.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      try {
+        const response = await this.fetchImpl(url, {
+          method,
+          headers,
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+          signal: controller.signal
+        });
+        text = await response.text();
+        status = response.status;
+        ok = response.ok;
+        etag = response.headers.get("etag") ?? undefined;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new OmniError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
+          retryable: true,
+          sideEffectDelivered: "no",
+          hint: "Check that the remote omni-use relay is running, the host address is reachable, then retry.",
+          cause: error
+        });
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        call?.signal?.removeEventListener("abort", onExternalAbort);
+      }
+    } else {
+      const pool = this.pool ?? (this.pool = new HttpKeepAlivePool({
+        ...(this.options.keepAliveMsecs !== undefined ? { keepAliveMsecs: this.options.keepAliveMsecs } : {}),
+        ...(this.options.maxSockets !== undefined ? { maxSockets: this.options.maxSockets } : {})
+      }));
+      let raw: { status: number; ok: boolean; text: string; etag?: string };
+      try {
+        raw = await pool.request(url, {
+          method,
+          headers,
+          ...(bodyText !== undefined ? { body: bodyText } : {}),
+          ...(timeoutMs > 0 ? { timeoutMs } : {}),
+          ...(call?.signal !== undefined ? { signal: call.signal } : {})
+        });
+      } catch (error) {
+        if (error instanceof OmniError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        throw new OmniError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
+          retryable: true,
+          sideEffectDelivered: "no",
+          hint: "Check that the remote omni-use relay is running, the host address is reachable, then retry.",
+          cause: error
+        });
+      }
+      status = raw.status;
+      ok = raw.ok;
+      text = raw.text;
+      etag = raw.etag;
+    }
+
+    if (status === 304 && cachedEtag !== undefined) {
+      if (packedKey !== undefined && this.readCacheTtlMs > 0) {
+        this.readCache.set(packedKey, {
+          expiresAt: Date.now() + this.readCacheTtlMs,
+          value: structuredClone(cachedEtag.payload)
+        });
+      }
+      return { status: 200, ok: true, payload: structuredClone(cachedEtag.payload) };
     }
 
     let payload: unknown;
@@ -241,9 +336,9 @@ export class RemoteRelayClient {
       try {
         payload = JSON.parse(text) as unknown;
       } catch {
-        if (!response.ok) {
+        if (!ok) {
           const code: OmniErrorCode =
-            response.status === 401 || response.status === 403 ? "permission_denied" : "internal_error";
+            status === 401 || status === 403 ? "permission_denied" : "internal_error";
           const options: OmniErrorOptions = {
             retryable: false,
             sideEffectDelivered: "no",
@@ -253,7 +348,7 @@ export class RemoteRelayClient {
           };
           throw new OmniError(
             code,
-            `Relay host "${host}" returned HTTP ${response.status} with a non-JSON body.`,
+            `Relay host "${host}" returned HTTP ${status} with a non-JSON body.`,
             options
           );
         }
@@ -263,7 +358,26 @@ export class RemoteRelayClient {
         );
       }
     }
-    return { status: response.status, ok: response.ok, payload };
+    if (packedKey !== undefined && ok && typeof etag === "string") {
+      while (this.etagCache.size >= 64) {
+        const oldest = this.etagCache.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        this.etagCache.delete(oldest);
+      }
+      this.etagCache.set(packedKey, { etag, payload });
+      if (this.readCacheTtlMs > 0) {
+        while (this.readCache.size >= 64) {
+          const oldest = this.readCache.keys().next().value as string | undefined;
+          if (oldest === undefined) break;
+          this.readCache.delete(oldest);
+        }
+        this.readCache.set(packedKey, {
+          expiresAt: Date.now() + this.readCacheTtlMs,
+          value: structuredClone(payload)
+        });
+      }
+    }
+    return { status, ok, payload };
   }
 
   private async requestEnvelope<T>(
@@ -272,7 +386,7 @@ export class RemoteRelayClient {
     body: Record<string, unknown>,
     call?: RemoteCallOptions
   ): Promise<OmniEnvelope<T>> {
-    const { status, ok, payload } = await this.requestJson(host, "POST", path, body, call);
+    const { status, ok, payload } = await this.jsonRequest(host, "POST", path, body, call);
     if (isEnvelopePayload(payload)) return payload as OmniEnvelope<T>;
     if (!ok) {
       const code: OmniErrorCode =
@@ -290,7 +404,7 @@ export class RemoteRelayClient {
   }
 
   async health(host = "localhost", call?: RemoteCallOptions): Promise<RelayHealth> {
-    const { ok, payload } = await this.requestJson(host, "GET", "/health", undefined, call);
+    const { ok, payload } = await this.jsonRequest(host, "GET", "/health", undefined, call);
     if (!ok || !isRecord(payload) || payload.ok !== true) {
       throw new OmniError("target_offline", `Relay host "${host}" failed its health check.`, {
         retryable: true,
@@ -359,6 +473,51 @@ export class RemoteRelayClient {
   async session(host: string, req: SessionRequest & RemoteCallOptions): Promise<OmniEnvelope<SessionData>> {
     return this.requestEnvelope<SessionData>(host, "/v1/session", { ...req }, req);
   }
+
+  /** Open (or reuse) a persistent /v1/ws duplex channel for a relay host. */
+  async openWebSocket(host: string, call?: RemoteCallOptions): Promise<RelayWebSocketChannel> {
+    const endpoint = this.endpointFor(host, call);
+    const key = `${endpoint.baseUrl}|${endpoint.token !== undefined ? "auth" : "anon"}`;
+    const existing = this.channels.get(key);
+    if (existing !== undefined) return existing;
+    const base = new URL(endpoint.baseUrl);
+    const wsProtocol = base.protocol === "https:" ? "wss:" : "ws:";
+    const path = `${base.pathname.replace(/\/+$/, "")}/v1/ws`;
+    const query = endpoint.token !== undefined ? `?token=${encodeURIComponent(endpoint.token)}` : "";
+    const channel = new RelayWebSocketChannel({
+      url: `${wsProtocol}//${base.host}${path}${query}`,
+      timeoutMs: this.timeoutMs,
+      ...(this.options.wsReconnect !== undefined ? { reconnect: this.options.wsReconnect } : {})
+    });
+    this.channels.set(key, channel);
+    return channel;
+  }
+
+  /** Alias for openWebSocket(). */
+  connectWebSocket(host: string, call?: RemoteCallOptions): Promise<RelayWebSocketChannel> {
+    return this.openWebSocket(host, call);
+  }
+
+  /** Destroy pooled keep-alive sockets, close WebSocket channels and clear read caches. */
+  close(): void {
+    for (const channel of this.channels.values()) {
+      try {
+        channel.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.channels.clear();
+    this.etagCache.clear();
+    this.readCache.clear();
+    this.pool?.close();
+  }
+
+  /** Diagnostics: pooled socket and channel footprint. */
+  poolStats(): { freeSockets: number; activeRequests: number; maxSockets: number; channels: number } {
+    const stats = this.pool?.stats() ?? { freeSockets: 0, activeRequests: 0, maxSockets: 0 };
+    return { ...stats, channels: this.channels.size };
+  }
 }
 
 interface RemoteTargetParts {
@@ -400,6 +559,11 @@ export class RemoteDriverProxy {
     private readonly client: RemoteRelayClient,
     private readonly options: RemoteDriverProxyOptions = {}
   ) {}
+
+  /** Release pooled connections/sockets owned by the underlying relay client. */
+  close(): void {
+    this.client.close();
+  }
 
   async targets(options: TargetsOptions & { host?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<OmniEnvelope<TargetsData>> {
     const { host: explicitHost, ...rest } = options;

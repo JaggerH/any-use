@@ -76,6 +76,17 @@ export interface ActResult {
   data?: Record<string, unknown>;
   /** Fresh post-action snapshot captured from the upstream response (avoids a second snapshot round-trip). */
   snapshot?: SnapshotBuildResult;
+  /** True when the upstream explicitly reported the tree did not change (e.g. agent-browser unchanged / "No change"). */
+  snapshotUnchanged?: boolean;
+  /** Observable recovery metadata when a pinned handle was rescued from a stale_ref without side effects. */
+  recovery?: {
+    staleRef?: {
+      rescanned: boolean;
+      retried: boolean;
+      fromRef?: string;
+      ref?: string;
+    };
+  };
   /** Optional latency breakdown: full act handling time and time spent in the upstream engine. */
   timingsMs?: { total: number; upstream?: number };
 }
@@ -122,6 +133,8 @@ export interface SnapshotRequestOptions extends SnapshotOptions {
   rootRef?: string;
   /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
   sessionId?: string;
+  /** Force bypassing the in-memory snapshot cache for this call. */
+  noCache?: boolean;
 }
 
 /**
@@ -173,5 +186,17 @@ export interface OmniDriver {
   wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult>;
   screenshot(target: ParsedTarget, req?: ScreenshotRequest): Promise<ScreenshotResult>;
   onSessionRelease?(target: ParsedTarget, lease: SessionLease): void | Promise<void>;
+  /**
+   * Optional zero-cost state resync used when the router serves a cached
+   * snapshot: drivers refresh their pinned ref table from the cached state
+   * without re-scanning upstream.
+   */
+  restoreSnapshotState?(target: ParsedTarget, opts: SnapshotRequestOptions, result: SnapshotBuildResult): void;
+  /**
+   * Optional upstream change event source (e.g. MCP resource notifications or
+   * detected URL/title changes). The router invalidates any cached snapshot for
+   * the affected target immediately when notified.
+   */
+  onTargetChange?(listener: (target?: string) => void): () => void;
   close?(): Promise<void>;
 }

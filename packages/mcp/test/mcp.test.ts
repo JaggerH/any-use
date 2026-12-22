@@ -154,8 +154,8 @@ describe("omni-use MCP server (in-memory transport)", () => {
         name: "omni_snapshot",
         arguments: { target: "browser:chrome:1" }
       })));
-      expect(unchanged.snapshot?.treeDiff).toBe(true);
-      expect(unchanged.snapshot?.text).toBe("No change in accessibility tree");
+      expect((unchanged.data as { meta?: { cacheHit?: boolean } })?.meta?.cacheHit).toBe(true);
+      expect(unchanged.snapshot?.text).toContain('dialog "Cookie banner"');
 
       // 3. omni_act (covered error envelope first, then dismiss + submit)
       const covered = parseToolResult(await client.callTool({

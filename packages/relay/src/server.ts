@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname as osHostname } from "node:os";
+import { attachWebSocketEndpoint, type WebSocketEndpoint } from "./ws-server.js";
 import {
   OmniError,
   assertActSecurity,
@@ -88,6 +89,7 @@ export interface RelayHealth {
 
 export interface RelayHttpServer extends http.Server {
   readonly relayOptions: RelayServerInfo;
+  relayWebSocket?: WebSocketEndpoint;
   listenAsync(port?: number, host?: string): Promise<RelayAddress>;
   closeAsync(): Promise<void>;
   addressInfo(): RelayAddress | null;
@@ -172,13 +174,29 @@ function unauthorizedEnvelope(): OmniEnvelope<never> {
   );
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  etagOptions?: Record<string, unknown>,
+  req?: IncomingMessage
+): void {
   if (res.writableEnded) return;
   const body = JSON.stringify(payload);
-  res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("Content-Length", Buffer.byteLength(body));
   res.setHeader("Cache-Control", "no-store");
+  if (etagOptions?.etag === true) {
+    const etag = `"${createHash("sha1").update(body, "utf8").digest("base64url")}"`;
+    res.setHeader("ETag", etag);
+    const ifNoneMatch = req?.headers["if-none-match"];
+    if (typeof ifNoneMatch === "string" && ifNoneMatch.trim() === etag) {
+      res.statusCode = 304;
+      res.end();
+      return;
+    }
+  }
+  res.statusCode = status;
+  res.setHeader("Content-Length", Buffer.byteLength(body));
   res.end(body);
 }
 
@@ -308,6 +326,114 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
     }
   };
 
+  const dispatchApi = async (
+    method: string,
+    pathname: string,
+    body: Record<string, unknown>
+  ): Promise<{ status: number; payload: unknown }> => {
+    if (!PROTECTED_ROUTES.has(pathname)) {
+      return {
+        status: 404,
+        payload: toErrorEnvelope(
+          new OmniError("not_found", `Unknown relay route ${method} ${pathname}.`, {
+            hint: "Use GET /health or POST /v1/{targets,snapshot,act,batch,wait,screenshot,session}."
+          })
+        )
+      };
+    }
+    if (method !== "POST") {
+      return {
+        status: 405,
+        payload: toErrorEnvelope(
+          new OmniError("invalid_argument", `Method ${method} is not allowed for ${pathname}; use POST.`)
+        )
+      };
+    }
+    const nested = nestedRequest(body);
+    try {
+      switch (pathname) {
+        case "/v1/targets": {
+          const source = isRecord(body.options) ? body.options : (nested ?? body);
+          const targetsOptions: TargetsOptions = {};
+          if (typeof source.surface === "string") targetsOptions.surface = source.surface as Surface;
+          if (typeof source.includeCapabilities === "boolean") {
+            targetsOptions.includeCapabilities = source.includeCapabilities;
+          }
+          return { status: 200, payload: await router.targets(targetsOptions) };
+        }
+        case "/v1/snapshot": {
+          const target = targetFromBody(body, nested);
+          const snapshotOptions = optionsFromBody(body, undefined) as SnapshotRequestOptions & {
+            sessionId?: string;
+          };
+          if (nested !== undefined) {
+            for (const [key, value] of Object.entries(nested)) {
+              if (key === "target" || value === undefined) continue;
+              (snapshotOptions as Record<string, unknown>)[key] = value;
+            }
+          }
+          return { status: 200, payload: await router.snapshot(target, snapshotOptions) };
+        }
+        case "/v1/act": {
+          const target = targetFromBody(body, nested);
+          const actReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
+          try {
+            assertActSecurity(actSecurity, actReq);
+          } catch (error) {
+            return { status: 200, payload: envelopeError(error, target) };
+          }
+          return { status: 200, payload: await router.act(target, actReq) };
+        }
+        case "/v1/batch": {
+          const target = targetFromBody(body, nested);
+          const batchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
+          if (Array.isArray(batchReq.steps)) {
+            for (const step of batchReq.steps) {
+              if (isRecord(step) && step.op === "act" && isRecord(step.request)) {
+                try {
+                  assertActSecurity(actSecurity, step.request as unknown as ActRequest);
+                } catch (error) {
+                  return { status: 200, payload: envelopeError(error, target) };
+                }
+              }
+            }
+          }
+          if (typeof router.batch !== "function") {
+            return {
+              status: 200,
+              payload: envelopeError(
+                new OmniError("unsupported_capability", "Relay router does not support POST /v1/batch."),
+                target
+              )
+            };
+          }
+          return { status: 200, payload: await router.batch(target, batchReq) };
+        }
+        case "/v1/wait": {
+          const target = targetFromBody(body, nested);
+          const waitReq = optionsFromBody(body, nested) as WaitRequest & { sessionId?: string };
+          return { status: 200, payload: await router.wait(target, waitReq) };
+        }
+        case "/v1/screenshot": {
+          const target = targetFromBody(body, nested);
+          const shotReq = optionsFromBody(body, nested) as ScreenshotRequest & { sessionId?: string };
+          return { status: 200, payload: await router.screenshot(target, shotReq) };
+        }
+        case "/v1/session": {
+          const sessionReq = { ...body, ...(nested ?? {}) } as unknown as SessionRequest;
+          return { status: 200, payload: await router.session(sessionReq) };
+        }
+        default:
+          return {
+            status: 404,
+            payload: toErrorEnvelope(new OmniError("not_found", `Unknown relay route ${method} ${pathname}.`))
+          };
+      }
+    } catch (error) {
+      return { status: 200, payload: envelopeError(error) };
+    }
+  };
+
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     const url = new URL(req.url ?? "/", "http://relay.invalid");
@@ -315,7 +441,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
 
     if (method === "GET" && pathname === "/health") {
       const health: RelayHealth = { ok: true, host: hostName, surfaces: surfaces(), version };
-      sendJson(res, 200, health);
+      sendJson(res, 200, health, { etag: true }, req);
       return;
     }
 
@@ -357,102 +483,14 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
       return;
     }
 
-    const nested = nestedRequest(body);
-
-    try {
-      switch (pathname) {
-        case "/v1/targets": {
-          const source = isRecord(body.options) ? body.options : (nested ?? body);
-          const targetsOptions: TargetsOptions = {};
-          if (typeof source.surface === "string") targetsOptions.surface = source.surface as Surface;
-          if (typeof source.includeCapabilities === "boolean") {
-            targetsOptions.includeCapabilities = source.includeCapabilities;
-          }
-          sendJson(res, 200, await router.targets(targetsOptions));
-          return;
-        }
-        case "/v1/snapshot": {
-          const target = targetFromBody(body, nested);
-          const snapshotOptions = optionsFromBody(body, undefined) as SnapshotRequestOptions & {
-            sessionId?: string;
-          };
-          if (nested !== undefined) {
-            for (const [key, value] of Object.entries(nested)) {
-              if (key === "target" || value === undefined) continue;
-              (snapshotOptions as Record<string, unknown>)[key] = value;
-            }
-          }
-          sendJson(res, 200, await router.snapshot(target, snapshotOptions));
-          return;
-        }
-        case "/v1/act": {
-          const target = targetFromBody(body, nested);
-          const actReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
-          try {
-            assertActSecurity(actSecurity, actReq);
-          } catch (error) {
-            sendJson(res, 200, envelopeError(error, target));
-            return;
-          }
-          sendJson(res, 200, await router.act(target, actReq));
-          return;
-        }
-        case "/v1/batch": {
-          const target = targetFromBody(body, nested);
-          const batchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
-          if (Array.isArray(batchReq.steps)) {
-            for (const step of batchReq.steps) {
-              if (isRecord(step) && step.op === "act" && isRecord(step.request)) {
-                try {
-                  assertActSecurity(actSecurity, step.request as unknown as ActRequest);
-                } catch (error) {
-                  sendJson(res, 200, envelopeError(error, target));
-                  return;
-                }
-              }
-            }
-          }
-          if (typeof router.batch !== "function") {
-            sendJson(
-              res,
-              200,
-              envelopeError(
-                new OmniError("unsupported_capability", "Relay router does not support POST /v1/batch."),
-                target
-              )
-            );
-            return;
-          }
-          sendJson(res, 200, await router.batch(target, batchReq));
-          return;
-        }
-        case "/v1/wait": {
-          const target = targetFromBody(body, nested);
-          const waitReq = optionsFromBody(body, nested) as WaitRequest & { sessionId?: string };
-          sendJson(res, 200, await router.wait(target, waitReq));
-          return;
-        }
-        case "/v1/screenshot": {
-          const target = targetFromBody(body, nested);
-          const shotReq = optionsFromBody(body, nested) as ScreenshotRequest & { sessionId?: string };
-          sendJson(res, 200, await router.screenshot(target, shotReq));
-          return;
-        }
-        case "/v1/session": {
-          const sessionReq = { ...body, ...(nested ?? {}) } as unknown as SessionRequest;
-          sendJson(res, 200, await router.session(sessionReq));
-          return;
-        }
-        default:
-          sendJson(
-            res,
-            404,
-            toErrorEnvelope(new OmniError("not_found", `Unknown relay route ${method} ${pathname}.`))
-          );
-      }
-    } catch (error) {
-      sendJson(res, 200, envelopeError(error));
-    }
+    const result = await dispatchApi("POST", pathname, body);
+    sendJson(
+      res,
+      result.status,
+      result.payload,
+      pathname === "/v1/targets" && result.status === 200 ? { etag: true } : undefined,
+      req
+    );
   };
 
   const server = http.createServer((req, res) => {
@@ -463,6 +501,23 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   });
   server.keepAliveTimeout = RELAY_KEEP_ALIVE_TIMEOUT_MS;
   server.headersTimeout = RELAY_HEADERS_TIMEOUT_MS;
+
+  const webSocketEndpoint = attachWebSocketEndpoint(server, {
+    authorize: (req: IncomingMessage, url: URL): boolean => {
+      if (token === undefined) return true;
+      const headerToken = extractBearerToken(req.headers.authorization);
+      if (headerToken !== undefined && tokenEquals(token, headerToken)) return true;
+      const queryToken = url.searchParams.get("token");
+      return typeof queryToken === "string" && queryToken !== "" && tokenEquals(token, queryToken);
+    },
+    dispatch: async (path, body) => {
+      if (path === "/health") {
+        const health: RelayHealth = { ok: true, host: hostName, surfaces: surfaces(), version };
+        return { status: 200, payload: health };
+      }
+      return dispatchApi("POST", path, body);
+    }
+  });
 
   const addressInfo = (): RelayAddress | null => {
     const raw = server.address();
@@ -494,6 +549,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   };
 
   const closeAsync = (): Promise<void> => {
+    void webSocketEndpoint.close();
     return new Promise<void>((resolve, reject) => {
       if (!server.listening) {
         resolve();
@@ -509,6 +565,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
 
   const relayServer = server as RelayHttpServer;
   Object.defineProperty(relayServer, "relayOptions", { value: info, enumerable: true });
+  Object.defineProperty(relayServer, "relayWebSocket", { value: webSocketEndpoint, enumerable: true });
   Object.assign(relayServer, { listenAsync, closeAsync, addressInfo });
   return relayServer;
 }

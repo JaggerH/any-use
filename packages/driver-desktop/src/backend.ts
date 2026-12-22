@@ -47,6 +47,8 @@ export interface DesktopBackend {
   snapshot(target: DesktopTarget, opts?: DesktopSnapshotOptions): Promise<A11yNode[]>;
   act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult>;
   screenshot(target: DesktopTarget, req?: ScreenshotRequest): Promise<ScreenshotResult>;
+  /** Optional upstream notification hook; listener receives an affected target or undefined for all. */
+  onTargetChange?(listener: (target?: string) => void): () => void;
   close?(): Promise<void> | void;
 }
 
@@ -1963,6 +1965,7 @@ export interface AgentDesktopMcpCallerOptions {
   args?: string[];
   prefixArgs?: string[];
   env?: NodeJS.ProcessEnv;
+  onNotification?: (method: string, params?: unknown) => void;
 }
 
 /** Persistent stdio MCP client for the official `agent-desktop mcp` server. */
@@ -1992,6 +1995,15 @@ export async function createAgentDesktopMcpCaller(
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
   const client = new Client({ name: "omni-use-driver-desktop", version: "0.1.0" });
+  if (options.onNotification !== undefined) {
+    client.fallbackNotificationHandler = async (notification): Promise<void> => {
+      try {
+        options.onNotification?.(notification.method, notification.params);
+      } catch {
+        /* notification handlers must never break the client */
+      }
+    };
+  }
   try {
     await client.connect(transport);
   } catch (error) {
@@ -2044,6 +2056,24 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   private mcpCaller?: AgentDesktopMcpCaller;
   private ownedMcpCaller?: AgentDesktopMcpCaller & { close(): Promise<void> };
   private mcpConnecting?: Promise<AgentDesktopMcpCaller | null>;
+  private targetChangeListeners = new Set<(target?: string) => void>();
+
+  onTargetChange(listener: (target?: string) => void): () => void {
+    this.targetChangeListeners.add(listener);
+    return () => {
+      this.targetChangeListeners.delete(listener);
+    };
+  }
+
+  private emitTargetChange(target?: string): void {
+    for (const listener of this.targetChangeListeners) {
+      try {
+        listener(target);
+      } catch {
+        /* isolate listeners */
+      }
+    }
+  }
 
   constructor(options: AgentDesktopCliBackendOptions = {}) {
     this.platform = normalizeDesktopPlatform(options.platform ?? process.platform);
@@ -2073,7 +2103,8 @@ export class AgentDesktopCliBackend implements DesktopBackend {
             command: this.command,
             args: ["mcp"],
             prefixArgs: this.prefixArgs,
-            ...(Object.keys(this.baseEnv).length > 0 ? { env: this.baseEnv } : {})
+            ...(Object.keys(this.baseEnv).length > 0 ? { env: this.baseEnv } : {}),
+            onNotification: () => this.emitTargetChange()
           });
           this.ownedMcpCaller = owned;
           this.mcpCaller = owned;
@@ -2633,6 +2664,7 @@ export interface OpenComputerUseMcpCallerOptions {
   command?: string;
   args?: string[];
   env?: NodeJS.ProcessEnv;
+  onNotification?: (method: string, params?: unknown) => void;
 }
 
 /** Default stdio MCP caller for `open-computer-use mcp` / `ocu mcp`. */
@@ -2664,6 +2696,15 @@ export async function createOpenComputerUseMcpCaller(
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
   const client = new Client({ name: "omni-use-driver-desktop", version: "0.1.0" });
+  if (options.onNotification !== undefined) {
+    client.fallbackNotificationHandler = async (notification): Promise<void> => {
+      try {
+        options.onNotification?.(notification.method, notification.params);
+      } catch {
+        /* notification handlers must never break the client */
+      }
+    };
+  }
   try {
     await client.connect(transport);
   } catch (error) {
@@ -3127,6 +3168,24 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   private readonly now: () => number;
   private readonly permissionCache: PermissionCache;
   private readonly callerFactory?: () => Promise<OpenComputerUseMcpCaller & { close(): Promise<void> }>;
+  private targetChangeListeners = new Set<(target?: string) => void>();
+
+  onTargetChange(listener: (target?: string) => void): () => void {
+    this.targetChangeListeners.add(listener);
+    return () => {
+      this.targetChangeListeners.delete(listener);
+    };
+  }
+
+  private emitTargetChange(target?: string): void {
+    for (const listener of this.targetChangeListeners) {
+      try {
+        listener(target);
+      } catch {
+        /* isolate listeners */
+      }
+    }
+  }
 
   constructor(options: OpenComputerUseMcpBackendOptions = {}) {
     this.platform = normalizeDesktopPlatform(options.platform ?? process.platform);
@@ -3205,7 +3264,8 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       const factory = this.callerFactory ?? (() => createOpenComputerUseMcpCaller({
         command: this.command,
         args: this.args,
-        ...(Object.keys(this.baseEnv).length > 0 ? { env: this.baseEnv } : {})
+        ...(Object.keys(this.baseEnv).length > 0 ? { env: this.baseEnv } : {}),
+        onNotification: () => this.emitTargetChange()
       }));
       this.ownedCaller = await factory();
       this.caller = this.ownedCaller;

@@ -9,7 +9,10 @@ import {
   type BrowserTarget,
   type DriverCapabilities,
   type DriverTargetInfo,
+  type HandlePinInput,
+  type HandlePinTableStats,
   type OmniDriver,
+  HandlePinTable,
   type ParsedTarget,
   type ScreenshotRequest,
   type ScreenshotResult,
@@ -161,6 +164,17 @@ interface StoredBrowserSnapshot {
   options: Pick<SnapshotRequestOptions, "interactive" | "query" | "maxNodes" | "maxDepth">;
 }
 
+const DESTRUCTIVE_CONTROL_NAME_RE = /\b(delete|remove|erase|drop|clear|reset|uninstall|logout|sign\s*out|pay|purchase|buy|checkout|submit|send|confirm)\b/i;
+
+const SAFE_STALE_REF_RECOVERY_KINDS: ReadonlySet<string> = new Set([
+  "click",
+  "right-click",
+  "fill",
+  "type",
+  "hover",
+  "focus"
+]);
+
 interface BrowserActInternal {
   postSnapshotNodes?: A11yNode[];
   postSnapshotRawText?: string;
@@ -185,6 +199,39 @@ function refMapFor(result: SnapshotBuildResult, nodes: A11yNode[]): Map<string, 
   return map;
 }
 
+function handlePinsWithNodes(
+  entries: SnapshotBuildResult["state"]["entries"],
+  refNodes: Map<string, A11yNode>
+): HandlePinInput[] {
+  const pins: HandlePinInput[] = [];
+  for (const entry of entries) {
+    if (entry.ref === undefined) continue;
+    const node = refNodes.get(entry.ref);
+    const key = entry.key ?? node?.key;
+    const pin: HandlePinInput = { ref: entry.ref, role: entry.role };
+    if (key !== undefined) {
+      pin.key = key;
+      pin.uid = key;
+      const indexMatch =
+        /^cli-index-(\d+)$/.exec(key) ??
+        /^(\d+)$/.exec(key) ??
+        /[_:]e?(\d+)$/.exec(key) ??
+        /^e(\d+)$/.exec(key);
+      if (indexMatch !== null) pin.index = Number.parseInt(indexMatch[1] as string, 10);
+    }
+    const rect = entry.rect ?? node?.rect;
+    if (rect !== undefined) pin.rect = { ...rect };
+    const name = entry.name ?? node?.name;
+    if (name !== undefined) pin.name = name;
+    pins.push(pin);
+  }
+  return pins;
+}
+
+function handlePinsFor(result: SnapshotBuildResult, nodes: A11yNode[]): HandlePinInput[] {
+  return handlePinsWithNodes(result.state.entries, indexInteractiveRefs(nodes));
+}
+
 /**
  * Thin OmniDriver for the browser surface. It owns no CDP/AX engine: every
  * observation and action is delegated to an official upstream (`agent-browser`
@@ -199,6 +246,8 @@ export class BrowserDriver implements OmniDriver {
   private readonly clock: WaitClock;
   private readonly opts: BrowserDriverOptions;
   private readonly snapshots = new Map<string, StoredBrowserSnapshot>();
+  private readonly handles = new HandlePinTable(256);
+  private targetChangeListeners = new Set<(target?: string) => void>();
   private detectionPromise?: Promise<BrowserUpstreamDetection>;
 
   constructor(options: BrowserDriverOptions = {}) {
@@ -226,7 +275,8 @@ export class BrowserDriver implements OmniDriver {
       args: mcpBin.args,
       prefixArgs: mcpBin.prefixArgs,
       exec,
-      timeoutMs
+      timeoutMs,
+      onTargetChange: (target) => this.emitTargetChange(target)
     });
     this.clock = { now: options.now ?? (() => Date.now()), sleep: options.sleep ?? defaultSleep };
   }
@@ -292,6 +342,33 @@ export class BrowserDriver implements OmniDriver {
     return (await this.requireAdapter()).targets();
   }
 
+  /** Subscribe to upstream-detected target changes (MCP notifications / URL-title changes). */
+  onTargetChange(listener: (target?: string) => void): () => void {
+    this.targetChangeListeners.add(listener);
+    return () => {
+      this.targetChangeListeners.delete(listener);
+    };
+  }
+
+  private emitTargetChange(target?: string): void {
+    for (const listener of this.targetChangeListeners) {
+      try {
+        listener(target);
+      } catch {
+        /* listener errors are isolated */
+      }
+    }
+  }
+
+  /** Diagnostics: bounded optimistic handle table footprint. */
+  handleTableStats(): HandlePinTableStats {
+    return this.handles.stats();
+  }
+
+  handleCountFor(target: ParsedTarget): number {
+    return this.handles.sizeFor(this.targetKey(this.requireTarget(target)));
+  }
+
   private requireTarget(target: ParsedTarget): BrowserTarget {
     if (target.surface !== "browser") {
       throw new OmniError("invalid_argument", `BrowserDriver only supports browser targets, got surface "${target.surface}".`);
@@ -301,6 +378,41 @@ export class BrowserDriver implements OmniDriver {
 
   private targetKey(target: BrowserTarget): string {
     return `browser:${target.browser}:${target.tabId ?? ""}`;
+  }
+
+  restoreSnapshotState(
+    target: ParsedTarget,
+    opts: SnapshotRequestOptions,
+    result: SnapshotBuildResult
+  ): void {
+    const browserTarget = this.requireTarget(target);
+    const key = this.targetKey(browserTarget);
+    const existing = this.snapshots.get(key);
+    const refMap = new Map<string, string>();
+    for (const entry of result.state.entries) {
+      if (entry.ref !== undefined) {
+        refMap.set(entry.ref, entry.key ?? entry.ref.replace(/^@/, ""));
+      }
+    }
+    const refNodes = new Map<string, A11yNode>();
+    for (const entry of result.state.entries) {
+      if (entry.ref === undefined) continue;
+      refNodes.set(entry.ref, {
+        role: entry.role,
+        ...(entry.name !== undefined ? { name: entry.name } : {}),
+        ...(entry.key !== undefined ? { key: entry.key } : {}),
+        ...(entry.rect !== undefined ? { rect: { ...entry.rect } } : {})
+      });
+    }
+    // Drop rawText from a possibly different filter variant; a mismatched
+    // baseline must never be used to apply upstream delta observations.
+    this.snapshots.set(key, {
+      state: result.state,
+      nodes: existing?.nodes ?? [],
+      refMap,
+      options: snapshotBuildOptions(opts)
+    });
+    this.handles.replace(key, handlePinsWithNodes(result.state.entries, refNodes));
   }
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
@@ -316,18 +428,108 @@ export class BrowserDriver implements OmniDriver {
       ...(rawText !== undefined ? { rawText } : {}),
       options: snapshotBuildOptions(opts)
     });
+    this.handles.replace(key, handlePinsFor(result, nodes));
     return result;
   }
 
   private resolveRef(target: BrowserTarget, ref: string): string {
     if (!ref.startsWith("@")) return ref;
-    const found = this.snapshots.get(this.targetKey(target))?.refMap.get(ref);
+    const key = this.targetKey(target);
+    const pinned = this.handles.get(key, ref);
+    if (pinned !== null) {
+      const stable = pinned.uid ?? pinned.key;
+      if (stable !== undefined && stable !== "") return stable;
+    }
+    const found = this.snapshots.get(key)?.refMap.get(ref);
     if (found === undefined) {
-      throw new OmniError("stale_ref", `Ref ${ref} is not in the latest snapshot for ${this.targetKey(target)}.`, {
+      throw new OmniError("stale_ref", `Ref ${ref} is not in the latest snapshot for ${key}.`, {
         hint: "Take a fresh snapshot and use a current @eN ref."
       });
     }
     return found;
+  }
+
+  private async snapshotAndPin(
+    adapter: AgentBrowserUpstream | ChromeDevtoolsMcpUpstream,
+    target: BrowserTarget,
+    key: string,
+    stored: StoredBrowserSnapshot | undefined,
+    opts: SnapshotRequestOptions = {}
+  ): Promise<SnapshotBuildResult> {
+    const options = stored?.options ?? snapshotBuildOptions(opts);
+    const fresh = await adapter.snapshot(target, { ...options });
+    const built = buildSnapshot(fresh.nodes, {
+      ...options,
+      ...(stored !== undefined ? { previous: stored.state } : {})
+    });
+    const rawText = fresh.rawText ?? stored?.rawText;
+    this.snapshots.set(key, {
+      state: built.state,
+      nodes: fresh.nodes,
+      refMap: refMapFor(built, fresh.nodes),
+      ...(rawText !== undefined ? { rawText } : {}),
+      options
+    });
+    this.handles.replace(key, handlePinsFor(built, fresh.nodes));
+    return built;
+  }
+
+  /**
+   * On an explicit upstream stale_ref/not_found with sideEffectDelivered:"no",
+   * rescan once and retry ONLY when the original ref resolved to a named
+   * control whose role+name is unique. Never replays ambiguous/maybe effects.
+   */
+  private async recoverStaleRef(
+    adapter: AgentBrowserUpstream | ChromeDevtoolsMcpUpstream,
+    browserTarget: BrowserTarget,
+    req: ActRequest,
+    upstreamRef: string | undefined,
+    error: unknown,
+    stored: StoredBrowserSnapshot | undefined
+  ): Promise<{
+    rawResult: ActResult & BrowserActInternal;
+    req: ActRequest;
+    recovery: NonNullable<ActResult["recovery"]>;
+  } | null> {
+    if (!(error instanceof OmniError)) return null;
+    if (error.code !== "stale_ref" && error.code !== "not_found") return null;
+    if (error.sideEffectDelivered !== "no") return null;
+    if (!req.ref || !SAFE_STALE_REF_RECOVERY_KINDS.has(req.kind)) return null;
+    const key = this.targetKey(browserTarget);
+    const normalizedRef = req.ref.startsWith("@") ? req.ref : `@${req.ref}`;
+    const pinned = this.handles.get(key, normalizedRef);
+    if (pinned === null || pinned.role === "" || pinned.name === undefined || pinned.name === "") return null;
+    if (this.handles.countByRoleAndName(key, pinned.role, pinned.name) !== 1) return null;
+    if (DESTRUCTIVE_CONTROL_NAME_RE.test(pinned.name)) return null;
+
+    // One lightweight rescan to validate the handle table.
+    await this.snapshotAndPin(adapter, browserTarget, key, stored);
+    const next = this.handles.uniqueByRoleAndName(key, pinned.role, pinned.name);
+    if (next === null) return null;
+    const nextUpstream = next.uid ?? next.key;
+    if (nextUpstream === undefined || nextUpstream === "") return null;
+    const retryReq: ActRequest = { ...req, ref: next.ref };
+    const freshStored = this.snapshots.get(key);
+    const rawResult = (await adapter.act(
+      browserTarget,
+      retryReq,
+      nextUpstream,
+      freshStored?.rawText !== undefined ? { previousText: freshStored.rawText } : undefined,
+    )) as ActResult & BrowserActInternal;
+    if (req.ref !== next.ref) retryReq.ref = req.ref;
+    void upstreamRef;
+    return {
+      rawResult: { ...rawResult, ref: req.ref },
+      req: retryReq,
+      recovery: {
+        staleRef: {
+          rescanned: true,
+          retried: true,
+          fromRef: normalizedRef,
+          ref: next.ref
+        }
+      }
+    };
   }
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
@@ -337,21 +539,38 @@ export class BrowserDriver implements OmniDriver {
     const stored = this.snapshots.get(key);
     const started = this.clock.now();
     const upstreamRef = req.ref !== undefined ? this.resolveRef(browserTarget, req.ref) : undefined;
-    const rawResult = (await adapter.act(
-      browserTarget,
-      req,
-      upstreamRef,
-      stored?.rawText !== undefined ? { previousText: stored.rawText } : undefined,
-    )) as ActResult & BrowserActInternal;
+    let activeReq = req;
+    let activeUpstreamRef = upstreamRef;
+    let rawResult: ActResult & BrowserActInternal;
+    let recovery: ActResult["recovery"] | undefined;
+    try {
+      rawResult = (await adapter.act(
+        browserTarget,
+        activeReq,
+        activeUpstreamRef,
+        stored?.rawText !== undefined ? { previousText: stored.rawText } : undefined,
+      )) as ActResult & BrowserActInternal;
+    } catch (error) {
+      const recovered = await this.recoverStaleRef(adapter, browserTarget, activeReq, activeUpstreamRef, error, stored);
+      if (recovered === null) throw error;
+      rawResult = recovered.rawResult;
+      activeReq = recovered.req;
+      recovery = recovered.recovery;
+      activeUpstreamRef = undefined;
+      void activeUpstreamRef;
+    }
     const upstreamMs = Math.max(0, this.clock.now() - started);
     const {
       postSnapshotNodes,
       postSnapshotRawText,
-      postSnapshotUnchanged: _postSnapshotUnchanged,
+      postSnapshotUnchanged,
       ...publicResult
     } = rawResult;
-    void _postSnapshotUnchanged;
-    let out: ActResult = publicResult;
+    let out: ActResult = {
+      ...publicResult,
+      ...(postSnapshotUnchanged === true ? { snapshotUnchanged: true } : {}),
+      ...(recovery !== undefined ? { recovery } : {})
+    };
     // "No change" / unchanged replies carry no tree and must never clobber
     // the cached ref table. Only a usable post-action tree refreshes it.
     if (postSnapshotNodes !== undefined && postSnapshotNodes.length > 0) {
@@ -368,9 +587,11 @@ export class BrowserDriver implements OmniDriver {
         ...(rawText !== undefined ? { rawText } : {}),
         options
       });
-      out = { ...publicResult, snapshot: built };
+      this.handles.replace(key, handlePinsFor(built, postSnapshotNodes));
+      out = { ...out, snapshot: built };
     }
     const totalMs = Math.max(0, this.clock.now() - started);
+    void activeReq;
     return { ...out, timingsMs: { total: totalMs, upstream: upstreamMs } };
   }
 
@@ -388,6 +609,8 @@ export class BrowserDriver implements OmniDriver {
 
   async close(): Promise<void> {
     this.snapshots.clear();
+    this.handles.clear();
+    this.targetChangeListeners.clear();
     await this.mcp.close();
   }
 }
