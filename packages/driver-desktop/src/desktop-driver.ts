@@ -28,12 +28,16 @@ import {
   classifyActFocusTier,
   detectDesktopBackend,
   normalizeDesktopPlatform,
+  parseActCoordinates,
   unsupportedDesktopEngineError,
   type DesktopBackend,
   type DesktopBackendKind,
   type DesktopPlatform,
   type DesktopPermissions,
-  type ExecCommandFn
+  type DesktopSnapshotOptions,
+  type ExecCommandFn,
+  type ScreenshotFileReader,
+  type WinForegroundHelper
 } from "./backend.js";
 
 export const SUPPORTED_DESKTOP_ACTIONS = [
@@ -68,6 +72,12 @@ export interface DesktopA11yDriverOptions {
   now?: () => number;
   defaultWaitTimeoutMs?: number;
   defaultPollIntervalMs?: number;
+  /** Injectable reader for upstream screenshot paths (forwarded to backend auto-detection). */
+  readFile?: ScreenshotFileReader;
+  /** Injectable Windows foreground helper (forwarded to backend auto-detection). */
+  winForegroundHelper?: WinForegroundHelper;
+  /** Settle delay after the Windows foreground helper (forwarded to backend auto-detection). */
+  winForegroundSettleMs?: number;
 }
 
 interface StoredSnapshot {
@@ -178,7 +188,10 @@ export class DesktopA11yDriver implements OmniDriver {
           ...(this.options.exec !== undefined ? { exec: this.options.exec } : {}),
           ...(this.options.platform !== undefined ? { platform: this.options.platform } : {}),
           ...(this.options.env !== undefined ? { env: this.options.env } : {}),
-          ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {})
+          ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
+          ...(this.options.readFile !== undefined ? { readFile: this.options.readFile } : {}),
+          ...(this.options.winForegroundHelper !== undefined ? { winForegroundHelper: this.options.winForegroundHelper } : {}),
+          ...(this.options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: this.options.winForegroundSettleMs } : {})
         });
       }
     }
@@ -261,7 +274,36 @@ export class DesktopA11yDriver implements OmniDriver {
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const desktop = requireDesktopTarget(target);
     const backend = await this.requireBackend();
-    const nodes = await backend.snapshot(desktop, opts);
+    let backendOpts: DesktopSnapshotOptions = opts;
+    if (opts.rootRef !== undefined && opts.rootRef.trim() !== "") {
+      const canonical = formatTarget(desktop);
+      const normalized = normalizeRef(opts.rootRef);
+      const stored = this.lastSnapshots.get(canonical);
+      if (stored === undefined) {
+        throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve root ${normalized}.`, {
+          retryable: true,
+          hint: "Run snapshot first and use one of its returned @eN refs as rootRef."
+        });
+      }
+      const entry = stored.state.entries.find((item) => item.ref === normalized);
+      const node = stored.refNodes.get(normalized);
+      const key = entry?.key ?? node?.key;
+      if (entry === undefined || node === undefined || key === undefined) {
+        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+          retryable: true,
+          hint: "Take a fresh snapshot and pass one of its current @eN refs as rootRef."
+        });
+      }
+      const match = /^cli-index-(\d+)$/.exec(key);
+      if (match === null) {
+        throw new OmniError("stale_ref", `Ref ${normalized} cannot be used as a subtree root for ${canonical}.`, {
+          retryable: true,
+          hint: "Use a ref from an Orca snapshot whose element index is cli-index-N."
+        });
+      }
+      backendOpts = { ...opts, rootRef: normalized, rootElementIndex: Number(match[1]) };
+    }
+    const nodes = await backend.snapshot(desktop, backendOpts);
     const result = buildSnapshot(nodes, {
       interactive: opts.interactive,
       query: opts.query,
@@ -339,11 +381,14 @@ export class DesktopA11yDriver implements OmniDriver {
       });
     }
 
+    const coords = parseActCoordinates(req);
+    const coordinateKind = kind === "click" || kind === "right-click" || kind === "scroll";
+    const hasCoords = coordinateKind && coords !== undefined;;
     let resolved: { ref: string; node: A11yNode } | undefined;
     switch (kind) {
       case "click":
       case "right-click":
-        resolved = this.resolveTargetRef(desktop, req, true);
+        resolved = this.resolveTargetRef(desktop, req, !hasCoords);
         break;
       case "type": {
         if (req.text === undefined) {
@@ -409,7 +454,7 @@ export class DesktopA11yDriver implements OmniDriver {
             node: resolved.node
           }
         : undefined;
-    const focusTier = classifyActFocusTier(kind, resolved !== undefined);
+    const focusTier = classifyActFocusTier(kind, resolved !== undefined, resolved === undefined && hasCoords);
     if (focusTier === "foreground" && req.foreground !== true) {
       throw backgroundUnavailableError();
     }

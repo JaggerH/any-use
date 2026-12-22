@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
@@ -20,8 +20,21 @@ export type DesktopPlatform = "darwin" | "win32" | "linux" | "unsupported";
 export type DesktopBackendKind = "agent-desktop" | "orca-computer" | "open-computer-use";
 export type ExternalDesktopCliKind = DesktopBackendKind;
 
-export interface DesktopPermissions { accessibility: boolean; screenRecording: boolean; }
+export interface DesktopPermissions { accessibility: boolean; screenRecording: boolean }
 export interface DesktopActContext { ref?: string; key?: string; node?: A11yNode; index?: number; }
+
+/** Injectable reader for upstream screenshot files (default: node:fs/promises readFile). */
+export type ScreenshotFileReader = (filePath: string) => Promise<Buffer | Uint8Array | string>;
+/** Injectable Windows foreground helper used only when foreground === true. */
+export type WinForegroundHelper = (target: DesktopTarget) => Promise<void> | void;
+export const DEFAULT_WIN_FOREGROUND_SETTLE_MS = 120;
+
+const defaultScreenshotFileReader: ScreenshotFileReader = (filePath) => readFile(filePath);
+
+export interface DesktopSnapshotOptions extends SnapshotRequestOptions {
+  /** Resolved Orca `--element-index` for rootRef (set by DesktopA11yDriver). */
+  rootElementIndex?: number;
+}
 
 /** Thin adapter over one official upstream desktop automation engine. */
 export interface DesktopBackend {
@@ -30,7 +43,7 @@ export interface DesktopBackend {
   capabilities(): DriverCapabilities | Promise<DriverCapabilities>;
   permissions(): Promise<DesktopPermissions>;
   targets(): Promise<DriverTargetInfo[]>;
-  snapshot(target: DesktopTarget, opts?: SnapshotRequestOptions): Promise<A11yNode[]>;
+  snapshot(target: DesktopTarget, opts?: DesktopSnapshotOptions): Promise<A11yNode[]>;
   act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult>;
   screenshot(target: DesktopTarget, req?: ScreenshotRequest): Promise<ScreenshotResult>;
   close?(): Promise<void> | void;
@@ -90,7 +103,8 @@ export function isWindowNotFocusedText(...parts: Array<string | null | undefined
 /** Three-tier desktop focus policy: never-switch, background-first, or foreground-required. */
 export type ActFocusTier = "background" | "background-first" | "foreground";
 
-export function classifyActFocusTier(kind: string, hasRef: boolean): ActFocusTier {
+export function classifyActFocusTier(kind: string, hasRef: boolean, hasCoords = false): ActFocusTier {
+  if (hasCoords && (kind === "click" || kind === "right-click" || kind === "scroll")) return "foreground";
   switch (kind) {
     case "fill":
     case "type":
@@ -110,6 +124,35 @@ export function classifyActFocusTier(kind: string, hasRef: boolean): ActFocusTie
 
 export function isBackgroundUnavailableNoSideEffect(error: unknown): boolean {
   return error instanceof OmniError && error.code === "background_unavailable" && error.sideEffectDelivered === "no";
+}
+
+export function isWindowNotFocusedNoSideEffect(error: unknown): boolean {
+  return error instanceof OmniError && error.code === "window_not_focused" && error.sideEffectDelivered === "no";
+}
+
+export function parseActCoordinates(req: ActRequest): { x: number; y: number } | undefined {
+  if (req.x === undefined && req.y === undefined) return undefined;
+  if (
+    typeof req.x !== "number" ||
+    typeof req.y !== "number" ||
+    !Number.isFinite(req.x) ||
+    !Number.isFinite(req.y) ||
+    req.x < 0 ||
+    req.y < 0
+  ) {
+    throw new OmniError("invalid_argument", 'Coordinates require finite non-negative numeric "x" and "y".');
+  }
+  return { x: req.x, y: req.y };
+}
+
+function sessionIdOf(value: unknown): string | undefined {
+  if (!isRec(value)) return undefined;
+  const raw = value.sessionId;
+  return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : undefined;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 type ActDelivery = "background" | "foreground";
@@ -654,34 +697,100 @@ export function normalizeA11yNodes(payload: unknown, onIndex?: (key: string, ind
   });
 }
 
-function normalizeScreenshotPayload(payload: unknown, requestedFormat: ScreenshotFormat, context: string): ScreenshotResult {
+function screenshotPayloadRecords(payload: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const visit = (value: unknown, depth: number): void => {
+    if (!isRec(value) || depth > 4) return;
+    if (out.includes(value)) return;
+    out.push(value);
+    for (const key of ["result", "data", "screenshot", "image"]) visit(value[key], depth + 1);
+  };
+  visit(payload, 0);
+  return out;
+}
+
+function findScreenshotPath(payload: unknown): { path: string; meta?: Record<string, unknown> } | undefined {
+  if (!isRec(payload)) return undefined;
+  const result = isRec(payload.result) ? payload.result : undefined;
+  const resultScreenshot = result !== undefined && isRec(result.screenshot) ? result.screenshot : undefined;
+  const screenshot = isRec(payload.screenshot) ? payload.screenshot : undefined;
+  const dataRecord = isRec(payload.data) ? payload.data : undefined;
+  const imageRecord = isRec(payload.image) ? payload.image : undefined;
+  const candidates: Array<Record<string, unknown>> = [resultScreenshot, screenshot, payload, result, dataRecord, imageRecord].filter(isRec);
+  for (const record of candidates) {
+    if (record === undefined) continue;
+    const path = firstStr(record.path, record.screenshotPath, record.filePath, record.file);
+    if (path !== undefined) return { path, meta: record };
+  }
+  return undefined;
+}
+
+async function normalizeScreenshotPayload(
+  payload: unknown,
+  requestedFormat: ScreenshotFormat,
+  context: string,
+  readScreenshotFile: ScreenshotFileReader = defaultScreenshotFileReader
+): Promise<ScreenshotResult> {
   let data: string | undefined;
-  let meta: Record<string, unknown> | undefined;
+  let inlineMeta: Record<string, unknown> | undefined;
+  let pathMeta: Record<string, unknown> | undefined;
   const consider = (value: unknown): boolean => {
     if (typeof value === "string" && value.trim() !== "") { data = value.trim(); return true; }
     if (isRec(value)) {
       const candidate = firstStr(value.data, value.base64, value.imageBase64, value.pngBase64, value.image);
-      if (candidate !== undefined) { data = candidate; meta = value; return true; }
+      if (candidate !== undefined) { data = candidate; inlineMeta = value; return true; }
     }
     return false;
   };
-  if (!consider(payload) && isRec(payload)) {
-    for (const candidate of [payload.screenshot, payload.image, payload.data, payload.result]) if (consider(candidate)) break;
-    if (meta === undefined) meta = payload;
+  const pathInfo = findScreenshotPath(payload);
+  if (pathInfo !== undefined) {
+    let fileContent: Buffer | Uint8Array | string;
+    try {
+      fileContent = await readScreenshotFile(pathInfo.path);
+    } catch (error) {
+      throw new OmniError("internal_error", `${context}: failed to read screenshot file ${pathInfo.path}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    data = typeof fileContent === "string" ? fileContent.trim() : Buffer.from(fileContent).toString("base64");
+    pathMeta = pathInfo.meta;
+    if (data === "") {
+      throw new OmniError("internal_error", `${context}: screenshot file ${pathInfo.path} was empty`);
+    }
+  } else if (!consider(payload) && isRec(payload)) {
+    for (const key of ["result", "screenshot", "image", "data"]) {
+      if (consider(payload[key])) break;
+      if (isRec(payload[key])) {
+        for (const nestedKey of ["screenshot", "result", "image", "data"]) {
+          if (consider((payload[key] as Record<string, unknown>)[nestedKey])) break;
+        }
+        if (data !== undefined) break;
+      }
+    }
   }
   if (data === undefined) throw new OmniError("internal_error", `${context}: upstream CLI returned no screenshot data`);
+  const records = screenshotPayloadRecords(payload);
+  const metaSources = [pathMeta, inlineMeta, ...records].filter(isRec);
+  const metaField = (...names: string[]): unknown => {
+    for (const source of metaSources) {
+      for (const name of names) {
+        if (source[name] !== undefined && source[name] !== null) return source[name];
+      }
+    }
+    return undefined;
+  };
   const stripped = data.replace(/^data:[^;,]+(?:;[^;,]+)*;base64,/i, "");
-  const mime = firstStr(meta?.mimeType, meta?.mime);
-  const declared = meta?.format;
+  const mime = firstStr(metaField("mimeType", "mime"));
+  const declared = metaField("format");
   const format: ScreenshotFormat = declared === "png" || declared === "jpeg" || declared === "webp"
     ? declared
     : mime === "image/jpeg" || mime === "image/jpg" ? "jpeg" : mime === "image/webp" ? "webp" : requestedFormat;
+  const scale = firstNum(metaField("scale", "scaleFactor", "scale_factor"));
   return {
     data: stripped,
     mimeType: mime ?? (format === "png" ? "image/png" : format === "jpeg" ? "image/jpeg" : "image/webp"),
     format,
-    width: Math.max(0, Math.trunc(firstNum(meta?.width, meta?.w) ?? 0)),
-    height: Math.max(0, Math.trunc(firstNum(meta?.height, meta?.h) ?? 0))
+    width: Math.max(0, Math.trunc(firstNum(metaField("width", "w")) ?? 0)),
+    height: Math.max(0, Math.trunc(firstNum(metaField("height", "h")) ?? 0)),
+    ...(scale !== undefined && scale !== null ? { scale } : {})
   };
 }
 
@@ -750,6 +859,68 @@ export interface ExternalDesktopCliBackendOptions {
   platform?: NodeJS.Platform | string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  /** Injectable reader for upstream screenshot paths (default node:fs/promises readFile). */
+  readFile?: ScreenshotFileReader;
+  /** Injectable Windows foreground helper; only invoked when platform is win32 and foreground === true. */
+  winForegroundHelper?: WinForegroundHelper;
+  /** Settle delay after the Windows foreground helper before retrying (default 120ms). */
+  winForegroundSettleMs?: number;
+}
+
+const WIN_FOREGROUND_SCRIPT = [
+  "$sig = @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public static class OmniWinFg {",
+  '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+  '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+  '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
+  '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+  '  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+  '  [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);',
+  '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+  "}",
+  "'@",
+  "Add-Type -TypeDefinition $sig",
+  "$target = [IntPtr]::Zero",
+  "if ($env:OMNI_FG_HWND) { $target = [IntPtr]::new([long]$env:OMNI_FG_HWND) }",
+  "elseif ($env:OMNI_FG_PROCESS) {",
+  "  $p = Get-Process -Name $env:OMNI_FG_PROCESS -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1",
+  "  if ($p) { $target = $p.MainWindowHandle }",
+  "}",
+  "if ($target -eq [IntPtr]::Zero) { exit 2 }",
+  "$fg = [OmniWinFg]::GetForegroundWindow()",
+  "$curTid = [OmniWinFg]::GetCurrentThreadId()",
+  "[uint32]$fgPid = 0; [uint32]$targetPid = 0",
+  "$fgTid = if ($fg -ne [IntPtr]::Zero) { [OmniWinFg]::GetWindowThreadProcessId($fg, [ref]$fgPid) } else { [uint32]0 }",
+  "$targetTid = [OmniWinFg]::GetWindowThreadProcessId($target, [ref]$targetPid)",
+  "$attachedFg = $false; $attachedTarget = $false",
+  "try {",
+  "  if ($fgTid -ne 0 -and $fgTid -ne $curTid) { $attachedFg = [OmniWinFg]::AttachThreadInput($curTid, $fgTid, $true) }",
+  "  if ($targetTid -ne 0 -and $targetTid -ne $curTid) { $attachedTarget = [OmniWinFg]::AttachThreadInput($curTid, $targetTid, $true) }",
+  "  if ([OmniWinFg]::IsIconic($target)) { [void][OmniWinFg]::ShowWindow($target, 9) }",
+  "  [void][OmniWinFg]::BringWindowToTop($target)",
+  "  [void][OmniWinFg]::SetForegroundWindow($target)",
+  "  [OmniWinFg]::SwitchToThisWindow($target, $true)",
+  "} finally {",
+  "  if ($attachedFg) { [void][OmniWinFg]::AttachThreadInput($curTid, $fgTid, $false) }",
+  "  if ($attachedTarget) { [void][OmniWinFg]::AttachThreadInput($curTid, $targetTid, $false) }",
+  "}"
+].join("\n");
+
+function normalizeWindowsHwnd(id: string): string | undefined {
+  const trimmed = id.trim();
+  if (/^0x[0-9a-fA-F]+$/.test(trimmed)) return BigInt(trimmed).toString(10);
+  if (/^\d+$/.test(trimmed)) return BigInt(trimmed).toString(10);
+  return undefined;
+}
+
+function normalizeWindowsProcessName(id: string): string | undefined {
+  const trimmed = id.trim().replace(/\.exe$/i, "");
+  if (!/^[A-Za-z0-9 _.-]+$/.test(trimmed)) return undefined;
+  return trimmed;
 }
 
 /** Thin wrapper over official upstream desktop CLI `--json` interfaces. */
@@ -759,6 +930,9 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   private readonly exec: ExecCommandFn;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
+  private readonly readScreenshotFile: ScreenshotFileReader;
+  private readonly winForegroundHelper?: WinForegroundHelper;
+  private readonly winForegroundSettleMs: number;
   private readonly indexByTarget = new Map<string, Map<string, number>>();
   private readonly windowAppMap = new Map<string, string>();
 
@@ -768,6 +942,9 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     this.exec = options.exec ?? defaultExecCommand;
     this.baseEnv = options.env ?? {};
     this.timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    this.readScreenshotFile = options.readFile ?? defaultScreenshotFileReader;
+    this.winForegroundHelper = options.winForegroundHelper;
+    this.winForegroundSettleMs = options.winForegroundSettleMs ?? DEFAULT_WIN_FOREGROUND_SETTLE_MS;
   }
 
   capabilities(): DriverCapabilities {
@@ -871,13 +1048,68 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
       : ["launch-app", "--app", appName, ...restore];
   }
 
-  async snapshot(target: DesktopTarget, opts: SnapshotRequestOptions = {}): Promise<A11yNode[]> {
+  private sessionArgs(sessionId?: string): string[] {
+    if (this.kind !== "orca-computer") return [];
+    const id = sessionId?.trim();
+    return id !== undefined && id !== "" ? ["--session", id] : [];
+  }
+
+  private resolveRootElementIndex(target: DesktopTarget, opts: DesktopSnapshotOptions): number | undefined {
+    if (opts.rootElementIndex !== undefined) return opts.rootElementIndex;
+    const rootRef = opts.rootRef?.trim();
+    if (rootRef === undefined || rootRef === "") return undefined;
+    const key = `${target.kind}/${target.id}`;
+    const mapped = this.indexByTarget.get(key)?.get(rootRef);
+    if (mapped !== undefined) return mapped;
+    const cliMatch = /^cli-index-(\d+)$/.exec(rootRef);
+    if (cliMatch !== null) return Number(cliMatch[1]);
+    throw new OmniError("stale_ref", `Snapshot root ${rootRef} is not present in the latest snapshot for ${key}.`, {
+      retryable: true,
+      sideEffectDelivered: "no",
+      hint: "Take a fresh snapshot and pass one of its returned @eN refs as rootRef."
+    });
+  }
+
+  private async invokeDefaultWinForeground(target: DesktopTarget): Promise<void> {
+    let env: NodeJS.ProcessEnv;
+    if (target.kind === "window") {
+      const hwnd = normalizeWindowsHwnd(target.id);
+      if (hwnd === undefined) return;
+      env = { OMNI_FG_HWND: hwnd };
+    } else {
+      const processName = normalizeWindowsProcessName(target.id);
+      if (processName === undefined) return;
+      env = { OMNI_FG_PROCESS: processName };
+    }
+    await safeExec(this.exec, "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WIN_FOREGROUND_SCRIPT], {
+      timeoutMs: Math.min(this.timeoutMs, 5_000),
+      env: { ...this.baseEnv, ...env }
+    });
+  }
+
+  private async invokeWinForegroundHelper(target: DesktopTarget): Promise<void> {
+    try {
+      if (this.winForegroundHelper !== undefined) await this.winForegroundHelper(target);
+      else await this.invokeDefaultWinForeground(target);
+    } catch {
+      // Best effort: the caller retries the upstream action once and surfaces window_not_focused if it still fails.
+    }
+  }
+
+  private async settleAfterWinForeground(): Promise<void> {
+    if (this.winForegroundSettleMs > 0) await sleep(this.winForegroundSettleMs);
+  }
+
+  async snapshot(target: DesktopTarget, opts: DesktopSnapshotOptions = {}): Promise<A11yNode[]> {
     await this.ensurePermission("accessibility");
     const cli = await this.resolveTargetArgs(target);
     const args = ["get-app-state", ...cli];
     if (this.kind === "orca-computer") {
+      const rootElementIndex = this.resolveRootElementIndex(target, opts);
+      if (rootElementIndex !== undefined) args.push("--element-index", String(rootElementIndex));
       if (opts.query !== undefined) args.push("--query", opts.query);
       if (opts.maxNodes !== undefined) args.push("--max-elements", String(opts.maxNodes));
+      args.push(...this.sessionArgs(sessionIdOf(opts)));
       args.push("--no-screenshot");
     }
     const result = await this.invoke(args);
@@ -902,10 +1134,18 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
     const kind = req.kind;
+    const sessionId = sessionIdOf(req);
     const index = this.elementIndexFor(target, context);
-    const hasRef = index !== undefined;
+    const hasRef = index !== undefined;;
+    const coords = parseActCoordinates(req);
+    const hasCoords = coords !== undefined;
     const noScreenshot = this.kind === "orca-computer" ? ["--no-screenshot"] : [];
+    const session = this.sessionArgs(sessionId);
     const element = hasRef ? ["--element-index", String(index)] : [];
+    const coordArgs = !hasRef && hasCoords && (kind === "click" || kind === "right-click" || kind === "scroll")
+      ? ["--x", String((coords as { x: number; y: number }).x), "--y", String((coords as { x: number; y: number }).y)]
+      : [];
+    const point = hasRef ? element : coordArgs;
     let keyName = "";
     let direction = "down";
     let pages = 1;
@@ -913,10 +1153,10 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
 
     switch (kind) {
       case "click":
-        if (!hasRef) throw new OmniError("invalid_argument", '"click" requires "ref" (e.g. @e1 from snapshot)');
-        break;
       case "right-click":
-        if (!hasRef) throw new OmniError("invalid_argument", '"right-click" requires "ref" (e.g. @e1 from snapshot)');
+        if (!hasRef && !hasCoords) {
+          throw new OmniError("invalid_argument", `"${kind}" requires "ref" (e.g. @e1 from snapshot) or window coordinates "x"/"y"`);
+        }
         break;
       case "type":
         if (req.text === undefined || req.text.length === 0) {
@@ -963,35 +1203,34 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
         });
     }
 
-    const tier = classifyActFocusTier(kind, hasRef);
+    const tier = classifyActFocusTier(kind, hasRef, hasCoords && !hasRef);
     if (tier === "foreground" && req.foreground !== true) throw backgroundUnavailableError();
 
     await this.ensurePermission("accessibility");
     const cli = await this.resolveTargetArgs(target);
+    const tail = [...session, ...noScreenshot];
     const buildArgs = (foregroundPath: boolean): string[] => {
       const restore = foregroundPath ? ["--restore-window"] : [];
       switch (kind) {
         case "click":
-          return ["click", ...cli, ...element, ...noScreenshot, ...restore];
+          return ["click", ...cli, ...point, ...tail, ...restore];
         case "right-click":
           return this.kind === "orca-computer"
-            ? ["click", ...cli, ...element, "--mouse-button", "right", ...noScreenshot, ...restore]
-            : ["right-click", ...cli, ...element, ...restore];
+            ? ["click", ...cli, ...point, "--mouse-button", "right", ...tail, ...restore]
+            : ["right-click", ...cli, ...point, ...tail, ...restore];
         case "type":
-          return ["type-text", ...cli, ...element, "--text", req.text as string, ...noScreenshot, ...restore];
+          return ["type-text", ...cli, ...element, "--text", req.text as string, ...tail, ...restore];
         case "fill":
-          return ["set-value", ...cli, ...element, "--value", req.text as string, ...noScreenshot, ...restore];
+          return ["set-value", ...cli, ...element, "--value", req.text as string, ...tail, ...restore];
         case "press":
         case "key":
-          return ["press-key", ...cli, "--key", mapKey(keyName), ...noScreenshot, ...restore];
+          return ["press-key", ...cli, "--key", mapKey(keyName), ...tail, ...restore];
         case "scroll":
-          return [
-            "scroll", ...cli, ...element, "--direction", direction, "--pages", String(pages), ...noScreenshot, ...restore
-          ];
+          return ["scroll", ...cli, ...point, "--direction", direction, "--pages", String(pages), ...tail, ...restore];
         case "focus":
-          if (hasRef) return ["click", ...cli, ...element, ...noScreenshot, ...restore];
+          if (hasRef) return ["click", ...cli, ...element, ...tail, ...restore];
           if (target.kind === "app") return this.launchAppArgs(target.id, restore);
-          return ["get-app-state", ...cli, ...restore];
+          return ["get-app-state", ...cli, ...session, ...restore];
         case "open":
           return this.launchAppArgs(openAppName, restore);
         default:
@@ -999,20 +1238,86 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
       }
     };
     const contextLabel = `${this.kind} ${kind} ${target.id}`;
-    if (tier === "background") {
-      const result = parseActionResult(await this.invoke(buildArgs(false)), req, this.platform, contextLabel);
-      return withActDelivery(result, "background");
-    }
+    const invokeOnce = async (foregroundPath: boolean): Promise<ActResult> => {
+      const result = await this.invoke(buildArgs(foregroundPath));
+      return parseActionResult(result, req, this.platform, contextLabel);
+    };
+    const useWinFocus = this.platform === "win32" && req.foreground === true;
+    const runForeground = async (): Promise<{ result: ActResult; helperUsed: boolean }> => {
+      try {
+        return { result: await invokeOnce(true), helperUsed: false };
+      } catch (error) {
+        if (!useWinFocus || !isWindowNotFocusedNoSideEffect(error)) throw error;
+        await this.invokeWinForegroundHelper(target);
+        await this.settleAfterWinForeground();
+        return { result: await invokeOnce(true), helperUsed: true };
+      }
+    };
+    const runPressFallback = async (initialError: unknown): Promise<ActResult> => {
+      if (useWinFocus && isWindowNotFocusedNoSideEffect(initialError)) {
+        await this.invokeWinForegroundHelper(target);
+        await this.settleAfterWinForeground();
+        return invokeOnce(true);
+      }
+      const { result } = await runForeground();
+      return result;
+    };
+    const isPress = kind === "press" || kind === "key";
+
     if (tier === "foreground") {
-      const result = parseActionResult(await this.invoke(buildArgs(true)), req, this.platform, contextLabel);
+      if (kind === "focus" && useWinFocus) {
+        let helperUsed = false;
+        let result: ActResult;
+        try {
+          result = await invokeOnce(true);
+        } catch (error) {
+          if (!isWindowNotFocusedNoSideEffect(error)) throw error;
+          await this.invokeWinForegroundHelper(target);
+          await this.settleAfterWinForeground();
+          helperUsed = true;
+          result = await invokeOnce(true);
+        }
+        if (!helperUsed && !hasRef) {
+          // launch-app / get-app-state --restore-window may return ok without
+          // actually raising the window under the Windows foreground lock.
+          await this.invokeWinForegroundHelper(target);
+          await this.settleAfterWinForeground();
+        }
+        return withActDelivery(result, "foreground");
+      }
+      if (isPress && req.foreground === true) {
+        try {
+          const first = await invokeOnce(false);
+          return withActDelivery(first, "foreground");
+        } catch (error) {
+          if (!isBackgroundUnavailableNoSideEffect(error) && !isWindowNotFocusedNoSideEffect(error)) throw error;
+          const result = await runPressFallback(error);
+          return withActDelivery(result, "foreground");
+        }
+      }
+      const { result } = await runForeground();
       return withActDelivery(result, "foreground");
     }
+    if (tier === "background") {
+      const result = await invokeOnce(false);
+      return withActDelivery(result, "background");
+    }
+    if (isPress && req.foreground === true) {
+      try {
+        const first = await invokeOnce(false);
+        return withActDelivery(first, "background");
+      } catch (error) {
+        if (!isBackgroundUnavailableNoSideEffect(error) && !isWindowNotFocusedNoSideEffect(error)) throw error;
+        const result = await runPressFallback(error);
+        return withActDelivery(result, "foreground");
+      }
+    }
     try {
-      const result = parseActionResult(await this.invoke(buildArgs(false)), req, this.platform, contextLabel);
+      const result = await invokeOnce(false);
       return withActDelivery(result, "background");
     } catch (error) {
-      if (req.foreground === true && isBackgroundUnavailableNoSideEffect(error)) {
-        const result = parseActionResult(await this.invoke(buildArgs(true)), req, this.platform, contextLabel);
+      if (req.foreground === true && (isBackgroundUnavailableNoSideEffect(error) || isWindowNotFocusedNoSideEffect(error))) {
+        const { result } = await runForeground();
         return withActDelivery(result, "foreground");
       }
       throw error;
@@ -1023,12 +1328,18 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     await this.ensurePermission("screenRecording");
     const format = req.format ?? "png";
     const cli = await this.resolveTargetArgs(target);
+    const session = this.sessionArgs(sessionIdOf(req));
     const args = this.kind === "orca-computer"
-      ? ["get-app-state", ...cli, "--screenshot-format", format]
+      ? ["get-app-state", ...cli, ...session, "--screenshot-format", format]
       : ["screenshot", ...cli, "--format", format];
     const result = await this.invoke(args);
     if (result.exitCode !== 0) throw errorFromText(result.stderr || result.stdout, this.platform, `${this.kind} screenshot ${target.id}`);
-    return normalizeScreenshotPayload(parseJsonLoose(result.stdout), format, `${this.kind} screenshot ${target.id}`);
+    return normalizeScreenshotPayload(
+      parseJsonLoose(result.stdout),
+      format,
+      `${this.kind} screenshot ${target.id}`,
+      this.readScreenshotFile
+    );
   }
 
   close(): void {
@@ -1054,6 +1365,8 @@ export interface AgentDesktopCliBackendOptions {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   command?: string;
+  /** Injectable reader for upstream screenshot paths (default node:fs/promises readFile). */
+  readFile?: ScreenshotFileReader;
 }
 
 interface AgentDesktopInvokeOptions {
@@ -1435,6 +1748,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   private readonly command: string;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
+  private readonly readScreenshotFile: ScreenshotFileReader;
   private readonly windowAppMap = new Map<string, string>();
 
   constructor(options: AgentDesktopCliBackendOptions = {}) {
@@ -1443,6 +1757,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     this.command = options.command ?? "agent-desktop";
     this.baseEnv = options.env ?? {};
     this.timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    this.readScreenshotFile = options.readFile ?? defaultScreenshotFileReader;
   }
 
   capabilities(): DriverCapabilities {
@@ -1811,22 +2126,11 @@ export class AgentDesktopCliBackend implements DesktopBackend {
       this.platform,
       `${this.kind} screenshot ${target.id}`
     );
-    if (isRec(data)) {
-      const inline = firstStr(data.data, data.base64, data.imageBase64, data.pngBase64, data.image);
-      const filePath = firstStr(data.path, data.file);
-      if (inline === undefined && filePath !== undefined) {
-        const encoded = readFileSync(filePath).toString("base64");
-        return normalizeScreenshotPayload(
-          { ...data, data: encoded },
-          format,
-          `${this.kind} screenshot ${target.id}`
-        );
-      }
-    }
     return normalizeScreenshotPayload(
       data,
       format,
-      `${this.kind} screenshot ${target.id}`
+      `${this.kind} screenshot ${target.id}`,
+      this.readScreenshotFile
     );
   }
 
@@ -2855,6 +3159,9 @@ export interface DesktopBackendDetectOptions {
   platform?: NodeJS.Platform | string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  readFile?: ScreenshotFileReader;
+  winForegroundHelper?: WinForegroundHelper;
+  winForegroundSettleMs?: number;
 }
 
 interface CliProbe { kind: DesktopBackendKind; command: string; args: string[]; }
@@ -2870,11 +3177,14 @@ export async function detectDesktopBackend(options: DesktopBackendDetectOptions 
   const exec = options.exec ?? defaultExecCommand;
   const platform = normalizeDesktopPlatform(options.platform ?? process.platform);
   const shared = {
-    exec, platform,
+    exec,
+    platform,
     ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {})
-  };
-  const probeOptions: ExecCommandOptions = {
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.readFile !== undefined ? { readFile: options.readFile } : {}),
+    ...(options.winForegroundHelper !== undefined ? { winForegroundHelper: options.winForegroundHelper } : {}),
+    ...(options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: options.winForegroundSettleMs } : {})
+  };  const probeOptions: ExecCommandOptions = {
     ...(options.env !== undefined ? { env: options.env } : {}),
     timeoutMs: options.timeoutMs ?? 5_000
   };
