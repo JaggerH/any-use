@@ -110,7 +110,11 @@ describe("OmniRouter + MockDriver", () => {
     expect(first.snapshot?.text).toMatch(/\[ref=@e1\]/);
     expect(first.snapshot).not.toHaveProperty("state");
 
-    const unchanged = unwrap(await router.snapshot("browser:chrome:1"));
+    const cached = unwrap(await router.snapshot("browser:chrome:1"));
+    expect(cached.snapshot?.text).toBe(first.snapshot?.text);
+    expect(cached.data).toMatchObject({ meta: { cacheHit: true }, timingsMs: { total: 0, cacheHit: true } });
+
+    const unchanged = unwrap(await router.snapshot("browser:chrome:1", { noCache: true }));
     expect(unchanged.snapshot?.treeDiff).toBe(true);
     expect(unchanged.snapshot?.text).toBe("No change in accessibility tree");
 

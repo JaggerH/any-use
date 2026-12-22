@@ -95,6 +95,12 @@ describe("relay fast path pass-through", () => {
     expect(first.ok).toBe(true);
     const second = await client.snapshot("cortana", "desktop:app/X");
     expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect((second.data as { meta?: { cacheHit?: boolean } })?.meta?.cacheHit).toBe(true);
+    }
+    expect(snapshotCalls).toBe(1);
+    const third = await client.snapshot("cortana", "desktop:app/X", { fullTree: true });
+    expect(third.ok).toBe(true);
     expect(snapshotCalls).toBe(2);
     expect(router.getDriver("desktop")).toBe(driver);
   });

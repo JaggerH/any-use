@@ -367,6 +367,7 @@ export class RemoteAwareDriver implements OmniDriver {
 
   async close(): Promise<void> {
     await this.local.close?.();
+    this.remote.close?.();
   }
 }
 
@@ -408,7 +409,8 @@ export function attachRelayTargetsProvider(
   router.setRemoteTargetsProvider({
     hosts: () => hosts,
     targets: (host, targetsOptions) => driverProxy.targets({ host, ...targetsOptions }),
-    batch: (target, req) => driverProxy.batch(target, req)
+    batch: (target, req) => driverProxy.batch(target, req),
+    close: () => driverProxy.close?.()
   });
 }
 
@@ -581,15 +583,19 @@ export async function buildDoctorReport(
     Object.entries(relayConfig).map(async ([host, endpoint]) => {
       try {
         const client = createRelayClient(io, { [host]: endpoint }, options.fetch);
-        const health = await client.health(host);
-        relays[host] = {
-          host,
-          url: endpoint.url,
-          ok: true,
-          status: "Healthy",
-          version: health.version,
-          surfaces: health.surfaces
-        };
+        try {
+          const health = await client.health(host);
+          relays[host] = {
+            host,
+            url: endpoint.url,
+            ok: true,
+            status: "Healthy",
+            version: health.version,
+            surfaces: health.surfaces
+          };
+        } finally {
+          client.close();
+        }
       } catch (error) {
         const omni = error instanceof OmniError ? error : new OmniError("internal_error", errorMessage(error));
         relays[host] = {

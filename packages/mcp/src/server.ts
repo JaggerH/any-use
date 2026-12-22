@@ -114,6 +114,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         maxDepth: z.number().int().positive().optional().describe("Maximum rendered tree depth (roots are level 1); prunes deeper subtrees"),
         rootRef: z.string().optional().describe("Optional subtree root ref (@eN from the latest snapshot); scans only that element and its descendants"),
         fullTree: z.boolean().optional().describe("Ignore the previous snapshot and return the full tree"),
+        noCache: z.boolean().optional().describe("Bypass the in-memory snapshot cache and force a fresh scan"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
     },
@@ -125,6 +126,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         maxNodes: args.maxNodes,
         maxDepth: args.maxDepth,
         fullTree: args.fullTree,
+        noCache: args.noCache,
         sessionId: args.sessionId
       });
       return envelopeToToolResult(envelope);

@@ -1,5 +1,6 @@
 import {
   ACT_KINDS,
+  HandlePinTable,
   INTERACTIVE_ROLES,
   OmniError,
   buildSnapshot,
@@ -11,6 +12,9 @@ import {
   type DesktopTarget,
   type DriverCapabilities,
   type DriverTargetInfo,
+  type HandlePin,
+  type HandlePinInput,
+  type HandlePinTableStats,
   type OmniDriver,
   type ParsedTarget,
   type ScreenshotRequest,
@@ -88,6 +92,17 @@ interface StoredSnapshot {
   options?: Pick<SnapshotRequestOptions, "interactive" | "query" | "maxNodes" | "maxDepth">;
 }
 
+const DESTRUCTIVE_CONTROL_NAME_RE = /\b(delete|remove|erase|drop|clear|reset|uninstall|logout|sign\s*out|pay|purchase|buy|checkout|submit|send|confirm)\b/i;
+
+const SAFE_STALE_REF_RECOVERY_KINDS: ReadonlySet<string> = new Set([
+  "click",
+  "right-click",
+  "fill",
+  "type",
+  "hover",
+  "focus"
+]);
+
 const REF_PATTERN = new RegExp("^@?e[0-9]+$");
 
 function sleep(ms: number): Promise<void> {
@@ -137,6 +152,31 @@ function collectInteractiveRefs(nodes: A11yNode[]): Map<string, A11yNode> {
   return map;
 }
 
+function handlePinsForDesktop(
+  result: SnapshotBuildResult,
+  refNodes: Map<string, A11yNode>
+): HandlePinInput[] {
+  const pins: HandlePinInput[] = [];
+  for (const entry of result.state.entries) {
+    if (entry.ref === undefined) continue;
+    const node = refNodes.get(entry.ref);
+    const key = entry.key ?? node?.key;
+    const pin: HandlePinInput = { ref: entry.ref, role: entry.role };
+    if (key !== undefined) {
+      pin.key = key;
+      pin.uid = key;
+      const match = /^cli-index-(\d+)$/.exec(key) ?? /^(\d+)$/.exec(key);
+      if (match !== null) pin.index = Number.parseInt(match[1] as string, 10);
+    }
+    const rect = entry.rect ?? node?.rect;
+    if (rect !== undefined) pin.rect = { ...rect };
+    const name = entry.name ?? node?.name;
+    if (name !== undefined) pin.name = name;
+    pins.push(pin);
+  }
+  return pins;
+}
+
 function collectAllNodes(nodes: A11yNode[], out: A11yNode[] = []): A11yNode[] {
   for (const node of nodes) {
     out.push(node);
@@ -170,7 +210,11 @@ export class DesktopA11yDriver implements OmniDriver {
   readonly name = "desktop-a11y";
   private readonly options: DesktopA11yDriverOptions;
   private backendPromise?: Promise<DesktopBackend | null>;
+  private backendUnsubscriber?: () => void;
+  private subscribedBackend?: DesktopBackend;
   private readonly lastSnapshots = new Map<string, StoredSnapshot>();
+  private readonly handles = new HandlePinTable(256);
+  private targetChangeListeners = new Set<(target?: string) => void>();
   private readonly now: () => number;
 
   constructor(options: DesktopA11yDriverOptions = {}) {
@@ -200,7 +244,25 @@ export class DesktopA11yDriver implements OmniDriver {
         });
       }
     }
-    return this.backendPromise;
+    const backend = await this.backendPromise;
+    if (
+      backend !== null &&
+      backend !== this.subscribedBackend &&
+      typeof backend.onTargetChange === "function"
+    ) {
+      this.backendUnsubscriber?.();
+      this.subscribedBackend = backend;
+      this.backendUnsubscriber = backend.onTargetChange((target) => {
+        for (const listener of this.targetChangeListeners) {
+          try {
+            listener(target);
+          } catch {
+            /* isolate listeners */
+          }
+        }
+      });
+    }
+    return backend;
   }
 
   private async requireBackend(): Promise<DesktopBackend> {
@@ -276,6 +338,36 @@ export class DesktopA11yDriver implements OmniDriver {
     });
   }
 
+  restoreSnapshotState(
+    target: ParsedTarget,
+    opts: SnapshotRequestOptions,
+    result: SnapshotBuildResult
+  ): void {
+    const desktop = requireDesktopTarget(target);
+    const canonical = formatTarget(desktop);
+    const refNodes = new Map<string, A11yNode>();
+    for (const entry of result.state.entries) {
+      if (entry.ref === undefined) continue;
+      refNodes.set(entry.ref, {
+        role: entry.role,
+        ...(entry.name !== undefined ? { name: entry.name } : {}),
+        ...(entry.key !== undefined ? { key: entry.key } : {}),
+        ...(entry.rect !== undefined ? { rect: { ...entry.rect } } : {})
+      });
+    }
+    this.lastSnapshots.set(canonical, {
+      state: result.state,
+      refNodes,
+      options: {
+        interactive: opts.interactive,
+        query: opts.query,
+        maxNodes: opts.maxNodes,
+        maxDepth: opts.maxDepth
+      }
+    });
+    this.handles.replace(canonical, handlePinsForDesktop(result, refNodes));
+  }
+
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const desktop = requireDesktopTarget(target);
     const backend = await this.requireBackend();
@@ -317,7 +409,8 @@ export class DesktopA11yDriver implements OmniDriver {
       previous: opts.fullTree === true ? undefined : opts.previous
     });
     const refNodes = collectInteractiveRefs(nodes);
-    this.lastSnapshots.set(formatTarget(desktop), {
+    const canonical = formatTarget(desktop);
+    this.lastSnapshots.set(canonical, {
       state: result.state,
       refNodes,
       options: {
@@ -327,6 +420,7 @@ export class DesktopA11yDriver implements OmniDriver {
         maxDepth: opts.maxDepth
       }
     });
+    this.handles.replace(canonical, handlePinsForDesktop(result, refNodes));
     return result;
   }
 
@@ -334,7 +428,7 @@ export class DesktopA11yDriver implements OmniDriver {
     desktop: DesktopTarget,
     req: ActRequest,
     required: boolean
-  ): { ref: string; node: A11yNode } | undefined {
+  ): { ref: string; node: A11yNode; key?: string; index?: number } | undefined {
     if (req.ref === undefined || req.ref.trim() === "") {
       if (required) {
         throw new OmniError("invalid_argument", `"${req.kind}" requires "ref" (e.g. @e1 from snapshot)`, {
@@ -346,21 +440,31 @@ export class DesktopA11yDriver implements OmniDriver {
     const normalized = normalizeRef(req.ref);
     const canonical = formatTarget(desktop);
     const stored = this.lastSnapshots.get(canonical);
-    if (stored === undefined) {
+    const pinned = this.handles.get(canonical, normalized);
+    if (stored === undefined && pinned === null) {
       throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
         retryable: true,
         hint: "Run snapshot first and use the returned @eN refs."
       });
     }
-    const entry = stored.state.entries.find((item) => item.ref === normalized);
-    if (entry === undefined) {
-      throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
-        retryable: true,
-        hint: "Take a fresh snapshot and use its current @eN refs."
-      });
+    let key = pinned?.key;
+    let index = pinned?.index;
+    let node = stored?.refNodes.get(normalized);
+    if (pinned === null) {
+      const entry = stored?.state.entries.find((item) => item.ref === normalized);
+      if (entry === undefined) {
+        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+          retryable: true,
+          hint: "Take a fresh snapshot and use its current @eN refs."
+        });
+      }
+      key = entry.key ?? node?.key;
+      if (key !== undefined) {
+        const match = /^cli-index-(\d+)$/.exec(key);
+        if (match !== null) index = Number.parseInt(match[1] as string, 10);
+      }
     }
-    const node = stored.refNodes.get(normalized);
-    if (node === undefined) {
+    if (node === undefined && pinned === null) {
       throw new OmniError(
         "stale_ref",
         `Element referenced by ${normalized} is no longer present in the current tree for ${canonical}.`,
@@ -370,7 +474,124 @@ export class DesktopA11yDriver implements OmniDriver {
         }
       );
     }
-    return { ref: normalized, node };
+    if (node === undefined) {
+      const pin = pinned as HandlePin;
+      node = {
+        role: pin.role,
+        ...(pin.name !== undefined ? { name: pin.name } : {}),
+        ...(pin.key !== undefined ? { key: pin.key } : {}),
+        ...(pin.rect !== undefined ? { rect: { ...pin.rect } } : {})
+      };
+    }
+    if (key === undefined) key = node?.key;
+    return {
+      ref: normalized,
+      node,
+      ...(key !== undefined ? { key } : {}),
+      ...(index !== undefined ? { index } : {})
+    };
+  }
+
+  /** Subscribe to upstream-detected target changes (cache invalidation hints). */
+  onTargetChange(listener: (target?: string) => void): () => void {
+    this.targetChangeListeners.add(listener);
+    return () => {
+      this.targetChangeListeners.delete(listener);
+    };
+  }
+
+  /** Diagnostics: bounded optimistic handle table footprint. */
+  handleTableStats(): HandlePinTableStats {
+    return this.handles.stats();
+  }
+
+  handleCountFor(target: ParsedTarget): number {
+    return this.handles.sizeFor(formatTarget(requireDesktopTarget(target)));
+  }
+
+  /**
+   * On an explicit upstream stale_ref/not_found with sideEffectDelivered:"no",
+   * rescan once and retry only for a named, unique role+name control. Never
+   * replays an action whose side effect may already have been delivered.
+   */
+  private async recoverStaleRef(
+    desktop: DesktopTarget,
+    backend: DesktopBackend,
+    req: ActRequest,
+    resolved: { ref: string; node: A11yNode; key?: string; index?: number } | undefined,
+    error: unknown,
+    previousContext: Record<string, unknown> | undefined
+  ): Promise<{
+    result: ActResult;
+        context: { ref: string; node: A11yNode; key?: string; index?: number } | undefined;
+    recovery: NonNullable<ActResult["recovery"]>;
+  } | null> {
+    if (!(error instanceof OmniError)) return null;
+    if (error.code !== "stale_ref" && error.code !== "not_found") return null;
+    if (error.sideEffectDelivered !== "no") return null;
+    if (!req.ref || !SAFE_STALE_REF_RECOVERY_KINDS.has(req.kind)) return null;
+    if (resolved === undefined) return null;
+    const canonical = formatTarget(desktop);
+    const normalizedRef = resolved.ref;
+    const pinned = this.handles.get(canonical, normalizedRef);
+    if (pinned === null || pinned.role === "" || pinned.name === undefined || pinned.name === "") return null;
+    if (this.handles.countByRoleAndName(canonical, pinned.role, pinned.name) !== 1) return null;
+    if (DESTRUCTIVE_CONTROL_NAME_RE.test(pinned.name)) return null;
+
+    const stored = this.lastSnapshots.get(canonical);
+    const options = stored?.options ?? {};
+    const freshNodes = await backend.snapshot(desktop);
+    const built = buildSnapshot(freshNodes, {
+      ...options,
+      ...(stored !== undefined ? { previous: stored.state } : {})
+    });
+    const freshRefNodes = collectInteractiveRefs(freshNodes);
+    this.lastSnapshots.set(canonical, {
+      state: built.state,
+      refNodes: freshRefNodes,
+      ...(stored?.options !== undefined ? { options: stored.options } : {})
+    });
+    this.handles.replace(canonical, handlePinsForDesktop(built, freshRefNodes));
+    const next = this.handles.uniqueByRoleAndName(canonical, pinned.role, pinned.name);
+    if (next === null) return null;
+    const nextNode = freshRefNodes.get(next.ref) ?? {
+      role: next.role,
+      ...(next.name !== undefined ? { name: next.name } : {}),
+      ...(next.key !== undefined ? { key: next.key } : {}),
+      ...(next.rect !== undefined ? { rect: { ...next.rect } } : {})
+    };
+    const nextResolved: { ref: string; node: A11yNode; key?: string; index?: number } = {
+      ref: next.ref,
+      node: nextNode,
+      ...((next.key ?? nextNode.key) !== undefined ? { key: next.key ?? nextNode.key } : {}),
+      ...(next.index !== undefined ? { index: next.index } : {})
+    };
+    const retryReq: ActRequest = { ...req, ref: next.ref };
+    const retryContext =
+      retryReq.ref !== undefined
+        ? {
+            ref: retryReq.ref,
+            ...((nextResolved.key ?? nextResolved.node.key) !== undefined
+              ? { key: nextResolved.key ?? nextResolved.node.key }
+              : {}),
+            ...(nextResolved.index !== undefined ? { index: nextResolved.index } : {}),
+            node: nextResolved.node
+          }
+        : undefined;
+    void previousContext;
+    const result = await backend.act(desktop, retryReq, retryContext);
+    return {
+      result: { ...result, ...(req.ref !== undefined ? { ref: req.ref } : {}) },
+      context: retryContext,
+      recovery: {
+        staleRef: {
+          rescanned: true,
+          retried: true,
+          fromRef: normalizedRef,
+          ref: next.ref
+        }
+      }
+    };
   }
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
@@ -398,8 +619,8 @@ export class DesktopA11yDriver implements OmniDriver {
 
     const coords = parseActCoordinates(req);
     const coordinateKind = kind === "click" || kind === "right-click" || kind === "scroll";
-    const hasCoords = coordinateKind && coords !== undefined;;
-    let resolved: { ref: string; node: A11yNode } | undefined;
+    const hasCoords = coordinateKind && coords !== undefined;
+    let resolved: { ref: string; node: A11yNode; key?: string; index?: number } | undefined;
     switch (kind) {
       case "click":
       case "right-click":
@@ -461,21 +682,38 @@ export class DesktopA11yDriver implements OmniDriver {
 
     const backendReq: ActRequest =
       resolved !== undefined ? { ...req, ref: resolved.ref } : { ...req };
-    const context =
-      resolved !== undefined
+    const contextFor = (
+      entry: { ref: string; node: A11yNode; key?: string; index?: number } | undefined
+    ) =>
+      entry !== undefined
         ? {
-            ref: resolved.ref,
-            ...(resolved.node.key !== undefined ? { key: resolved.node.key } : {}),
-            node: resolved.node
+            ref: entry.ref,
+            ...((entry.key ?? entry.node.key) !== undefined ? { key: entry.key ?? entry.node.key } : {}),
+            ...(entry.index !== undefined ? { index: entry.index } : {}),
+            node: entry.node
           }
         : undefined;
+    let context = contextFor(resolved);
     const focusTier = classifyActFocusTier(kind, resolved !== undefined, resolved === undefined && hasCoords);
     if (focusTier === "foreground" && req.foreground !== true) {
       throw backgroundUnavailableError();
     }
-    const backendResult = await backend.act(desktop, backendReq, context) as ActResult & { postSnapshotNodes?: A11yNode[] };
+    let backendResult: ActResult & { postSnapshotNodes?: A11yNode[] };
+    let recovery: ActResult["recovery"] | undefined;
+    try {
+      backendResult = await backend.act(desktop, backendReq, context) as ActResult & { postSnapshotNodes?: A11yNode[] };
+    } catch (error) {
+      const recovered = await this.recoverStaleRef(desktop, backend, req, resolved, error, context);
+      if (recovered === null) throw error;
+      backendResult = recovered.result as ActResult & { postSnapshotNodes?: A11yNode[] };
+      recovery = recovered.recovery;
+      context = recovered.context;
+    }
     const { postSnapshotNodes, ...publicResult } = backendResult;
-    let result: ActResult = publicResult;
+    let result: ActResult = {
+      ...publicResult,
+      ...(recovery !== undefined ? { recovery } : {})
+    };
     // A usable post-action tree refreshes the ref table and diff baseline with
     // zero extra snapshot round-trips. "No change" leaves the old refs intact.
     if (postSnapshotNodes !== undefined && postSnapshotNodes.length > 0) {
@@ -486,12 +724,14 @@ export class DesktopA11yDriver implements OmniDriver {
         ...options,
         ...(stored !== undefined ? { previous: stored.state } : {})
       });
+      const nextRefNodes = collectInteractiveRefs(postSnapshotNodes);
       this.lastSnapshots.set(canonical, {
         state: snapshot.state,
-        refNodes: collectInteractiveRefs(postSnapshotNodes),
+        refNodes: nextRefNodes,
         ...(stored?.options !== undefined ? { options: stored.options } : {})
       });
-      result = { ...publicResult, snapshot };
+      this.handles.replace(canonical, handlePinsForDesktop(snapshot, nextRefNodes));
+      result = { ...result, snapshot };
     }
     const total = Math.max(0, this.now() - started);
     const upstream = result.timingsMs?.upstream ?? result.timingsMs?.total;
@@ -503,7 +743,9 @@ export class DesktopA11yDriver implements OmniDriver {
 
   onSessionRelease(target: ParsedTarget): void {
     if (target.surface !== "desktop") return;
-    this.lastSnapshots.delete(formatTarget(target));
+    const canonical = formatTarget(target);
+    this.lastSnapshots.delete(canonical);
+    this.handles.invalidate(canonical);
   }
 
   async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
@@ -641,6 +883,9 @@ export class DesktopA11yDriver implements OmniDriver {
   }
 
   async close(): Promise<void> {
+    try { this.backendUnsubscriber?.(); } catch { /* ignore */ }
+    this.backendUnsubscriber = undefined;
+    this.subscribedBackend = undefined;
     if (this.backendPromise === undefined) {
       if (this.options.backend?.close !== undefined) await this.options.backend.close();
       return;
@@ -651,6 +896,8 @@ export class DesktopA11yDriver implements OmniDriver {
     } finally {
       this.backendPromise = undefined;
       this.lastSnapshots.clear();
+      this.handles.clear();
+      this.targetChangeListeners.clear();
     }
   }
 }

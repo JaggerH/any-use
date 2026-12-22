@@ -374,7 +374,7 @@ Commands:
       --host <name> forwards /v1/targets to a configured relay and prefixes URIs with remote:<name>/;
       --host all aggregates local targets plus every configured relay host.
 
-  snapshot <target> [-i|--interactive] [--compact] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json] [--mock]
+  snapshot <target> [-i|--interactive] [--compact] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--no-cache] [--json] [--mock]
       Print the accessibility tree with @eN refs; --root limits to one subtree; --max-depth prunes deep subtrees; incremental treeDiff on repeat calls.
 
   act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--url <url>] [--key <key>]
@@ -569,7 +569,8 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
     { name: "max-nodes", type: "string" },
     { name: "max-depth", type: "string" },
     { name: "root", type: "string" },
-    { name: "full-tree", type: "boolean" }
+    { name: "full-tree", type: "boolean" },
+    { name: "no-cache", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
@@ -609,6 +610,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
       ...(maxDepth !== undefined ? { maxDepth } : {}),
       ...(root !== undefined ? { rootRef: root } : {}),
       fullTree: getBool(parsed, "full-tree"),
+      noCache: getBool(parsed, "no-cache"),
       sessionId: getString(parsed, "session")
     });
     return finishEnvelope(io, envelope, json, () => {

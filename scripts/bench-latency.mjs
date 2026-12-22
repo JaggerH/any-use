@@ -13,6 +13,7 @@
  */
 import { performance } from "node:perf_hooks";
 import { existsSync } from "node:fs";
+import http from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -70,6 +71,12 @@ function distPath(relative) {
 
 const core = await import(distPath("packages/core/dist/index.js"));
 const desktop = await import(distPath("packages/driver-desktop/dist/index.js"));
+const browser = await import(distPath("packages/driver-browser/dist/index.js"));
+const relay = await import(distPath("packages/relay/dist/index.js"));
+
+function sleep(ms) {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
 
 const DESKTOP_SNAPSHOT_TREE = [
   'Window "Notes"',
@@ -334,6 +341,232 @@ async function benchBatch() {
   };
 }
 
+async function benchSnapshotCache() {
+  const target = "desktop:app/Notes";
+  const inner = new core.MockDriver({ surface: "desktop", asyncDelayMs: 0 });
+  const counts = { snapshot: 0 };
+  const proxy = new Proxy(inner, {
+    get(object, property, receiver) {
+      if (property === "snapshot") {
+        return async (...args) => {
+          counts.snapshot += 1;
+          await sleep(1);
+          return object.snapshot(...args);
+        };
+      }
+      const value = Reflect.get(object, property, receiver);
+      return typeof value === "function" ? value.bind(object) : value;
+    }
+  });
+  const router = new core.OmniRouter({ snapshotCacheTtlMs: 60_000 });
+  router.registerDriver(proxy);
+
+  const coldSamples = [];
+  for (let i = 0; i < iterations; i += 1) {
+    coldSamples.push(
+      await timed(async () => {
+        const envelope = await router.snapshot(target, { noCache: true });
+        if (!envelope.ok) throw new Error("cold snapshot failed");
+      })
+    );
+  }
+  const coldUpstreamCalls = counts.snapshot;
+
+  counts.snapshot = 0;
+  const warm = await router.snapshot(target, {});
+  if (!warm.ok) throw new Error("warm snapshot failed");
+  const warmUpstreamCalls = counts.snapshot;
+  const cachedSamples = [];
+  let cacheHits = 0;
+  for (let i = 0; i < iterations; i += 1) {
+    cachedSamples.push(
+      await timed(async () => {
+        const envelope = await router.snapshot(target, {});
+        if (!envelope.ok) throw new Error("cached snapshot failed");
+        if (envelope.data?.meta?.cacheHit === true) cacheHits += 1;
+      })
+    );
+  }
+  const cachedUpstreamCalls = counts.snapshot - warmUpstreamCalls;
+  await router.close();
+  const coldP50 = summarize(coldSamples).p50Ms;
+  const cachedP50 = summarize(cachedSamples).p50Ms;
+  return {
+    unit: "OmniRouter.snapshot on unchanged MockDriver desktop target (simulated 1ms upstream hop)",
+    coldScan: {
+      iterations,
+      upstreamCalls: coldUpstreamCalls,
+      latency: summarize(coldSamples)
+    },
+    cachedHit: {
+      iterations,
+      upstreamCalls: cachedUpstreamCalls,
+      cacheHits,
+      cacheHitRate: round(iterations === 0 ? 0 : cacheHits / iterations, 3),
+      latency: summarize(cachedSamples)
+    },
+    p50SpeedupFactor: cachedP50 === 0 ? null : round(coldP50 / cachedP50, 2)
+  };
+}
+
+async function benchSelectPageReuse() {
+  const operations = 10;
+  const PAGES = [
+    { id: 1, title: "Home", url: "https://example.com", selected: true },
+    { id: 2, title: "Docs", url: "https://example.com/docs", selected: false }
+  ];
+  const makeCaller = (counter) => async (name, args = {}) => {
+    counter.calls += 1;
+    counter.byName[name] = (counter.byName[name] ?? 0) + 1;
+    await sleep(1);
+    if (name === "list_pages") {
+      return {
+        content: [{ type: "text", text: "1: Home (https://example.com) [selected]" }],
+        structuredContent: { pages: PAGES }
+      };
+    }
+    if (name === "select_page") return { content: [{ type: "text", text: "{}" }] };
+    if (name === "take_snapshot") {
+      return {
+        content: [{ type: "text", text: 'uid=1_0 RootWebArea "Shop"\n  uid=1_1 button "Go"' }]
+      };
+    }
+    if (name === "click") {
+      void args;
+      return { content: [{ type: "text", text: "Clicked" }] };
+    }
+    return { content: [{ type: "text", text: "{}" }] };
+  };
+
+  // Baseline: explicitly re-select the page before every click.
+  const baseCounter = { calls: 0, byName: {} };
+  const baseCaller = makeCaller(baseCounter);
+  await baseCaller("list_pages", {});
+  const baselineSamples = [];
+  for (let i = 0; i < operations; i += 1) {
+    baselineSamples.push(
+      await timed(async () => {
+        await baseCaller("select_page", { pageId: 1 });
+        await baseCaller("click", { pageId: 1, uid: "1_1", includeSnapshot: true });
+      })
+    );
+  }
+
+  // Optimized: snapshot establishes page 1 + refs, all consecutive acts skip select_page.
+  const optCounter = { calls: 0, byName: {} };
+  const driver = new browser.BrowserDriver({
+    browser: "chrome",
+    mcpToolCaller: makeCaller(optCounter)
+  });
+  const target = core.parseTarget("browser:chrome:1");
+  await driver.snapshot(target, {});
+  const selectAfterSnapshot = optCounter.byName.select_page ?? 0;
+  const optimizedSamples = [];
+  for (let i = 0; i < operations; i += 1) {
+    optimizedSamples.push(
+      await timed(async () => {
+        const result = await driver.act(target, { kind: "click", ref: "@e1" });
+        if (result.sideEffectDelivered !== "yes") throw new Error("click failed");
+      })
+    );
+  }
+  const totalSelectCalls = optCounter.byName.select_page ?? 0;
+  await driver.close();
+  return {
+    unit: "chrome-devtools-mcp same-tab consecutive acts (simulated 1ms MCP hop per tool call)",
+    operations,
+    baselineSelectEveryAct: {
+      selectPageCalls: baseCounter.byName.select_page ?? 0,
+      clickCalls: baseCounter.byName.click ?? 0,
+      latency: summarize(baselineSamples)
+    },
+    optimizedHandlePinning: {
+      selectPageCalls: totalSelectCalls,
+      selectPageCallsDuringSnapshot: selectAfterSnapshot,
+      selectPageCallsForActs: totalSelectCalls - selectAfterSnapshot,
+      clicks: optCounter.byName.click ?? 0,
+      redundantSelectPageSkipped: operations - (totalSelectCalls - selectAfterSnapshot),
+      latency: summarize(optimizedSamples)
+    }
+  };
+}
+
+function rawHealthOnce(url) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method: "GET", agent: false }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function benchRelayKeepAlive() {
+  const token = "bench-relay-token";
+  const router = core.createMockRouter({ asyncDelayMs: 0 });
+  const running = await relay.startRelayServer(router, {
+    token,
+    host: "127.0.0.1",
+    port: 0,
+    env: { OMNI_USE_RELAY_TOKEN: "" }
+  });
+  const burst = Math.max(20, iterations);
+  let keepAliveConnections = 0;
+  let baselineConnections = 0;
+  try {
+    let connectionMode = "keep";
+    running.server.on("connection", () => {
+      if (connectionMode === "keep") keepAliveConnections += 1;
+      else baselineConnections += 1;
+    });
+    const client = new relay.RemoteRelayClient({ baseUrl: running.url, token });
+    const rssBefore = process.memoryUsage();
+    const keepAliveSamples = [];
+    for (let i = 0; i < burst; i += 1) {
+      keepAliveSamples.push(await timed(() => client.health("local")));
+    }
+    const rssAfter = process.memoryUsage();
+    const freeSockets = client.poolStats().freeSockets;
+    client.close();
+    const rssAfterClose = process.memoryUsage();
+    const keepAliveRequests = burst;
+
+    // Baseline: a fresh TCP connection per request (agent: false).
+    connectionMode = "baseline";
+    const baselineSamples = [];
+    for (let i = 0; i < burst; i += 1) {
+      baselineSamples.push(await timed(() => rawHealthOnce(`${running.url}/health`)));
+    }
+
+    return {
+      unit: `RemoteRelayClient.health x${burst} sequential requests to local relay (127.0.0.1)`,
+      requests: keepAliveRequests,
+      baselineNewConnectionPerRequest: {
+        connections: baselineConnections,
+        latency: summarize(baselineSamples)
+      },
+      keepAlivePooled: {
+        connections: keepAliveConnections,
+        freeSocketsAfterBurst: freeSockets,
+        latency: summarize(keepAliveSamples),
+        socketReuseFactor: round(baselineSamples.length / Math.max(1, keepAliveConnections), 2)
+      },
+      memory: {
+        rssBeforeMB: round(rssBefore.rss / 1024 / 1024, 2),
+        rssAfterBurstMB: round(rssAfter.rss / 1024 / 1024, 2),
+        rssAfterCloseMB: round(rssAfterClose.rss / 1024 / 1024, 2),
+        rssDeltaBurstMB: round((rssAfter.rss - rssBefore.rss) / 1024 / 1024, 2),
+        heapUsedDeltaBurstMB: round((rssAfter.heapUsed - rssBefore.heapUsed) / 1024 / 1024, 2)
+      }
+    };
+  } finally {
+    await running.close();
+    await router.close();
+  }
+}
+
 function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -411,8 +644,11 @@ if (output.mode === "mock") {
   output.scenarios = {
     permissionCache: await benchPermissionCache(),
     postSnapshotReuse: await benchPostSnapshotReuse(),
+    snapshotCache: await benchSnapshotCache(),
+    selectPageReuse: await benchSelectPageReuse(),
     maxDepthPrune: await benchMaxDepth(),
-    batchVsSingleSteps: await benchBatch()
+    batchVsSingleSteps: await benchBatch(),
+    relayKeepAlive: await benchRelayKeepAlive()
   };
 } else {
   output.results = await benchReal();

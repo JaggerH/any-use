@@ -713,7 +713,12 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       disposition?: Record<string, unknown>;
       check?: (error: OmniError) => void;
     }> = [
-      { code: "STALE_REF", expected: "stale_ref" },
+      {
+        code: "STALE_REF",
+        expected: "stale_ref",
+        disposition: { delivery: "maybe", retry: "unsafe" },
+        check: (error) => expect(error.sideEffectDelivered).toBe("maybe")
+      },
       {
         code: "AMBIGUOUS_TARGET",
         expected: "invalid_argument",
@@ -734,8 +739,18 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
         expected: "internal_error",
         check: (error) => expect(error.sideEffectDelivered).toBe("maybe")
       },
-      { code: "APP_NOT_FOUND", expected: "not_found" },
-      { code: "WINDOW_NOT_FOUND", expected: "not_found" },
+      {
+        code: "APP_NOT_FOUND",
+        expected: "not_found",
+        disposition: { delivery: "maybe", retry: "unsafe" },
+        check: (error) => expect(error.sideEffectDelivered).toBe("maybe")
+      },
+      {
+        code: "WINDOW_NOT_FOUND",
+        expected: "not_found",
+        disposition: { delivery: "maybe", retry: "unsafe" },
+        check: (error) => expect(error.sideEffectDelivered).toBe("maybe")
+      },
       { code: "PERM_DENIED", expected: "permission_denied" },
       { code: "TIMEOUT", expected: "wait_timeout" },
       { code: "INVALID_ARGS", expected: "invalid_argument" },

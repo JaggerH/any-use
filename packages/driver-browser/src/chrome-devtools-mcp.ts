@@ -42,6 +42,8 @@ export interface ChromeDevtoolsMcpCallerOptions {
   command?: string;
   args?: string[];
   prefixArgs?: string[];
+  /** Optional upstream notification sink (e.g. MCP notifications/resources/updated). */
+  onNotification?: (method: string, params?: unknown) => void;
 }
 
 /** Default stdio MCP client for official Google `chrome-devtools-mcp`. */
@@ -63,6 +65,15 @@ export async function createChromeDevtoolsMcpCaller(
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
   const client = new Client({ name: "omni-use-driver-browser", version: "0.1.0" });
+  if (options.onNotification !== undefined) {
+    client.fallbackNotificationHandler = async (notification): Promise<void> => {
+      try {
+        options.onNotification?.(notification.method, notification.params);
+      } catch {
+        /* notification handlers must never break the client */
+      }
+    };
+  }
   try {
     await client.connect(transport);
   } catch (error) {
@@ -94,6 +105,8 @@ export interface ChromeDevtoolsMcpOptions {
   prefixArgs?: string[];
   exec: ExecCommandFn;
   timeoutMs: number;
+  /** Receives invalidation hints when upstream pushes resource updates or URL/title changes. */
+  onTargetChange?: (target?: string) => void;
 }
 
 export interface ChromeDevtoolsActResult extends ActResult {
@@ -225,6 +238,8 @@ export class ChromeDevtoolsMcpUpstream {
   private caller: McpToolCaller | undefined;
   private ownedCaller: (McpToolCaller & { close(): Promise<void> }) | undefined;
   private readonly pageIdByTab = new Map<string, number>();
+  private lastSelectedPageId?: number;
+  private pageMeta = new Map<string, string>();
 
   constructor(private readonly opts: ChromeDevtoolsMcpOptions) {
     this.caller = opts.caller;
@@ -255,7 +270,8 @@ export class ChromeDevtoolsMcpUpstream {
     const factory = this.opts.callerFactory ?? (() => createChromeDevtoolsMcpCaller({
       command: this.opts.command,
       args: this.opts.args,
-      ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {})
+      ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {}),
+      onNotification: (method, params) => this.handleNotification(method, params)
     }));
     this.ownedCaller = await factory();
     this.caller = this.ownedCaller;
@@ -266,8 +282,48 @@ export class ChromeDevtoolsMcpUpstream {
     const owned = this.ownedCaller;
     this.ownedCaller = undefined;
     if (this.caller === owned) this.caller = undefined;
+    this.lastSelectedPageId = undefined
+    this.pageMeta.clear();
     if (owned !== undefined) {
       try { await owned.close(); } catch { /* already gone */ }
+    }
+  }
+
+  private emitTargetChange(target?: string): void {
+    try {
+      this.opts.onTargetChange?.(target);
+    } catch {
+      /* listener errors must not break tool handling */
+    }
+  }
+
+  private handleNotification(method: string, params?: unknown): void {
+    if (!/resources\/updated|page|url|title|navigat/i.test(method)) return;
+    let target: string | undefined;
+    if (isRecord(params)) {
+      const pageId = num(params.pageId) ?? num(params.page_id);
+      if (pageId !== undefined) target = `browser:${this.opts.browser}:${String(pageId)}`;
+      else if (typeof params.target === "string") target = params.target;
+    }
+    this.emitTargetChange(target);
+  }
+
+  private pageTarget(pageId: number): string {
+    return `browser:${this.opts.browser}:${pageId}`;
+  }
+
+  private observePageResult(pageId: number, result: McpToolResult): void {
+    const data = mcpData(result);
+    if (!isRecord(data)) return;
+    const url = str(data.url);
+    const title = str(data.title);
+    if (url === undefined && title === undefined) return;
+    const key = String(pageId);
+    const next = `${title ?? ""}|${url ?? ""}`;
+    const previous = this.pageMeta.get(key);
+    this.pageMeta.set(key, next);
+    if (previous !== undefined && previous !== next) {
+      this.emitTargetChange(this.pageTarget(pageId));
     }
   }
 
@@ -338,7 +394,31 @@ export class ChromeDevtoolsMcpUpstream {
     const result = await this.tool("list_pages", {});
     const pages = this.parsePagesResult(result);
     this.pageIdByTab.clear();
-    for (const page of pages) this.pageIdByTab.set(page.id, page.pageId);
+    const nextMeta = new Map<string, string>();
+    for (const page of pages) {
+      this.pageIdByTab.set(page.id, page.pageId);
+      this.pageIdByTab.set(String(page.pageId), page.pageId);
+      const key = String(page.id);
+      const fingerprint = `${page.title ?? ""}|${page.url ?? ""}`;
+      const previous = this.pageMeta.get(key);
+      if (previous !== undefined && previous !== fingerprint) {
+        this.emitTargetChange(this.pageTarget(page.pageId));
+      }
+      nextMeta.set(key, fingerprint);
+    }
+    for (const key of this.pageMeta.keys()) {
+      if (!nextMeta.has(key)) {
+        const pageId = Number.parseInt(key, 10);
+        if (Number.isFinite(pageId)) this.emitTargetChange(this.pageTarget(pageId));
+      }
+    }
+    this.pageMeta = nextMeta;
+    if (
+      this.lastSelectedPageId !== undefined &&
+      !pages.some((page) => page.pageId === this.lastSelectedPageId)
+    ) {
+      this.lastSelectedPageId = undefined
+    }
     return pages;
   }
 
@@ -379,7 +459,12 @@ export class ChromeDevtoolsMcpUpstream {
 
   private async selectPage(target: BrowserTarget, pageId: number): Promise<void> {
     if (target.tabId === undefined) return;
+    // Consecutive operations on the same tab reuse the already-selected page:
+    // only call select_page when the tab changed, the page closed, or after a
+    // transport rebuild.
+    if (this.lastSelectedPageId === pageId) return;
     await this.tool("select_page", { pageId });
+    this.lastSelectedPageId = pageId;
   }
 
   async targets(): Promise<DriverTargetInfo[]> {
@@ -452,6 +537,8 @@ export class ChromeDevtoolsMcpUpstream {
     assertNoChallenge(mcpText(result));
     const tabId = String(pageId);
     this.pageIdByTab.set(tabId, pageId);
+    // new_page may change the active page; force the next select_page.
+    this.lastSelectedPageId = undefined;
     return {
       kind: req.kind,
       sideEffectDelivered: "yes",
@@ -477,6 +564,10 @@ export class ChromeDevtoolsMcpUpstream {
     const pageId = await this.pageIdFor(target);
     const result = await this.tool("close_page", { pageId });
     this.pageIdByTab.delete(tabId);
+    this.pageIdByTab.delete(String(pageId));
+    this.pageMeta.delete(String(pageId));
+    if (this.lastSelectedPageId === pageId) this.lastSelectedPageId = undefined;
+    this.emitTargetChange(this.pageTarget(pageId));
     assertNoChallenge(mcpText(result));
     return {
       kind: req.kind,
@@ -667,6 +758,7 @@ export class ChromeDevtoolsMcpUpstream {
     }
     const result = await this.tool(tool, args);
     assertNoChallenge(mcpText(result));
+    this.observePageResult(pageId, result);
     const out: ChromeDevtoolsActResult = {
       kind: req.kind,
       sideEffectDelivered: "yes",
