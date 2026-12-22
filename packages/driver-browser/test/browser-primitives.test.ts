@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { OmniError, parseTarget, resolveBundledNodeBin } from "@omni-use/core";
 import {
@@ -70,7 +71,7 @@ describe("bundled upstream engine resolution", () => {
     const agent = resolveAgentBrowserBin({ env: {} });
     expect(agent.bundled).toBe(true);
     expect(agent.bin).toBe(process.execPath);
-    expect(agent.prefixArgs[0]?.endsWith("bin/agent-browser.js")).toBe(true);
+    expect(agent.prefixArgs[0]?.endsWith(join("bin", "agent-browser.js"))).toBe(true);
 
     const mcp = resolveChromeDevtoolsMcpBin({ env: {} });
     expect(mcp.bundled).toBe(true);

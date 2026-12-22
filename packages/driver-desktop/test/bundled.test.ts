@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { resolveBundledNodeBin } from "@omni-use/core";
 import { resolveAgentDesktopBin } from "../src/index.js";
@@ -9,7 +10,7 @@ describe("bundled agent-desktop resolution", () => {
     expect(bin).not.toBeUndefined();
     expect(bin?.command).toBe(process.execPath);
     expect(bin?.prefixArgs).toEqual([bin?.path]);
-    expect(bin?.path.endsWith("bin/agent-desktop")).toBe(true);
+    expect(bin?.path.endsWith(join("bin", "agent-desktop"))).toBe(true);
     expect(existsSync(bin?.path ?? "")).toBe(true);
   });
 

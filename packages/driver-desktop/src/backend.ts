@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
-  OMNI_ERROR_CODES, OmniError, resolveBundledNodeBin,
+  OMNI_ERROR_CODES, OmniError, closeStdioClient, resolveBundledNodeBin,
   type A11yNode, type A11yRect, type ActRequest, type ActResult, type DesktopTarget,
   type DriverCapabilities, type DriverTargetInfo, type OmniErrorCode, type OmniErrorOptions,
   type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered,
@@ -2202,7 +2202,7 @@ export async function createOpenComputerUseMcpCaller(
   try {
     await client.connect(transport);
   } catch (error) {
-    await client.close().catch(() => {});
+    await closeStdioClient(client, transport);
     const detail = stderrTail.trim().split(/\r?\n/).slice(-5).join(" | ");
     const message = error instanceof Error ? error.message : String(error);
     throw detail !== "" ? new Error(`${message} (stderr: ${detail})`, { cause: error }) : error;
@@ -2215,11 +2215,7 @@ export async function createOpenComputerUseMcpCaller(
     close(): Promise<void>;
   };
   caller.close = async (): Promise<void> => {
-    try {
-      await client.close();
-    } finally {
-      await transport.close().catch(() => {});
-    }
+    await closeStdioClient(client, transport);
   };
   return caller;
 }
