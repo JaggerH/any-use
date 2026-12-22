@@ -253,7 +253,7 @@ export class DesktopA11yDriver implements OmniDriver {
       backend: backend.kind,
       installed: true,
       installHints: [...DESKTOP_INSTALL_HINTS],
-      notes: `Official desktop engine (${backend.kind}) on ${backend.platform}; background-first with explicit foreground opt-in.`
+      notes: `Official desktop engine (${backend.kind}) on ${backend.platform} (bundled engines ship inside omni-use); background-first with explicit foreground opt-in.`
     };
   }
 

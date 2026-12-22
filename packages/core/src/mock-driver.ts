@@ -17,7 +17,7 @@ import {
 import { OmniError } from "./errors.js";
 import { OmniRouter, type SnapshotCacheStore } from "./router.js";
 import { SessionLeaseManager } from "./session.js";
-import { formatTarget, type ParsedTarget, type Surface } from "./target.js";
+import { formatTarget, type BrowserTarget, type ParsedTarget, type Surface } from "./target.js";
 import { buildSnapshot, INTERACTIVE_ROLES, type A11yNode, type SnapshotBuildResult, type SnapshotState } from "./tree.js";
 
 const TINY_PNG_BASE64 =
@@ -66,6 +66,8 @@ export interface MockWorldData {
   browserPages: Record<string, BrowserPageState>;
   desktopPages: Record<string, DesktopPageState>;
   lastSnapshots: Record<string, SnapshotState>;
+  /** Canonical targets closed with `tab-close` (filtered from targets()). */
+  closedTabs?: string[];
 }
 
 export interface MockStateStore {
@@ -108,11 +110,15 @@ export class FileMockStateStore implements MockStateStore {
       ) {
         return null;
       }
+      const closedTabs = Array.isArray(parsed.closedTabs)
+        ? parsed.closedTabs.filter((item): item is string => typeof item === "string")
+        : undefined;
       return {
         version: 1,
         browserPages: parsed.browserPages,
         desktopPages: parsed.desktopPages,
-        lastSnapshots: parsed.lastSnapshots
+        lastSnapshots: parsed.lastSnapshots,
+        ...(closedTabs !== undefined ? { closedTabs } : {})
       };
     } catch {
       return null;
@@ -126,7 +132,7 @@ export class FileMockStateStore implements MockStateStore {
 }
 
 export function createEmptyMockWorld(): MockWorldData {
-  return { version: 1, browserPages: {}, desktopPages: {}, lastSnapshots: {} };
+  return { version: 1, browserPages: {}, desktopPages: {}, lastSnapshots: {}, closedTabs: [] };
 }
 
 export interface MockDriverOptions {
@@ -139,6 +145,7 @@ export interface MockDriverOptions {
 export interface CreateMockRouterOptions extends Omit<MockDriverOptions, "surface"> {
   leaseManager?: SessionLeaseManager;
   snapshotCacheStore?: SnapshotCacheStore;
+  security?: import("./security.js").ActSecurityPolicy;
 }
 
 interface ResolvedElement {
@@ -258,7 +265,7 @@ export class MockDriver implements OmniDriver {
       wait: true,
       screenshot: true,
       targets: true,
-      actions: ["click", "right-click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover"],
+      actions: ["click", "right-click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover", "tab-open", "tab-close", "eval", "upload"],
       permissions: { browserControl: true },
       notes: "Offline MockDriver (browser). Native Chrome/Edge DevToolsActivePort --autoConnect driver ships in M2."
     };
@@ -271,12 +278,31 @@ export class MockDriver implements OmniDriver {
         { target: "desktop:window/101", surface: "desktop", title: "Notes — Untitled" }
       ];
     }
-    return [
+    const world = this.readWorld();
+    const closed = new Set(world.closedTabs ?? []);
+    const allBase: DriverTargetInfo[] = [
       { target: "browser:chrome", surface: "browser", title: "Mock Shop — Checkout", url: "https://mock.shop/checkout", active: true },
       { target: "browser:chrome:1", surface: "browser", title: "Mock Shop — Checkout", url: "https://mock.shop/checkout", active: true },
       { target: "browser:chrome:2", surface: "browser", title: "Mock Shop — Checkout", url: "https://mock.shop/checkout" },
       { target: "browser:edge", surface: "browser", title: "Mock Shop — Checkout", url: "https://mock.shop/checkout" }
     ];
+    const base = allBase.filter((info) => !closed.has(info.target));
+    const known = new Set(base.map((info) => info.target));
+    const extras: DriverTargetInfo[] = Object.keys(world.browserPages)
+      .filter((key) => !known.has(key) && !closed.has(key))
+      .sort()
+      .map((key) => {
+        const page = world.browserPages[key] as BrowserPageState;
+        const info: DriverTargetInfo = {
+          target: key,
+          surface: "browser",
+          title: page.title,
+          url: page.url,
+          meta: { upstream: "mock" }
+        };
+        return info;
+      });
+    return [...base, ...extras];
   }
 
   private readWorld(): MockWorldData {
@@ -664,6 +690,18 @@ export class MockDriver implements OmniDriver {
       case "hover":
         result = this.focusOrHover(world, target, page, req, kind);
         break;
+      case "tab-open":
+        result = this.tabOpen(world, target, req);
+        break;
+      case "tab-close":
+        result = this.tabClose(world, target);
+        break;
+      case "eval":
+        result = this.evalExpression(page, req);
+        break;
+      case "upload":
+        result = this.upload(world, target, page, req);
+        break;
       default:
         throw new OmniError("invalid_argument", `Unsupported action kind "${kind}"`);
     }
@@ -671,6 +709,170 @@ export class MockDriver implements OmniDriver {
     return {
       ...result,
       delivery: req.foreground === true ? "foreground" : "background"
+    };
+  }
+
+  private requireBrowserTarget(target: ParsedTarget, kind: string): BrowserTarget {
+    if (target.surface !== "browser") {
+      throw new OmniError("invalid_argument", `"${kind}" is only supported for browser targets`);
+    }
+    return target;
+  }
+
+  private tabOpen(world: MockWorldData, target: ParsedTarget, req: ActRequest): ActResult {
+    const browserTarget = this.requireBrowserTarget(target, "tab-open");
+    const browser = browserTarget.browser;
+    const closed = new Set(world.closedTabs ?? []);
+    const used = new Set<string>();
+    for (const key of Object.keys(world.browserPages)) {
+      const match = /^browser:([^:]+):(.+)$/.exec(key);
+      if (match !== null && match[1] === browser) used.add(match[2] as string);
+    }
+    for (const info of this.targets()) {
+      const match = /^browser:([^:]+):(.+)$/.exec(info.target);
+      if (match !== null && match[1] === browser) used.add(match[2] as string);
+    }
+    let next = 1;
+    while (used.has(String(next)) || closed.has(`browser:${browser}:${next}`)) next += 1;
+    const tabId = String(next);
+    const canonical = `browser:${browser}:${tabId}`;
+    const requestUrl = typeof req.url === "string" && req.url.trim() !== "" ? req.url.trim() : undefined;
+    const url = requestUrl ?? "about:blank";
+    const lower = url.toLowerCase();
+    const isChallenge = lower.includes("captcha") || lower.includes("challenge") || lower.includes("verify");
+    const title = requestUrl === undefined
+      ? "New Tab"
+      : isChallenge
+        ? "Verification required"
+        : titleForUrl(url);
+    world.browserPages[canonical] = {
+      kind: "browser",
+      target: canonical,
+      title,
+      url,
+      searchValue: "",
+      emailValue: "",
+      overlayVisible: !isChallenge && requestUrl !== undefined,
+      results: [],
+      loadedMore: false,
+      statusText: "",
+      challenge: isChallenge
+    };
+    if (world.closedTabs !== undefined) {
+      world.closedTabs = world.closedTabs.filter((item) => item !== canonical);
+    }
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: `Opened new tab ${canonical}.`,
+      data: { upstream: "mock", tool: "tab-open", tabId, target: canonical, url }
+    };
+  }
+
+  private tabClose(world: MockWorldData, target: ParsedTarget): ActResult {
+    const browserTarget = this.requireBrowserTarget(target, "tab-close");
+    const tabId = browserTarget.tabId;
+    if (tabId === undefined || tabId.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:1', {
+        hint: "Pass the tab id returned by tab-open or listed by targets."
+      });
+    }
+    const canonical = formatTarget(browserTarget);
+    const closed = new Set(world.closedTabs ?? []);
+    closed.add(canonical);
+    world.closedTabs = [...closed].sort();
+    delete world.browserPages[canonical];
+    delete world.lastSnapshots[canonical];
+    return {
+      kind: "tab-close",
+      sideEffectDelivered: "yes",
+      message: `Closed tab ${canonical}.`,
+      data: { upstream: "mock", tool: "tab-close", closed: true, tabId, target: canonical }
+    };
+  }
+
+  private evalExpression(page: MockPageState, req: ActRequest): ActResult {
+    if (page.kind !== "browser") {
+      throw new OmniError("invalid_argument", 'act "eval" is only supported for browser targets');
+    }
+    const expression = req.expression ?? req.text;
+    if (typeof expression !== "string" || expression.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+        hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
+      });
+    }
+    if (page.challenge) throw this.challengeError();
+    const documentStub: Record<string, unknown> = {
+      title: page.title,
+      URL: page.url,
+      location: { href: page.url },
+      body: { innerText: page.statusText },
+      querySelectorAll: () => [] as unknown[],
+      querySelector: () => null
+    };
+    const windowStub: Record<string, unknown> = { location: { href: page.url }, document: documentStub };
+    let value: unknown;
+    try {
+      const fn = new Function("document", "window", `"use strict"; return (${expression});`) as (
+        document: Record<string, unknown>,
+        window: Record<string, unknown>
+      ) => unknown;
+      value = fn(documentStub, windowStub);
+    } catch (error) {
+      throw new OmniError(
+        "invalid_argument",
+        `Mock eval could not evaluate expression: ${error instanceof Error ? error.message : String(error)}`,
+        { hint: 'Use a JavaScript expression such as "document.title" or "1 + 1".' }
+      );
+    }
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: "Evaluated JavaScript expression.",
+      data: { upstream: "mock", tool: "eval", value: value === undefined ? null : value }
+    };
+  }
+
+  private upload(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
+    if (page.kind !== "browser") {
+      throw new OmniError("invalid_argument", 'act "upload" is only supported for browser targets');
+    }
+    if (!Array.isArray(req.paths) || req.paths.length === 0) {
+      throw new OmniError("invalid_argument", 'act "upload" requires non-empty "paths"', {
+        hint: "Pass one or more file paths (CLI: repeatable --file <path>)."
+      });
+    }
+    const paths: string[] = [];
+    for (const item of req.paths) {
+      if (typeof item !== "string" || item.trim() === "") {
+        throw new OmniError("invalid_argument", 'act "upload" requires non-empty string "paths"');
+      }
+      paths.push(item);
+    }
+    const hasRef = req.ref !== undefined && req.ref.trim() !== "";
+    const hasSelector = req.selector !== undefined && req.selector.trim() !== "";
+    if (!hasRef && !hasSelector) {
+      throw new OmniError("invalid_argument", 'act "upload" requires either --ref or --selector', {
+        hint: "Point at a file input with --ref @eN from snapshot or a CSS --selector."
+      });
+    }
+    let resolvedRef: string | undefined;
+    if (hasRef) {
+      resolvedRef = this.resolveChecked(world, target, page, req).ref;
+    } else if (page.challenge) {
+      throw this.challengeError();
+    }
+    return {
+      kind: req.kind,
+      ...(resolvedRef !== undefined ? { ref: resolvedRef } : {}),
+      sideEffectDelivered: "yes",
+      message: `Uploaded ${paths.length} file${paths.length === 1 ? "" : "s"}.`,
+      data: {
+        upstream: "mock",
+        tool: "upload",
+        paths,
+        ...(hasSelector ? { selector: req.selector } : {})
+      }
     };
   }
 
@@ -1091,7 +1293,8 @@ export function createMockRouter(options: CreateMockRouterOptions = {}): OmniRou
   const router = new OmniRouter({
     leaseManager: options.leaseManager,
     now: options.now,
-    snapshotCacheStore: options.snapshotCacheStore
+    snapshotCacheStore: options.snapshotCacheStore,
+    ...(options.security !== undefined ? { security: options.security } : {})
   });
   const store = options.store ?? new MemoryMockStateStore();
   router.registerDriver(new MockDriver({

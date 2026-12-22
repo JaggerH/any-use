@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
-  OMNI_ERROR_CODES, OmniError,
+  OMNI_ERROR_CODES, OmniError, resolveBundledNodeBin,
   type A11yNode, type A11yRect, type ActRequest, type ActResult, type DesktopTarget,
   type DriverCapabilities, type DriverTargetInfo, type OmniErrorCode, type OmniErrorOptions,
   type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered,
@@ -56,8 +57,8 @@ export const UNSUPPORTED_ENGINE_HINT =
   "Install an official desktop engine (e.g. agent-desktop, open-computer-use, or orca computer).";
 /** One-click install guidance surfaced by capabilities() when no upstream engine is installed. */
 export const DESKTOP_INSTALL_HINTS: readonly string[] = [
-  "Vercel agent-desktop: install so `agent-desktop --version` succeeds (e.g. `npm install -g agent-desktop`).",
-  "Orca computer-use: install Orca so `orca computer --help` succeeds.",
+  "Vercel agent-desktop is bundled inside omni-use; no separate global install is required (optional PATH override/fallback: `npm install -g agent-desktop`).",
+  "Orca computer-use: install Orca so `orca computer --help` succeeds (used when the bundled engine is unavailable).",
   "open-computer-use: install with `npm i -g open-computer-use` so `open-computer-use --version` (or `ocu --version`) succeeds, then serve stdio MCP via `open-computer-use mcp` / `ocu mcp`."
 ];
 export const EXTERNAL_CLI_ACTIONS = ["click", "right-click", "type", "fill", "press", "key", "scroll", "focus", "open"] as const;
@@ -1365,6 +1366,7 @@ export interface AgentDesktopCliBackendOptions {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   command?: string;
+  prefixArgs?: string[];
   /** Injectable reader for upstream screenshot paths (default node:fs/promises readFile). */
   readFile?: ScreenshotFileReader;
 }
@@ -1746,6 +1748,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   readonly platform: DesktopPlatform;
   private readonly exec: ExecCommandFn;
   private readonly command: string;
+  private readonly prefixArgs: string[];
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
   private readonly readScreenshotFile: ScreenshotFileReader;
@@ -1755,6 +1758,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     this.platform = normalizeDesktopPlatform(options.platform ?? process.platform);
     this.exec = options.exec ?? defaultExecCommand;
     this.command = options.command ?? "agent-desktop";
+    this.prefixArgs = options.prefixArgs ?? [];
     this.baseEnv = options.env ?? {};
     this.timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.readScreenshotFile = options.readFile ?? defaultScreenshotFileReader;
@@ -1780,7 +1784,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
       execOptions.env = { ...this.baseEnv, ...(options.env ?? {}) };
     }
     if (options.input !== undefined) execOptions.input = options.input;
-    return safeExec(this.exec, this.command, args, execOptions);
+    return safeExec(this.exec, this.command, [...this.prefixArgs, ...args], execOptions);
   }
 
   async permissions(): Promise<DesktopPermissions> {
@@ -3164,6 +3168,34 @@ export interface DesktopBackendDetectOptions {
   winForegroundSettleMs?: number;
 }
 
+export interface ResolvedAgentDesktopBin {
+  command: string;
+  prefixArgs: string[];
+  bundled: boolean;
+}
+const AGENT_DESKTOP_BIN_ENV = "OMNI_USE_AGENT_DESKTOP_BIN";
+/** Resolve the bundled `agent-desktop` entrypoint (or explicit env override). */
+export function resolveAgentDesktopBin(
+  options: Pick<DesktopBackendDetectOptions, "env" | "exec"> = {}
+): ResolvedAgentDesktopBin | undefined {
+  const raw = options.env?.[AGENT_DESKTOP_BIN_ENV] ?? process.env[AGENT_DESKTOP_BIN_ENV];
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const bin = raw.trim();
+    if (/\.(?:[cm]?js)$/i.test(bin)) {
+      const abs = isAbsolute(bin) ? bin : resolve(bin);
+      return { command: process.execPath, prefixArgs: [abs], bundled: false };
+    }
+    return { command: bin, prefixArgs: [], bundled: false };
+  }
+  if (options.exec === undefined) {
+    const bundled = resolveBundledNodeBin("agent-desktop", "bin/agent-desktop", import.meta.url);
+    if (bundled !== undefined) {
+      return { command: bundled.command, prefixArgs: bundled.prefixArgs, bundled: true };
+    }
+  }
+  return undefined;
+}
+
 interface CliProbe { kind: DesktopBackendKind; command: string; args: string[]; }
 export const OFFICIAL_DESKTOP_PROBES: readonly CliProbe[] = [
   { kind: "agent-desktop", command: "agent-desktop", args: ["--version"] },
@@ -3188,6 +3220,13 @@ export async function detectDesktopBackend(options: DesktopBackendDetectOptions 
     ...(options.env !== undefined ? { env: options.env } : {}),
     timeoutMs: options.timeoutMs ?? 5_000
   };
+  const bundled = resolveAgentDesktopBin(options);
+  if (bundled !== undefined) {
+    const probe = await safeExec(exec, bundled.command, [...bundled.prefixArgs, "--version"], probeOptions);
+    if (probe.exitCode === 0) {
+      return new AgentDesktopCliBackend({ ...shared, command: bundled.command, prefixArgs: bundled.prefixArgs });
+    }
+  }
   for (const probe of OFFICIAL_DESKTOP_PROBES) {
     if ((await safeExec(exec, probe.command, probe.args, probeOptions)).exitCode === 0) {
       if (probe.kind === "agent-desktop") {

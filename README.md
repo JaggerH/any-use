@@ -46,17 +46,19 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 ## Thin Official Upstream Wrappers
 
-**Philosophy: wrap official/mainstream upstream engines, never hand-roll a partial engine.**
+**Philosophy: wrap and bundle official/mainstream upstream engines, never hand-roll a partial engine.**
 
-| Surface | Official/mainstream upstream(s) | omni-use driver | Preinstall / enable |
+**Official upstream engines are bundled inside `omni-use`** — install ONLY `omni-use`; no separate global `agent-browser`, `agent-desktop`, `chrome-devtools-mcp` or `mobile-mcp` install is required. Each driver resolves its bundled JS entrypoint from `node_modules` via `createRequire` and launches it with `process.execPath` (`node <entry> ...`), which works identically on Windows, Linux and macOS without PATH shims or `npx -y` cold starts. Explicit `options.bin` / `command` / env overrides and system PATH / `npx` remain as fallbacks.
+
+| Surface | Bundled official upstream(s) | omni-use driver | Enable / optional fallback |
 | --- | --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`) · Google `chrome-devtools-mcp` (`npx -y chrome-devtools-mcp@latest --autoConnect`) | `@omni-use/driver-browser` | `npm i -g agent-browser`, then enable `chrome://inspect/#remote-debugging` (or pass `--cdp-url` / `--cdp <url>`) |
-| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | `@omni-use/driver-desktop` | Install one: `npm i -g agent-desktop`, `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`), or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
-| Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | `npx -y @mobilenext/mobile-mcp@latest`; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
-| iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | `npx -y @mobilenext/mobile-mcp@latest`; install Xcode and boot an iOS Simulator or connect a paired device |
+| Browser | Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`) · Google `chrome-devtools-mcp` (`--autoConnect`) | `@omni-use/driver-browser` | Enable remote debugging in Chrome/Edge at `chrome://inspect/#remote-debugging` (or pass `--cdp-url` / `--cdp <url>`); no global install needed (optional fallback: `npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`) |
+| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | `@omni-use/driver-desktop` | Bundled `agent-desktop` is used automatically; grant Accessibility + Screen Recording. Optional alternates: `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`) or Orca with `orca computer --help` |
+| Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | Bundled; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
+| iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | Bundled; install Xcode and boot an iOS Simulator or connect a paired device |
 
 - Drivers are thin adapters: they invoke the official CLI/MCP tools, then normalize targets, accessibility trees (`@eN` + `treeDiff` via core `buildSnapshot`), actions, waits, screenshots and errors.
-- `capabilities()` reports `installed: true/false` with upstream install commands; for Chrome/Edge enable remote debugging at `chrome://inspect/#remote-debugging` or pass a CDP URL.
+- `capabilities()` reports `installed: true/false`, the resolved upstream and bundled/PATH state; for Chrome/Edge enable remote debugging at `chrome://inspect/#remote-debugging` or pass a CDP URL.
 - Missing upstreams fail clearly with `unsupported_capability` and copy-paste setup guidance instead of silently degrading to a toy engine.
 - All tests are offline: injectable `ExecCommandFn` / `McpToolCaller`, fake local subprocesses and MCP `InMemoryTransport` — no real browser, phone or network required.
 
@@ -96,19 +98,21 @@ node packages/cli/dist/bin.js wait browser:chrome:1 --text "Order placed" --time
 ```bash
 omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json] [--mock]
 omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--full-tree] [--json] [--mock]
-omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--amount 300] [--foreground] [--json] [--mock]
+omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--amount 300] [--expression <js>] [--file <path>]... [--selector <css>] [--foreground] [--json] [--mock]
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button"] [--timeout <ms>] [--json] [--mock]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
 omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
 omni-use doctor [--json]
-omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
+omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--mock]
 omni-use skills print
 omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
-omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
+omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--mock]
 ```
 
 - `--json` prints one `OmniEnvelope` to stdout; exit code `0` for `ok: true`, `1` for errors.
-- Action kinds: `click`, `right-click`, `type` (append), `fill` (replace), `press`/`key`, `scroll`, `navigate`/`goto`/`open`, `focus`, `hover`.
+- `targets` without `--surface` tolerates partial failures: ready surfaces are returned and failing ones appear under `data.unavailable` (explicit `--surface <name>` still fails clearly).
+- Relay/MCP are default-safe: `eval` is denied unless started with `--allow-eval` or `OMNI_USE_ALLOW_EVAL=1`; `upload` is denied unless `--upload-dir <dir>` (repeatable) or `OMNI_USE_UPLOAD_DIRS` (`:`/`;`-separated) is configured. Paths are canonicalized (symlinks/`..`) and must stay inside allowed directories. CLI `act` accepts the same `--allow-eval` / `--upload-dir` flags.
+- Action kinds: `click`, `right-click`, `type` (append), `fill` (replace), `press`/`key`, `scroll`, `navigate`/`goto`/`open`, `focus`, `hover`, `tab-open` (`--url`), `tab-close`, `eval` (`--expression <js>`), `upload` (`--ref`/`--selector` + repeatable `--file <path>`).
 - Add `--session <id>` to target commands when a lease is held by your session.
 - Target commands accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp` for the browser driver.
 - Remote targets `remote:<host>/<innerTarget>` are routed with repeatable `--relay <host>=<url>[,token=<secret>]` or `OMNI_USE_RELAYS` (JSON host map, e.g. `{"cortana":{"url":"http://cortana:8766","token":"..."}}`).

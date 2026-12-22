@@ -1,16 +1,17 @@
 import { readFileSync } from "node:fs";
 import { buildSnapshot, OmniError, type ActRequest, type ActResult, type A11yNode, type BrowserTarget, type DriverTargetInfo, type ScreenshotRequest, type ScreenshotResult, type SnapshotBuildResult, type SnapshotRequestOptions, type WaitRequest, type WaitResult } from "@omni-use/core";
 import { assertNoChallenge, findField, imageDimensions, isRecord, mapUpstreamError, mimeForFormat, nodesFromAny, normalizeFormat, num, stripDataUrl, str, waitConditions, waitForSnapshot, type ExecCommandFn, type WaitClock } from "./common.js";
-export interface AgentBrowserOptions { exec: ExecCommandFn; bin: string; browser: "chrome" | "edge"; cdpUrl?: string; autoConnect: boolean; session: string; timeoutMs: number }
+export interface AgentBrowserOptions { exec: ExecCommandFn; bin: string; prefixArgs?: string[]; browser: "chrome" | "edge"; cdpUrl?: string; autoConnect: boolean; session: string; timeoutMs: number }
 /** Thin wrapper around the official Vercel `agent-browser` CLI (`--json` mode). */
 export class AgentBrowserUpstream {
   private readonly selectedTabs = new Set<string>(); constructor(private readonly opts: AgentBrowserOptions) {}
-  async available(): Promise<boolean> { return (await this.opts.exec(this.opts.bin, ["--version"], { timeoutMs: 5000 })).exitCode === 0; }
+  private prefixArgs(): string[] { return this.opts.prefixArgs ?? []; }
+  async available(): Promise<boolean> { return (await this.opts.exec(this.opts.bin, [...this.prefixArgs(), "--version"], { timeoutMs: 5000 })).exitCode === 0; }
   private commandArgs(args: string[]): string[] {
     const connection = this.opts.cdpUrl !== undefined ? ["--cdp", this.opts.cdpUrl] : this.opts.autoConnect ? ["--auto-connect"] : []; return ["--json", ...connection, "--session", this.opts.session, ...args];
   }
   private async invoke(args: string[], timeoutMs?: number): Promise<Record<string, unknown>> {
-    const result = await this.opts.exec(this.opts.bin, this.commandArgs(args), { timeoutMs: timeoutMs ?? this.opts.timeoutMs }); const stdout = result.stdout.trim(); let parsed: unknown;
+    const result = await this.opts.exec(this.opts.bin, [...this.prefixArgs(), ...this.commandArgs(args)], { timeoutMs: timeoutMs ?? this.opts.timeoutMs }); const stdout = result.stdout.trim(); let parsed: unknown;
     try { parsed = stdout !== "" ? (JSON.parse(stdout) as unknown) : {}; } catch { parsed = { text: stdout }; }
     if (result.exitCode !== 0) throw mapUpstreamError(findField(parsed, ["error", "message"]) ?? (result.stderr.trim() || `agent-browser exited with code ${result.exitCode}`)); const env = isRecord(parsed) ? parsed : { data: parsed };
     if (env.error !== undefined && env.error !== null && env.error !== false) throw mapUpstreamError(env.error);
@@ -33,6 +34,115 @@ export class AgentBrowserUpstream {
     const env = await this.call(["snapshot", "-i"], target); const raw = findField(env, ["nodes", "snapshot", "tree", "elements", "text", "content"]);
     assertNoChallenge(findField(env, ["title"]), findField(env, ["url"]), typeof raw === "string" ? raw : undefined); const nodes = nodesFromAny(raw); return { result: buildSnapshot(nodes, opts), nodes };
   }
+  private explicitPageMeta(env: Record<string, unknown>): void {
+    const data = isRecord(env.data) ? env.data : undefined;
+    assertNoChallenge(env.title, env.url, data?.title, data?.url);
+  }
+  private tabIdFrom(payload: Record<string, unknown>, env: Record<string, unknown>): string | undefined {
+    const nested = isRecord(payload.tab) ? payload.tab : payload;
+    return str(nested.tabId) ?? str(nested.id) ?? str(nested.targetId) ?? str(findField(env, ["tabId"]));
+  }
+  /** Open a new tab (and optionally load a URL) without selecting the old target tab. */
+  private async openTab(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
+    const url = typeof req.url === "string" && req.url.trim() !== "" ? req.url.trim() : undefined;
+    const env = await this.invoke(url !== undefined ? ["tab", "new", url] : ["tab", "new"]);
+    const payload = isRecord(env.data) ? env.data : env;
+    let tabId = this.tabIdFrom(payload, env);
+    let resolvedUrl = str(payload.url) ?? url ?? "about:blank";
+    if (tabId === undefined) {
+      const listEnv = await this.invoke(["tab", "list"]);
+      const raw = findField(listEnv, ["tabs", "pages"]) ?? listEnv.data ?? listEnv;
+      const tabs = (Array.isArray(raw) ? raw : []).filter(isRecord);
+      const matched = [...tabs].reverse().find((tab) => url === undefined || str(tab.url) === url);
+      const chosen = matched ?? tabs[tabs.length - 1];
+      if (chosen !== undefined) {
+        tabId = str(chosen.id) ?? str(chosen.tabId) ?? str(chosen.targetId) ?? str(chosen.pageId);
+        resolvedUrl = str(chosen.url) ?? resolvedUrl;
+      }
+    }
+    if (tabId === undefined) {
+      throw new OmniError("internal_error", "agent-browser tab new returned no tab id.");
+    }
+    this.explicitPageMeta(env);
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: `agent-browser opened tab ${tabId}`,
+      data: { upstream: "agent-browser", tool: "tab", tabId, target: `browser:${this.opts.browser}:${tabId}`, url: resolvedUrl }
+    };
+  }
+  private async closeTab(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
+    const tabId = target.tabId;
+    if (tabId === undefined || tabId.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:t2', {
+        hint: "Pass the tab id returned by tab-open or listed by targets."
+      });
+    }
+    const env = await this.invoke(["tab", "close", tabId]);
+    this.selectedTabs.delete(tabId);
+    this.explicitPageMeta(env);
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: `agent-browser closed tab ${tabId}`,
+      data: { upstream: "agent-browser", tool: "tab", closed: true, tabId }
+    };
+  }
+  private async evalScript(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
+    const expression = req.expression ?? req.text;
+    if (typeof expression !== "string" || expression.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+        hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
+      });
+    }
+    // execFile passes argv directly (no shell), so the expression reaches the CLI verbatim.
+    const env = await this.call(["eval", expression], target);
+    const payload = isRecord(env.data) ? env.data : env;
+    this.explicitPageMeta(env);
+    let value: unknown;
+    if (Object.prototype.hasOwnProperty.call(payload, "unserializable") && payload.unserializable !== undefined) {
+      value = payload.unserializable;
+    } else if (Object.prototype.hasOwnProperty.call(payload, "result")) {
+      value = payload.result;
+    } else if (Object.prototype.hasOwnProperty.call(payload, "value")) {
+      value = payload.value;
+    }
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: "agent-browser eval completed",
+      data: { upstream: "agent-browser", tool: "eval", value: value ?? null }
+    };
+  }
+  private async uploadFiles(target: BrowserTarget, req: ActRequest, upstreamRef: string | undefined): Promise<ActResult> {
+    if (!Array.isArray(req.paths) || req.paths.length === 0) {
+      throw new OmniError("invalid_argument", 'act "upload" requires non-empty "paths"', {
+        hint: "Pass one or more file paths (CLI: repeatable --file <path>)."
+      });
+    }
+    const paths: string[] = [];
+    for (const item of req.paths) {
+      if (typeof item !== "string" || item.trim() === "") {
+        throw new OmniError("invalid_argument", 'act "upload" requires non-empty string "paths"');
+      }
+      paths.push(item);
+    }
+    const uploadTarget = upstreamRef ?? req.selector;
+    if (uploadTarget === undefined || uploadTarget.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "upload" requires --ref or --selector', {
+        hint: "Pass the @eN ref of a file input or a CSS selector."
+      });
+    }
+    const env = await this.call(["upload", uploadTarget, ...paths], target);
+    this.explicitPageMeta(env);
+    return {
+      kind: req.kind,
+      ...(req.ref !== undefined ? { ref: req.ref } : {}),
+      sideEffectDelivered: "yes",
+      message: "agent-browser upload completed",
+      data: { upstream: "agent-browser", tool: "upload", paths }
+    };
+  }
   async act(target: BrowserTarget, req: ActRequest, upstreamRef: string | undefined): Promise<ActResult> {
     const ref = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined); const requireRef = (): string => {
       if (ref === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot.`, { hint: "Run snapshot first and pass one of its @eN refs." }); return ref;
@@ -50,7 +160,11 @@ export class AgentBrowserUpstream {
       }
       case "focus": args = ["focus", requireRef()]; break;
       case "hover": args = ["hover", requireRef()]; break;
-      default: throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to agent-browser.`, { hint: "Use click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus or hover." });
+      case "tab-open": return this.openTab(target, req);
+      case "tab-close": return this.closeTab(target, req);
+      case "eval": return this.evalScript(target, req);
+      case "upload": return this.uploadFiles(target, req, upstreamRef);
+      default: throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to agent-browser.`, { hint: "Use click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval or upload." });
     }
     const env = await this.call(args, target); assertNoChallenge(findField(env, ["title"]), findField(env, ["url"]));
     return { kind: req.kind, sideEffectDelivered: "yes", message: `agent-browser ${args[0]} completed`, data: { upstream: "agent-browser", tool: args[0] }, ...(req.ref !== undefined ? { ref: req.ref } : {}) };

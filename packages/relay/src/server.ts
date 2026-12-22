@@ -4,8 +4,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname as osHostname } from "node:os";
 import {
   OmniError,
+  assertActSecurity,
+  resolveServerActSecurity,
   toErrorEnvelope,
   type ActRequest,
+  type ActSecurityPolicy,
   type OmniEnvelope,
   type ScreenshotRequest,
   type SessionRequest,
@@ -54,6 +57,8 @@ export interface RelayServerOptions {
   version?: string;
   maxBodyBytes?: number;
   env?: NodeJS.ProcessEnv;
+  /** Default-safe policy for `eval`/`upload` (denies both unless explicitly enabled). */
+  security?: ActSecurityPolicy;
 }
 
 export interface RelayServerInfo {
@@ -281,6 +286,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   const hostName = options.hostName ?? osHostname();
   const version = options.version ?? RELAY_SERVER_VERSION;
   const maxBodyBytes = options.maxBodyBytes ?? RELAY_MAX_BODY_BYTES;
+  const actSecurity = resolveServerActSecurity(options.security);
   const info: RelayServerInfo = {
     host: bindHost,
     port: options.port ?? RELAY_DEFAULT_PORT,
@@ -379,6 +385,12 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
         case "/v1/act": {
           const target = targetFromBody(body, nested);
           const actReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
+          try {
+            assertActSecurity(actSecurity, actReq);
+          } catch (error) {
+            sendJson(res, 200, envelopeError(error, target));
+            return;
+          }
           sendJson(res, 200, await router.act(target, actReq));
           return;
         }

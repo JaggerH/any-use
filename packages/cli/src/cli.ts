@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import os from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   FileLeaseStore,
   FileMockStateStore,
@@ -11,6 +11,7 @@ import {
   createMockRouter,
   errorEnvelope,
   toErrorEnvelope,
+  type ActSecurityPolicy,
   type OmniEnvelope,
   type OmniFailureEnvelope,
   type SessionData,
@@ -253,6 +254,40 @@ function snapshotCachePath(io: CliIO): string {
 export interface CliRouterOptions {
   cdpUrl?: string;
   relayFlags?: string[];
+  security?: ActSecurityPolicy;
+}
+
+function envEvalAllowed(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const value = raw.trim().toLowerCase();
+  return value === "1" || value === "true";
+}
+
+/** Build an ActSecurityPolicy from CLI flags/env; servers default to deny-all. */
+function resolveCliActSecurity(
+  io: CliIO,
+  flags: { allowEval: boolean; uploadDirs: string[] },
+  defaultSafe: boolean
+): ActSecurityPolicy | undefined {
+  const envAllow = envEvalAllowed(io.env.OMNI_USE_ALLOW_EVAL);
+  const allowEval = flags.allowEval ? true : envAllow;
+  const envDirsRaw = io.env.OMNI_USE_UPLOAD_DIRS;
+  const envDirs =
+    envDirsRaw !== undefined
+      ? envDirsRaw
+          .split(delimiter)
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0)
+      : undefined;
+  const uploadDirs = flags.uploadDirs.length > 0 ? flags.uploadDirs : envDirs;
+  if (defaultSafe) {
+    return { allowEval: allowEval ?? false, uploadDirs: uploadDirs ?? [] };
+  }
+  if (allowEval === undefined && uploadDirs === undefined) return undefined;
+  return {
+    ...(allowEval !== undefined ? { allowEval } : {}),
+    ...(uploadDirs !== undefined ? { uploadDirs } : {})
+  };
 }
 
 function createBaseRouter(io: CliIO): OmniRouter {
@@ -268,10 +303,15 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
     return createMockRouter({
       leaseManager,
       store: new FileMockStateStore(mockStatePath(io)),
-      snapshotCacheStore
+      snapshotCacheStore,
+      ...(options.security !== undefined ? { security: options.security } : {})
     });
   }
-  const router = new OmniRouter({ leaseManager, snapshotCacheStore });
+  const router = new OmniRouter({
+    leaseManager,
+    snapshotCacheStore,
+    ...(options.security !== undefined ? { security: options.security } : {})
+  });
   registerDefaultDrivers(router, io, {
     ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}),
     ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {})
@@ -284,7 +324,8 @@ function routerFromParsed(
   io: CliIO,
   parsed: ParsedArgs,
   json: boolean,
-  target?: string
+  target?: string,
+  security?: ActSecurityPolicy
 ): OmniRouter | number {
   const mock = getBool(parsed, "mock");
   const cdpUrl = getString(parsed, "cdp-url");
@@ -292,7 +333,8 @@ function routerFromParsed(
   try {
     return createRouter(io, mock, {
       ...(cdpUrl !== undefined ? { cdpUrl } : {}),
-      ...(relayFlags.length > 0 ? { relayFlags } : {})
+      ...(relayFlags.length > 0 ? { relayFlags } : {}),
+      ...(security !== undefined ? { security } : {})
     });
   } catch (error) {
     finishError(io, toErrorEnvelope(error, target), json);
@@ -314,8 +356,10 @@ Commands:
       Print the accessibility tree with @eN refs; --root limits to one subtree; incremental treeDiff on repeat calls.
 
   act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--url <url>] [--key <key>]
-      [--direction up|down|left|right] [--amount <px>] [--foreground] [--json] [--mock]
-      Atomic action: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover.
+      [--direction up|down|left|right] [--amount <px>] [--expression <js>] [--file <path>]...
+      [--selector <css>] [--allow-eval] [--upload-dir <dir>]... [--foreground] [--json] [--mock]
+      Atomic action: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover,
+      tab-open, tab-close, eval, upload.
 
   wait <target> [--text <text>] [--gone <text>] [--enabled @e1|<text>] [--timeout <ms>] [--json] [--mock]
       Declaratively wait for a condition. Never use sleep loops.
@@ -330,7 +374,7 @@ Commands:
   doctor [--json]
       Diagnose Node version, all 4 official upstream drivers, and configured relays.
 
-  relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
+  relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--mock]
       Start the cross-machine HTTP relay exposing local drivers (GET /health, POST /v1/*).
 
   skills print
@@ -339,7 +383,7 @@ Commands:
   skills install [--agent claude|codex|orca|generic] [--dir <path>] [--json]
       Install SKILL.md into the agent's skills directory (or an explicit directory).
 
-  mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
+  mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--mock]
       Start the strict 6-tool MCP server: omni_targets, omni_snapshot, omni_act,
       omni_wait, omni_screenshot, omni_session.
       HTTP endpoint: http://127.0.0.1:8765/mcp
@@ -361,6 +405,8 @@ Common options:
 Environment:
   OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp
   OMNI_USE_CDP_URL=http://127.0.0.1:9222
+  OMNI_USE_ALLOW_EVAL=1                  Allow eval on relay/mcp (denied by default)
+  OMNI_USE_UPLOAD_DIRS=/a:/b             Allowed upload dirs on relay/mcp (empty = denied)
   OMNI_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
 
 Examples:
@@ -383,9 +429,20 @@ const COMMON_TARGET_SPECS: OptionSpec[] = [
 ];
 
 function renderTargets(io: CliIO, data: TargetsData | undefined): void {
+  const emitUnavailable = (): void => {
+    if (!data?.unavailable) return;
+    for (const [surface, info] of Object.entries(data.unavailable)) {
+      if (!info) continue;
+      emit(
+        io,
+        `Unavailable: ${surface} — ${info.code}: ${info.message}${info.hint !== undefined ? ` (${info.hint})` : ""}`
+      );
+    }
+  };
   const targets = data?.targets ?? [];
   if (targets.length === 0) {
     emit(io, "No targets found. Pass --mock to explore the offline MockDriver, or use a build with native drivers.");
+    emitUnavailable();
     return;
   }
   for (const target of targets) {
@@ -413,6 +470,7 @@ function renderTargets(io: CliIO, data: TargetsData | undefined): void {
       emit(io, parts.join(" | "));
     }
   }
+  emitUnavailable();
 }
 
 function formatLease(lease: SessionLease): string {
@@ -519,6 +577,11 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     { name: "amount", type: "string" },
     { name: "x", type: "string" },
     { name: "y", type: "string" },
+    { name: "expression", type: "string" },
+    { name: "file", type: "string" },
+    { name: "selector", type: "string" },
+    { name: "allow-eval", type: "boolean" },
+    { name: "upload-dir", type: "string" },
     { name: "foreground", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
@@ -554,7 +617,13 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
       return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
-  const router = routerFromParsed(io, parsed, json, target);
+  const files = getStrings(parsed, "file");
+  const security = resolveCliActSecurity(
+    io,
+    { allowEval: getBool(parsed, "allow-eval"), uploadDirs: getStrings(parsed, "upload-dir") },
+    false
+  );
+  const router = routerFromParsed(io, parsed, json, target, security);
   if (typeof router === "number") return router;
   const envelope = await router.act(target, {
     kind,
@@ -566,6 +635,9 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     ...(amount !== undefined ? { amount } : {}),
     ...(x !== undefined ? { x } : {}),
     ...(y !== undefined ? { y } : {}),
+    ...(getString(parsed, "expression") !== undefined ? { expression: getString(parsed, "expression") } : {}),
+    ...(files.length > 0 ? { paths: files } : {}),
+    ...(getString(parsed, "selector") !== undefined ? { selector: getString(parsed, "selector") } : {}),
     ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {}),
     sessionId: getString(parsed, "session")
   });
@@ -767,6 +839,8 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     { name: "transport", type: "string" },
     { name: "host", type: "string" },
     { name: "port", type: "string" },
+    { name: "allow-eval", type: "boolean" },
+    { name: "upload-dir", type: "string" },
     { name: "mock", type: "boolean" },
     { name: "cdp-url", type: "string" },
     { name: "relay", type: "string" }
@@ -790,10 +864,15 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     }
   }
   const host = getString(parsed, "host") ?? "127.0.0.1";
-  const router = routerFromParsed(io, parsed, false);
+  const security = resolveCliActSecurity(
+    io,
+    { allowEval: getBool(parsed, "allow-eval"), uploadDirs: getStrings(parsed, "upload-dir") },
+    true
+  ) as ActSecurityPolicy;
+  const router = routerFromParsed(io, parsed, false, undefined, security);
   if (typeof router === "number") return router;
   if (transport === "http") {
-    const running = await startHttpServer(router, { host, port });
+    const running = await startHttpServer(router, { host, port, security });
     io.stderr(`omni-use MCP Streamable HTTP server listening on ${running.url}\n`);
     const shutdown = (): void => {
       void running.close().finally(() => {
@@ -804,7 +883,7 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     process.once("SIGTERM", shutdown);
     return 0;
   }
-  await startStdioServer(router);
+  await startStdioServer(router, { security });
   return 0;
 }
 
@@ -893,6 +972,8 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
     { name: "port", type: "string" },
     { name: "token", type: "string" },
     { name: "allow-insecure-localhost", type: "boolean" },
+    { name: "allow-eval", type: "boolean" },
+    { name: "upload-dir", type: "string" },
     { name: "mock", type: "boolean" },
     { name: "cdp-url", type: "string" },
     { name: "relay", type: "string" }
@@ -914,7 +995,12 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   const host = getString(parsed, "host") ?? RELAY_DEFAULT_HOST;
   const token = getString(parsed, "token");
   const allowInsecureLocalhost = getBool(parsed, "allow-insecure-localhost");
-  const router = routerFromParsed(io, parsed, false);
+  const security = resolveCliActSecurity(
+    io,
+    { allowEval: getBool(parsed, "allow-eval"), uploadDirs: getStrings(parsed, "upload-dir") },
+    true
+  ) as ActSecurityPolicy;
+  const router = routerFromParsed(io, parsed, false, undefined, security);
   if (typeof router === "number") return router;
   let running: RunningRelayServer;
   try {
@@ -923,6 +1009,7 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
       port,
       allowInsecureLocalhost,
       env: io.env,
+      security,
       ...(token !== undefined && token !== "" ? { token } : {})
     });
   } catch (error) {

@@ -3,6 +3,9 @@ import { dirname } from "node:path";
 import type { SnapshotView, OmniEnvelope } from "./envelope.js";
 import { toErrorEnvelope } from "./errors.js";
 import { OmniError } from "./errors.js";
+import type { OmniErrorCode } from "./errors.js";
+import { assertActSecurity, type ActSecurityPolicy } from "./security.js";
+import { ACT_KINDS } from "./driver.js";
 import type {
   ActRequest,
   ActResult,
@@ -23,9 +26,17 @@ export interface TargetInfo extends DriverTargetInfo {
   capabilities?: DriverCapabilities;
 }
 
+export interface TargetsUnavailableInfo {
+  code: OmniErrorCode;
+  message: string;
+  hint?: string;
+}
+
 export interface TargetsData {
   targets: TargetInfo[];
   capabilities?: Partial<Record<Surface, DriverCapabilities>>;
+  /** Surfaces that failed during all-surface discovery (partial results remain usable). */
+  unavailable?: Partial<Record<Surface, TargetsUnavailableInfo>>;
 }
 
 export interface TargetsOptions {
@@ -111,6 +122,8 @@ export interface OmniRouterOptions {
   leaseManager?: SessionLeaseManager;
   now?: () => number;
   snapshotCacheStore?: SnapshotCacheStore;
+  /** Optional policy gating high-risk act primitives (`eval`/`upload`). Omit for permissive local use. */
+  security?: ActSecurityPolicy;
 }
 
 function snapshotCacheKey(canonical: string, opts: SnapshotRequestOptions): string {
@@ -131,11 +144,13 @@ function snapshotCacheKey(canonical: string, opts: SnapshotRequestOptions): stri
 export class OmniRouter {
   private readonly drivers = new Map<Surface, OmniDriver>();
   private readonly snapshotCacheStore: SnapshotCacheStore;
+  private readonly security: ActSecurityPolicy | undefined;
   readonly sessions: SessionLeaseManager;
 
   constructor(options: OmniRouterOptions = {}) {
     this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now });
     this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore();
+    this.security = options.security;
   }
 
   registerDriver(driver: OmniDriver): this {
@@ -195,32 +210,52 @@ export class OmniRouter {
           { hint: `Use one of: ${SURFACES.join(", ")}` }
         );
       }
-      const wanted: Surface[] = options.surface !== undefined
-        ? [options.surface]
-        : SURFACES.filter((surface) => this.drivers.has(surface));
+      const allSurfaces = options.surface === undefined;
+      const wanted: Surface[] =
+        options.surface === undefined
+          ? SURFACES.filter((surface) => this.drivers.has(surface))
+          : [options.surface];
       const targets: TargetInfo[] = [];
       const capabilities: Partial<Record<Surface, DriverCapabilities>> = {};
+      const unavailable: Partial<Record<Surface, TargetsUnavailableInfo>> = {};
       for (const surface of wanted) {
-        const driver = this.drivers.get(surface);
-        if (!driver) {
-          throw new OmniError(
-            "unsupported_capability",
-            `No driver is registered for surface "${surface}".`,
-            { hint: "Run with --mock for the offline MockDriver, or omit --surface to list available surfaces." }
-          );
-        }
-        await this.ensureCapability(driver, "targets");
-        const caps = await driver.capabilities();
-        if (options.includeCapabilities) capabilities[surface] = caps;
-        const infos = await driver.targets();
-        for (const info of infos) {
-          const entry: TargetInfo = { ...info, surface: info.surface ?? surface };
-          if (options.includeCapabilities) entry.capabilities = caps;
-          targets.push(entry);
+        const collect = async (): Promise<void> => {
+          const driver = this.drivers.get(surface);
+          if (!driver) {
+            throw new OmniError(
+              "unsupported_capability",
+              `No driver is registered for surface "${surface}".`,
+              { hint: "Run with --mock for the offline MockDriver, or omit --surface to list available surfaces." }
+            );
+          }
+          await this.ensureCapability(driver, "targets");
+          const caps = await driver.capabilities();
+          if (options.includeCapabilities) capabilities[surface] = caps;
+          const infos = await driver.targets();
+          for (const info of infos) {
+            const entry: TargetInfo = { ...info, surface: info.surface ?? surface };
+            if (options.includeCapabilities) entry.capabilities = caps;
+            targets.push(entry);
+          }
+        };
+        if (allSurfaces) {
+          try {
+            await collect();
+          } catch (error) {
+            const payload = toErrorEnvelope(error).error;
+            unavailable[surface] = {
+              code: payload.code,
+              message: payload.message,
+              ...(payload.hint !== undefined ? { hint: payload.hint } : {})
+            };
+          }
+        } else {
+          await collect();
         }
       }
       const data: TargetsData = { targets };
       if (options.includeCapabilities) data.capabilities = capabilities;
+      if (Object.keys(unavailable).length > 0) data.unavailable = unavailable;
       return { ok: true, data };
     } catch (error) {
       return toErrorEnvelope(error);
@@ -276,13 +311,14 @@ export class OmniRouter {
       await this.ensureCapability(driver, "act");
       if (!req || typeof req.kind !== "string" || req.kind.trim() === "") {
         throw new OmniError("invalid_argument", 'act requires a non-empty "kind"', {
-          hint: "Supported kinds: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"
+          hint: `Supported kinds: ${ACT_KINDS.join(", ")}`
         });
       }
       const effectiveReq: ActRequest =
         req.foreground === undefined && lease?.foreground === true
           ? { ...req, foreground: true }
           : req;
+      assertActSecurity(this.security, effectiveReq);
       const result = await driver.act(parsed, effectiveReq);
       return { ok: true, target: canonical, data: result };
     } catch (error) {
