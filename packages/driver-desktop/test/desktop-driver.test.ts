@@ -444,7 +444,8 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     expect(snap.refs["@e1"]).toEqual({
       role: "button",
       name: "Save",
-      key: "@s8f3k2p9:e1"
+      key: "@s8f3k2p9:e1",
+      rect: { x: 10, y: 20, width: 80, height: 30 }
     });
     expect(snap.refs["@e2"]?.key).toBe("@s8f3k2p9:e2");
     expect(snap.refs["@e3"]?.key).toBe("@s8f3k2p9:e3");
@@ -994,7 +995,7 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
     expect(snap.text).toContain('button "Save" [ref=@e1]');
     expect(snap.text).toContain('textfield "Body" value="hello" [ref=@e2]');
     expect(snap.text).toContain('button "Continue" [disabled] [ref=@e3]');
-    expect(snap.refs["@e1"]).toEqual({ role: "button", name: "Save", key: "1" });
+    expect(snap.refs["@e1"]).toEqual({ role: "button", name: "Save", key: "1", rect: { x: 10, y: 20, width: 80, height: 30 } });
     expect(snap.refs["@e2"]?.key).toBe("2");
     expect(calls[0]).toEqual({
       name: "get_app_state",

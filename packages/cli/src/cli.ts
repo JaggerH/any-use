@@ -371,8 +371,8 @@ Commands:
       --host <name> forwards /v1/targets to a configured relay and prefixes URIs with remote:<name>/;
       --host all aggregates local targets plus every configured relay host.
 
-  snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--root @eN] [--full-tree] [--json] [--mock]
-      Print the accessibility tree with @eN refs; --root limits to one subtree; incremental treeDiff on repeat calls.
+  snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json] [--mock]
+      Print the accessibility tree with @eN refs; --root limits to one subtree; --max-depth prunes deep subtrees; incremental treeDiff on repeat calls.
 
   act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--url <url>] [--key <key>]
       [--direction up|down|left|right] [--amount <px>] [--expression <js>] [--file <path>]...
@@ -557,6 +557,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
     { name: "interactive", alias: "i", type: "boolean" },
     { name: "query", type: "string" },
     { name: "max-nodes", type: "string" },
+    { name: "max-depth", type: "string" },
     { name: "root", type: "string" },
     { name: "full-tree", type: "boolean" }
   ];
@@ -576,6 +577,15 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
       return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
+  let maxDepth: number | undefined;
+  const maxDepthRaw = getString(parsed, "max-depth");
+  if (maxDepthRaw !== undefined) {
+    try {
+      maxDepth = parseInteger(maxDepthRaw, "--max-depth");
+    } catch (error) {
+      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+    }
+  }
   const router = routerFromParsed(io, parsed, json, target);
   if (typeof router === "number") return router;
   try {
@@ -585,6 +595,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
       interactive: getBool(parsed, "interactive"),
       ...(query !== undefined ? { query } : {}),
       ...(maxNodes !== undefined ? { maxNodes } : {}),
+      ...(maxDepth !== undefined ? { maxDepth } : {}),
       ...(root !== undefined ? { rootRef: root } : {}),
       fullTree: getBool(parsed, "full-tree"),
       sessionId: getString(parsed, "session")
@@ -679,10 +690,11 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     });
     return finishEnvelope(io, envelope, json, () => {
       if (envelope.ok && envelope.data) {
-        const data = envelope.data as { kind: string; ref?: string; message?: string; sideEffectDelivered: string };
+        const data = envelope.data as { kind: string; ref?: string; message?: string; sideEffectDelivered: string; snapshot?: { refs?: Record<string, unknown>; text?: string } };
+        const refsUpdated = data.snapshot !== undefined && Object.keys(data.snapshot.refs ?? {}).length > 0;
         emit(
           io,
-          `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})`
+          `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})${refsUpdated ? " (refs updated)" : ""}`
         );
       }
     });

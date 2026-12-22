@@ -4,7 +4,7 @@ import { isAbsolute, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
-  OMNI_ERROR_CODES, OmniError, closeStdioClient, resolveBundledNodeBin,
+  OMNI_ERROR_CODES, OmniError, buildSnapshot, closeStdioClient, resolveBundledNodeBin,
   type A11yNode, type A11yRect, type ActRequest, type ActResult, type DesktopTarget,
   type DriverCapabilities, type DriverTargetInfo, type OmniErrorCode, type OmniErrorOptions,
   type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered,
@@ -296,7 +296,18 @@ function errorFromPayload(payload: Record<string, unknown>, platform: DesktopPla
   return errorFromText(firstStr(raw.message, raw.detail) ?? "", platform, context);
 }
 
-function parseActionResult(result: ExecCommandResult, req: ActRequest, platform: DesktopPlatform, context: string): ActResult {
+export interface DesktopBackendActResult extends ActResult {
+  /** Internal raw nodes from a post-action tree; DesktopDriver builds the public snapshot and strips this. */
+  postSnapshotNodes?: A11yNode[];
+}
+
+function parseActionResult(
+  result: ExecCommandResult,
+  req: ActRequest,
+  platform: DesktopPlatform,
+  context: string,
+  onIndex?: (key: string, index: number) => void
+): DesktopBackendActResult {
   if (result.exitCode !== 0) {
     const combined = [result.stderr, result.stdout].filter((part) => part.trim() !== "").join("\n");
     throw errorFromText(combined, platform, `${context} (exit ${result.exitCode})`, result.exitCode === 127 ? "unsupported_capability" : "internal_error");
@@ -310,13 +321,19 @@ function parseActionResult(result: ExecCommandResult, req: ActRequest, platform:
     const dataRecord = isRec(payload.data) ? payload.data : undefined;
     const resultRecord = isRec(payload.result) ? payload.result : undefined;
     const delivery = extractActDelivery(payload, dataRecord, resultRecord);
-    return {
+    const out: DesktopBackendActResult = {
       ...base,
       sideEffectDelivered: sideEffectOf(payload.sideEffectDelivered) ?? defaultEffect,
       message: firstStr(payload.message, payload.summary, payload.status) ?? `${req.kind} completed`,
       ...(delivery !== undefined ? { delivery } : {}),
       ...(isRec(payload.data) ? { data: payload.data } : {})
     };
+    const postNodes = extractPostSnapshotNodes(payload, onIndex);
+    if (postNodes !== undefined && postNodes.length > 0) {
+      out.postSnapshotNodes = postNodes;
+      out.snapshot = buildSnapshot(postNodes);
+    }
+    return out;
   }
   return { ...base, sideEffectDelivered: defaultEffect, message: typeof payload === "string" ? payload : `${req.kind} completed` };
 }
@@ -676,7 +693,7 @@ export function normalizeA11yNodes(payload: unknown, onIndex?: (key: string, ind
     else if (typeof raw.isEnabled === "boolean") disabled = !raw.isEnabled;
     const interactive = typeof raw.interactive === "boolean" ? raw.interactive : typeof raw.isInteractive === "boolean" ? raw.isInteractive : undefined;
     const index = firstNum(raw.index, raw.elementIndex, raw.element_index, raw.idx);
-    const key = firstId(raw.key, raw.id, raw.identifier, raw.axIdentifier) ?? (index !== undefined ? `cli-index-${Math.trunc(index)}` : undefined)
+    const key = firstId(raw.key, raw.id, raw.identifier, raw.axIdentifier, raw.ref_id, raw.refId) ?? (index !== undefined ? `cli-index-${Math.trunc(index)}` : undefined)
     if (key !== undefined && index !== undefined) onIndex?.(key, Math.trunc(index));
     const childSource = [raw.children, raw.nodes, raw.elements, raw.items].find(Array.isArray) as unknown[] | undefined;
     const children = childSource !== undefined ? normalizeA11yNodes(childSource, onIndex) : undefined;
@@ -850,6 +867,114 @@ async function safeExec(exec: ExecCommandFn, command: string, args: string[], op
   catch (error) { return { stdout: "", stderr: error instanceof Error ? error.message : String(error), exitCode: 127 }; }
 }
 
+export const DEFAULT_PERMISSION_CACHE_TTL_MS = 60_000;
+
+/** Small TTL cache for successful permission probes; TTL <= 0 disables caching. */
+export class PermissionCache {
+  private ttlMs: number;
+  private now: () => number;
+  private cached?: { value: DesktopPermissions; expiresAt: number };
+
+  constructor(ttlMs: number = DEFAULT_PERMISSION_CACHE_TTL_MS, now: () => number = () => Date.now()) {
+    this.ttlMs = typeof ttlMs === "number" && Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 0;
+    this.now = now;
+  }
+
+  get(): DesktopPermissions | null {
+    if (this.ttlMs <= 0 || this.cached === undefined) return null;
+    if (this.now() >= this.cached.expiresAt) {
+      this.cached = undefined;
+      return null;
+    }
+    return { ...this.cached.value };
+  }
+
+  set(value: DesktopPermissions): void {
+    if (this.ttlMs <= 0) return;
+    this.cached = {
+      value: { accessibility: value.accessibility, screenRecording: value.screenRecording },
+      expiresAt: this.now() + this.ttlMs
+    };
+  }
+
+  clear(): void {
+    this.cached = undefined;
+  }
+}
+
+function backendErrorCleanup(
+  cache: PermissionCache,
+  windowAppMap: Map<string, string>,
+  error: unknown,
+  target?: DesktopTarget
+): void {
+  if (!(error instanceof OmniError)) return;
+  if (error.code === "permission_denied") cache.clear();
+  if (
+    target !== undefined &&
+    target.kind === "window" &&
+    (error.code === "not_found" || error.code === "window_not_focused")
+  ) {
+    windowAppMap.delete(target.id);
+  }
+}
+
+function usableTreeText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed === "") return false;
+  if (/^no change in (?:the )?accessibility tree/i.test(trimmed)) return false;
+  if (/^changes since the previous snapshot/i.test(trimmed)) return false;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .filter((line) => !/^(?:no change|changes since|\.\.\.|showing |selected text:|the focused ui element|app=|window:)/i.test(line))
+    .filter((line) => !/inactive browser tabs omitted/i.test(line));
+  if (lines.length === 0) return false;
+  if (lines.every((line) => /^[~+-]\s/.test(line))) return false;
+  return true;
+}
+
+/**
+ * Extract a usable post-action accessibility tree from an upstream act response.
+ * Recognizes `result.snapshot.treeText` (Orca), structured `tree`/`nodes` arrays
+ * (agent-desktop) and ignores "No change in the accessibility tree" markers.
+ */
+export function extractPostSnapshotNodes(
+  payload: unknown,
+  onIndex?: (key: string, index: number) => void
+): A11yNode[] | undefined {
+  const seen = new Set<unknown>();
+  const candidates: Array<Record<string, unknown>> = [];
+  const visit = (value: unknown, depth: number): void => {
+    if (!isRec(value) || depth > 4 || seen.has(value)) return;
+    seen.add(value);
+    candidates.push(value);
+    for (const key of ["result", "data", "snapshot", "postSnapshot", "post_snapshot", "appState", "state", "tree"]) {
+      const next = value[key];
+      if (isRec(next)) visit(next, depth + 1);
+    }
+  };
+  visit(payload, 0);
+  for (const candidate of candidates) {
+    const treeText = candidate.treeText;
+    if (typeof treeText !== "string" || !usableTreeText(treeText)) continue;
+    const nodes = parseOrcaTreeText(treeText, onIndex);
+    if (nodes.length > 0) return nodes;
+  }
+  for (const candidate of candidates) {
+    const hasTreeKey =
+      ["tree", "nodes", "root", "elements"].some((key) => {
+        const value = candidate[key];
+        return Array.isArray(value) || (isRec(value) && (typeof value.role === "string" || Array.isArray(value.children)));
+      }) || typeof candidate.role === "string";
+    if (!hasTreeKey) continue;
+    const nodes = normalizeA11yNodes(candidate, onIndex);
+    if (nodes.length > 0) return nodes;
+  }
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Upstream CLI wrapper: agent-desktop / orca computer / open-computer-use (ocu)
 // ---------------------------------------------------------------------------
@@ -866,6 +991,10 @@ export interface ExternalDesktopCliBackendOptions {
   winForegroundHelper?: WinForegroundHelper;
   /** Settle delay after the Windows foreground helper before retrying (default 120ms). */
   winForegroundSettleMs?: number;
+  /** TTL for successful permission probes in ms (default 60000; 0 disables caching). */
+  permissionCacheTtlMs?: number;
+  /** Injectable clock used by the permission cache. */
+  now?: () => number;
 }
 
 const WIN_FOREGROUND_SCRIPT = [
@@ -936,6 +1065,8 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   private readonly winForegroundSettleMs: number;
   private readonly indexByTarget = new Map<string, Map<string, number>>();
   private readonly windowAppMap = new Map<string, string>();
+  private readonly now: () => number;
+  private readonly permissionCache: PermissionCache;
 
   constructor(options: ExternalDesktopCliBackendOptions) {
     this.kind = options.kind;
@@ -946,6 +1077,8 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     this.readScreenshotFile = options.readFile ?? defaultScreenshotFileReader;
     this.winForegroundHelper = options.winForegroundHelper;
     this.winForegroundSettleMs = options.winForegroundSettleMs ?? DEFAULT_WIN_FOREGROUND_SETTLE_MS;
+    this.now = options.now ?? (() => Date.now());
+    this.permissionCache = new PermissionCache(options.permissionCacheTtlMs ?? DEFAULT_PERMISSION_CACHE_TTL_MS, this.now);
   }
 
   capabilities(): DriverCapabilities {
@@ -965,7 +1098,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     return safeExec(this.exec, "agent-desktop", [...args, "--json"], options);
   }
 
-  async permissions(): Promise<DesktopPermissions> {
+  private async probePermissions(): Promise<DesktopPermissions> {
     const result = await this.invoke(["capabilities"]);
     if (result.exitCode !== 0) {
       const text = `${result.stderr}\n${result.stdout}`.toLowerCase();
@@ -976,11 +1109,35 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     return { accessibility: true, screenRecording: true, ...(payload === undefined ? {} : extractPermissions(payload)) };
   }
 
+  async permissions(): Promise<DesktopPermissions> {
+    const cached = this.permissionCache.get();
+    if (cached !== null) return cached;
+    const fresh = await this.probePermissions();
+    if (fresh.accessibility || fresh.screenRecording) this.permissionCache.set(fresh);
+    return fresh;
+  }
+
   private async ensurePermission(required: "accessibility" | "screenRecording"): Promise<void> {
-    if (!(await this.permissions())[required]) throw permissionDeniedError(this.platform, [required]);
+    const cached = this.permissionCache.get();
+    if (cached !== null) {
+      if (cached[required]) return;
+      throw permissionDeniedError(this.platform, [required]);
+    }
+    const fresh = await this.probePermissions();
+    if (!fresh[required]) throw permissionDeniedError(this.platform, [required]);
+    this.permissionCache.set(fresh);
   }
 
   async targets(): Promise<DriverTargetInfo[]> {
+    try {
+      return await this.targetsImpl();
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error);
+      throw error;
+    }
+  }
+
+  private async targetsImpl(): Promise<DriverTargetInfo[]> {
     await this.ensurePermission("accessibility");
     const appsResult = await this.invoke(["list-apps"]);
     if (appsResult.exitCode !== 0) throw errorFromText(appsResult.stderr || appsResult.stdout, this.platform, `${this.kind} list-apps`);
@@ -1102,6 +1259,15 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   }
 
   async snapshot(target: DesktopTarget, opts: DesktopSnapshotOptions = {}): Promise<A11yNode[]> {
+    try {
+      return await this.snapshotImpl(target, opts);
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async snapshotImpl(target: DesktopTarget, opts: DesktopSnapshotOptions = {}): Promise<A11yNode[]> {
     await this.ensurePermission("accessibility");
     const cli = await this.resolveTargetArgs(target);
     const args = ["get-app-state", ...cli];
@@ -1134,6 +1300,21 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   }
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
+    const started = this.now();
+    try {
+      const result = await this.actImpl(target, req, context);
+      const elapsedMs = Math.max(0, this.now() - started);
+      return {
+        ...result,
+        timingsMs: { total: elapsedMs, upstream: result.timingsMs?.upstream ?? elapsedMs }
+      };
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async actImpl(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
     const kind = req.kind;
     const sessionId = sessionIdOf(req);
     const index = this.elementIndexFor(target, context);
@@ -1241,7 +1422,12 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     const contextLabel = `${this.kind} ${kind} ${target.id}`;
     const invokeOnce = async (foregroundPath: boolean): Promise<ActResult> => {
       const result = await this.invoke(buildArgs(foregroundPath));
-      return parseActionResult(result, req, this.platform, contextLabel);
+      const indexMap = new Map<string, number>();
+      const parsed = parseActionResult(result, req, this.platform, contextLabel, (key, index) => indexMap.set(key, index));
+      if (parsed.postSnapshotNodes !== undefined && parsed.postSnapshotNodes.length > 0) {
+        this.indexByTarget.set(`${target.kind}/${target.id}`, indexMap);
+      }
+      return parsed;
     };
     const useWinFocus = this.platform === "win32" && req.foreground === true;
     const runForeground = async (): Promise<{ result: ActResult; helperUsed: boolean }> => {
@@ -1326,6 +1512,15 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   }
 
   async screenshot(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
+    try {
+      return await this.screenshotImpl(target, req);
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async screenshotImpl(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     await this.ensurePermission("screenRecording");
     const format = req.format ?? "png";
     const cli = await this.resolveTargetArgs(target);
@@ -1344,6 +1539,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   }
 
   close(): void {
+    this.permissionCache.clear();
     this.indexByTarget.clear();
     this.windowAppMap.clear();
   }
@@ -1369,6 +1565,14 @@ export interface AgentDesktopCliBackendOptions {
   prefixArgs?: string[];
   /** Injectable reader for upstream screenshot paths (default node:fs/promises readFile). */
   readFile?: ScreenshotFileReader;
+  /** Injectable persistent stdio MCP caller for agent-desktop `mcp` (optional; tests). */
+  mcpCaller?: AgentDesktopMcpCaller;
+  /** Use the persistent `agent-desktop mcp` stdio channel with CLI fallback (default: auto). */
+  enableMcp?: boolean;
+  /** TTL for successful permission probes in ms (default 60000; 0 disables caching). */
+  permissionCacheTtlMs?: number;
+  /** Injectable clock used by the permission cache. */
+  now?: () => number;
 }
 
 interface AgentDesktopInvokeOptions {
@@ -1742,6 +1946,85 @@ function agentDesktopNodes(value: unknown): A11yNode[] {
   return [node];
 }
 
+export interface AgentDesktopMcpToolResult {
+  content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+  structuredContent?: unknown;
+  isError?: boolean;
+  [key: string]: unknown;
+}
+
+export type AgentDesktopMcpCaller = (
+  name: string,
+  args?: Record<string, unknown>
+) => Promise<AgentDesktopMcpToolResult>;
+
+export interface AgentDesktopMcpCallerOptions {
+  command?: string;
+  args?: string[];
+  prefixArgs?: string[];
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Persistent stdio MCP client for the official `agent-desktop mcp` server. */
+export async function createAgentDesktopMcpCaller(
+  options: AgentDesktopMcpCallerOptions = {}
+): Promise<AgentDesktopMcpCaller & { close(): Promise<void> }> {
+  const transportOptions: {
+    command: string;
+    args: string[];
+    env?: Record<string, string>;
+    stderr: "pipe";
+  } = {
+    command: options.command ?? "agent-desktop",
+    args: [...(options.prefixArgs ?? []), ...(options.args ?? ["mcp"])],
+    stderr: "pipe"
+  };
+  if (options.env !== undefined) {
+    const merged: Record<string, string> = {};
+    for (const [key, value] of Object.entries({ ...process.env, ...options.env })) {
+      if (typeof value === "string") merged[key] = value;
+    }
+    transportOptions.env = merged;
+  }
+  const transport = new StdioClientTransport(transportOptions);
+  let stderrTail = "";
+  transport.stderr?.on("data", (chunk: unknown) => {
+    stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
+  });
+  const client = new Client({ name: "omni-use-driver-desktop", version: "0.1.0" });
+  try {
+    await client.connect(transport);
+  } catch (error) {
+    await closeStdioClient(client, transport);
+    const detail = stderrTail.trim().split(/\r?\n/).slice(-5).join(" | ");
+    const message = error instanceof Error ? error.message : String(error);
+    throw detail !== "" ? new Error(`${message} (stderr: ${detail})`, { cause: error }) : error;
+  }
+  const caller = (async (
+    name: string,
+    args?: Record<string, unknown>
+  ): Promise<AgentDesktopMcpToolResult> =>
+    (await client.callTool({ name, arguments: args ?? {} })) as unknown as AgentDesktopMcpToolResult) as AgentDesktopMcpCaller & {
+    close(): Promise<void>;
+  };
+  caller.close = async (): Promise<void> => {
+    await closeStdioClient(client, transport);
+  };
+  return caller;
+}
+
+function agentDesktopMcpEnvelope(result: AgentDesktopMcpToolResult): Record<string, unknown> | undefined {
+  if (isRec(result.structuredContent)) return result.structuredContent;
+  const text = (result.content ?? [])
+    .filter((item) => typeof item.text === "string")
+    .map((item) => item.text as string)
+    .join("\n")
+    .trim();
+  if (text === "") return undefined;
+  const parsed = parseJsonLoose(text);
+  return isRec(parsed) ? parsed : undefined;
+}
+
 /** Thin wrapper over the real Vercel `agent-desktop` CLI JSON envelope protocol. */
 export class AgentDesktopCliBackend implements DesktopBackend {
   readonly kind = "agent-desktop" as const;
@@ -1753,6 +2036,14 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   private readonly timeoutMs: number;
   private readonly readScreenshotFile: ScreenshotFileReader;
   private readonly windowAppMap = new Map<string, string>();
+  private readonly now: () => number;
+  private readonly permissionCache: PermissionCache;
+  private readonly mcpEnabled: boolean;
+  private mcpDisabled = false;
+  private readonly injectedMcpCaller: boolean;
+  private mcpCaller?: AgentDesktopMcpCaller;
+  private ownedMcpCaller?: AgentDesktopMcpCaller & { close(): Promise<void> };
+  private mcpConnecting?: Promise<AgentDesktopMcpCaller | null>;
 
   constructor(options: AgentDesktopCliBackendOptions = {}) {
     this.platform = normalizeDesktopPlatform(options.platform ?? process.platform);
@@ -1762,6 +2053,78 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     this.baseEnv = options.env ?? {};
     this.timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.readScreenshotFile = options.readFile ?? defaultScreenshotFileReader;
+    this.now = options.now ?? (() => Date.now());
+    this.permissionCache = new PermissionCache(options.permissionCacheTtlMs ?? DEFAULT_PERMISSION_CACHE_TTL_MS, this.now);
+    this.injectedMcpCaller = options.mcpCaller !== undefined;
+    this.mcpCaller = options.mcpCaller;
+    this.mcpEnabled = options.enableMcp ?? (this.injectedMcpCaller || options.exec === undefined);
+    if (this.baseEnv.OMNI_USE_AGENT_DESKTOP_MCP === "0" || process.env.OMNI_USE_AGENT_DESKTOP_MCP === "0") {
+      this.mcpEnabled = false;
+    }
+  }
+
+  private async ensureAgentDesktopMcpCaller(): Promise<AgentDesktopMcpCaller | null> {
+    if (!this.mcpEnabled || this.mcpDisabled) return null;
+    if (this.mcpCaller !== undefined) return this.mcpCaller;
+    if (this.mcpConnecting === undefined) {
+      this.mcpConnecting = (async (): Promise<AgentDesktopMcpCaller | null> => {
+        try {
+          const owned = await createAgentDesktopMcpCaller({
+            command: this.command,
+            args: ["mcp"],
+            prefixArgs: this.prefixArgs,
+            ...(Object.keys(this.baseEnv).length > 0 ? { env: this.baseEnv } : {})
+          });
+          this.ownedMcpCaller = owned;
+          this.mcpCaller = owned;
+          return owned;
+        } catch {
+          this.mcpDisabled = true;
+          return null;
+        } finally {
+          this.mcpConnecting = undefined;
+        }
+      })();
+    }
+    return this.mcpConnecting;
+  }
+
+  private async disableMcpAfterTransportFailure(): Promise<void> {
+    this.mcpDisabled = true;
+    if (this.injectedMcpCaller) return;
+    const owned = this.ownedMcpCaller;
+    this.ownedMcpCaller = undefined;
+    this.mcpCaller = undefined;
+    if (owned !== undefined) {
+      try { await owned.close(); } catch { /* already gone */ }
+    }
+  }
+
+  private async invokeWithMcp(
+    mcp: { tool: string; args: Record<string, unknown> } | undefined,
+    cliArgs: string[],
+    options: AgentDesktopInvokeOptions = {}
+  ): Promise<ExecCommandResult> {
+    if (mcp !== undefined) {
+      const caller = await this.ensureAgentDesktopMcpCaller();
+      if (caller !== null) {
+        try {
+          const result = await caller(mcp.tool, mcp.args);
+          const envelope = agentDesktopMcpEnvelope(result);
+          if (envelope === undefined) throw new Error(`${mcp.tool} returned no JSON envelope`);
+          return {
+            stdout: JSON.stringify(envelope),
+            stderr: "",
+            exitCode: result.isError === true ? 1 : 0
+          };
+        } catch {
+          // The persistent child died or spoke an invalid protocol reply:
+          // disable it and fall back to the upstream CLI for this call.
+          await this.disableMcpAfterTransportFailure();
+        }
+      }
+    }
+    return this.invoke(cliArgs, options);
   }
 
   capabilities(): DriverCapabilities {
@@ -1787,8 +2150,8 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     return safeExec(this.exec, this.command, [...this.prefixArgs, ...args], execOptions);
   }
 
-  async permissions(): Promise<DesktopPermissions> {
-    const result = await this.invoke(["status"]);
+  private async probePermissions(): Promise<DesktopPermissions> {
+    const result = await this.invokeWithMcp({ tool: "desktop_status", args: {} }, ["status"]);
     const payload = parseJsonLoose(result.stdout);
     const parsed = parseAgentDesktopPermissions(payload);
     if (parsed.accessibility !== undefined && parsed.screenRecording !== undefined) {
@@ -1807,14 +2170,27 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     };
   }
 
+  async permissions(): Promise<DesktopPermissions> {
+    const cached = this.permissionCache.get();
+    if (cached !== null) return cached;
+    const fresh = await this.probePermissions();
+    if (fresh.accessibility || fresh.screenRecording) this.permissionCache.set(fresh);
+    return fresh;
+  }
+
   private async ensurePermission(required: "accessibility" | "screenRecording"): Promise<void> {
-    if (!(await this.permissions())[required]) {
+    const cached = this.permissionCache.get();
+    if (cached !== null) {
+      if (cached[required]) return;
       throw permissionDeniedError(this.platform, [required]);
     }
+    const fresh = await this.probePermissions();
+    if (!fresh[required]) throw permissionDeniedError(this.platform, [required]);
+    this.permissionCache.set(fresh);
   }
 
   private async targetsFromApps(): Promise<DriverTargetInfo[]> {
-    const result = await this.invoke(["list-apps"]);
+    const result = await this.invokeWithMcp({ tool: "desktop_list_apps", args: {} }, ["list-apps"]);
     const { data } = parseAgentDesktopEnvelope(result, this.platform, "agent-desktop list-apps");
     const rawApps = Array.isArray(data)
       ? data
@@ -1849,10 +2225,19 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   }
 
   async targets(): Promise<DriverTargetInfo[]> {
+    try {
+      return await this.targetsImpl();
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error);
+      throw error;
+    }
+  }
+
+  private async targetsImpl(): Promise<DriverTargetInfo[]> {
     await this.ensurePermission("accessibility");
     let windows: unknown[] = [];
     try {
-      const result = await this.invoke(["list-windows"]);
+      const result = await this.invokeWithMcp({ tool: "desktop_list_windows", args: {} }, ["list-windows"]);
       const { data } = parseAgentDesktopEnvelope(result, this.platform, "agent-desktop list-windows");
       windows = Array.isArray(data)
         ? data
@@ -1952,12 +2337,27 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   }
 
   async snapshot(target: DesktopTarget, opts: SnapshotRequestOptions = {}): Promise<A11yNode[]> {
+    try {
+      return await this.snapshotImpl(target, opts);
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async snapshotImpl(target: DesktopTarget, opts: SnapshotRequestOptions = {}): Promise<A11yNode[]> {
     await this.ensurePermission("accessibility");
     const args = ["snapshot", ...targetArgs(target)];
     if (opts.interactive === true) args.push("-i");
     if (opts.maxDepth !== undefined) args.push("--max-depth", String(opts.maxDepth));
     args.push("--include-bounds");
-    const result = await this.invoke(args);
+    const mcpArgs: Record<string, unknown> = {
+      include_bounds: true,
+      ...(target.kind === "app" ? { app: target.id } : { window_id: target.id }),
+      ...(opts.interactive === true ? { interactive_only: true } : {}),
+      ...(opts.maxDepth !== undefined ? { max_depth: opts.maxDepth } : {})
+    };
+    const result = await this.invokeWithMcp({ tool: "desktop_snapshot", args: mcpArgs }, args);
     const { data } = parseAgentDesktopEnvelope(
       result,
       this.platform,
@@ -1972,43 +2372,73 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   }
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
+    const started = this.now();
+    try {
+      const result = await this.actImpl(target, req, context);
+      const elapsedMs = Math.max(0, this.now() - started);
+      return {
+        ...result,
+        timingsMs: { total: elapsedMs, upstream: result.timingsMs?.upstream ?? elapsedMs }
+      };
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async actImpl(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
     const kind = req.kind;
     const hasRef = firstStr(context?.key, context?.node?.key, req.ref) !== undefined;;
     const ref = (label: string) => agentDesktopRefFor(req, context, label);
 
-    const buildArgs = (foregroundPath: boolean): { args: string[]; input?: string } => {
+    const buildArgs = (foregroundPath: boolean): { args: string[]; input?: string; mcp?: { tool: string; args: Record<string, unknown> } } => {
       let args: string[];
-      let input: string | undefined;;
+      let input: string | undefined;
+      let mcp: { tool: string; args: Record<string, unknown> } | undefined;
       switch (kind) {
-        case "click":
-          args = ["click", ref("click")];
+        case "click": {
+          const refId = ref("click");
+          args = ["click", refId];
+          mcp = { tool: "desktop_click", args: { ref_id: refId } };
           break;
-        case "right-click":
-          args = ["right-click", ref("right-click")];
+        }
+        case "right-click": {
+          const refId = ref("right-click");
+          args = ["right-click", refId];
+          mcp = { tool: "desktop_right_click", args: { ref_id: refId } };
           break;
+        }
         case "type": {
           if (req.text === undefined) {
             throw new OmniError("invalid_argument", '"type" requires "text" (use "fill" to clear a field)');
           }
+          const refId = ref("type");
           // Real agent-desktop `type <ref> --stdin` keeps text out of process
           // arguments (and supports secrets); defaultExecCommand forwards input.
-          args = ["type", ref("type"), "--stdin"];
+          args = ["type", refId, "--stdin"];
           input = req.text;
+          mcp = { tool: "desktop_type", args: { ref_id: refId, text: req.text } };
           break;
         }
         case "fill": {
           if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
-          args = ["set-value", ref("fill"), req.text];
+          const refId = ref("fill");
+          args = ["set-value", refId, req.text];
+          mcp = { tool: "desktop_set_value", args: { ref_id: refId, value: req.text } };
           break;
         }
         case "focus": {
           const key = context?.key ?? context?.node?.key;
           if (key !== undefined && key.trim() !== "") {
-            args = ["focus", ref("focus")];
+            const refId = ref("focus");
+            args = ["focus", refId];
+            mcp = { tool: "desktop_focus", args: { ref_id: refId } };
           } else if (target.kind === "window") {
             args = ["focus-window", "--window-id", target.id];
+            mcp = { tool: "desktop_focus_window", args: { window_id: target.id } };
           } else {
             args = ["focus-window", "--app", target.id];
+            mcp = { tool: "desktop_focus_window", args: { app: target.id } };
           }
           break;
         }
@@ -2024,6 +2454,10 @@ export class AgentDesktopCliBackend implements DesktopBackend {
           }
           const scope = target.kind === "app" ? ["--app", target.id] : ["--window-id", target.id];
           args = ["press", combo, ...scope];
+          mcp = {
+            tool: "desktop_press",
+            args: { combo, ...(target.kind === "app" ? { app: target.id } : { window_id: target.id }) }
+          };
           break;
         }
         case "scroll": {
@@ -2038,14 +2472,17 @@ export class AgentDesktopCliBackend implements DesktopBackend {
               `Scroll amount must be a positive number, got ${String(amount)}`
             );
           }
+          const refId = ref("scroll");
+          const normalizedAmount = Math.max(1, Math.trunc(amount));
           args = [
             "scroll",
-            ref("scroll"),
+            refId,
             "--direction",
             direction,
             "--amount",
-            String(Math.max(1, Math.trunc(amount)))
+            String(normalizedAmount)
           ];
+          mcp = { tool: "desktop_scroll", args: { ref_id: refId, direction, amount: normalizedAmount } };
           break;
         }
         case "open": {
@@ -2060,6 +2497,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
             throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
           }
           args = ["launch", appName];
+          mcp = { tool: "desktop_launch", args: { app: appName } };
           break;
         }
         default:
@@ -2072,13 +2510,16 @@ export class AgentDesktopCliBackend implements DesktopBackend {
       // `foregroundPath` is accepted so callers can share one builder; the
       // --headed flag itself is prefixed at invocation time.
       void foregroundPath;
-      return { args, ...(input !== undefined ? { input } : {}) };
+      return { args, ...(input !== undefined ? { input } : {}), ...(mcp !== undefined ? { mcp } : {}) };
     };
 
     const contextLabel = `${this.kind} ${kind} ${target.id}`;
     const runAttempt = async (foregroundPath: boolean): Promise<ActResult> => {
       const built = buildArgs(foregroundPath);
-      const result = await this.invoke(
+      // `--headed` is a server-global flag for `agent-desktop mcp`, so only the
+      // background CLI-compatible path uses the persistent MCP channel.
+      const result = await this.invokeWithMcp(
+        foregroundPath ? undefined : built.mcp,
         foregroundPath ? ["--headed", ...built.args] : built.args,
         built.input !== undefined ? { input: built.input } : {}
       );
@@ -2100,6 +2541,12 @@ export class AgentDesktopCliBackend implements DesktopBackend {
         message: firstStr(record?.message, record?.summary, record?.status) ?? `${this.kind} ${kind} completed`
       };
       if (record !== undefined) out.data = record;
+      const postNodes = extractPostSnapshotNodes(envelope);
+      if (postNodes !== undefined && postNodes.length > 0) {
+        const withPost = out as DesktopBackendActResult;
+        withPost.postSnapshotNodes = postNodes;
+        withPost.snapshot = buildSnapshot(postNodes);
+      }
       return out;
     };
 
@@ -2122,6 +2569,15 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   }
 
   async screenshot(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
+    try {
+      return await this.screenshotImpl(target, req);
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async screenshotImpl(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     await this.ensurePermission("screenRecording");
     const format = req.format ?? "png";
     const result = await this.invoke(["screenshot", ...targetArgs(target)]);
@@ -2138,8 +2594,15 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     );
   }
 
-  close(): void {
+  async close(): Promise<void> {
+    this.permissionCache.clear();
     this.windowAppMap.clear();
+    if (this.ownedMcpCaller !== undefined) {
+      const owned = this.ownedMcpCaller;
+      this.ownedMcpCaller = undefined;
+      this.mcpCaller = undefined;
+      try { await owned.close(); } catch { /* already gone */ }
+    }
   }
 }
 
@@ -2223,12 +2686,18 @@ export async function createOpenComputerUseMcpCaller(
 export interface OpenComputerUseMcpBackendOptions {
   caller?: OpenComputerUseMcpCaller;
   mcpToolCaller?: OpenComputerUseMcpCaller;
+  /** Injectable factory for the owned stdio client (used to rebuild after an abnormal exit). */
+  callerFactory?: () => Promise<OpenComputerUseMcpCaller & { close(): Promise<void> }>;
   command?: string;
   args?: string[];
   exec?: ExecCommandFn;
   platform?: NodeJS.Platform | string;
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
+  /** TTL for successful permission probes in ms (default 60000; 0 disables caching). */
+  permissionCacheTtlMs?: number;
+  /** Injectable clock used by the permission cache. */
+  now?: () => number;
 }
 
 function ocuResultText(result: OpenComputerUseMcpToolResult): string {
@@ -2653,6 +3122,9 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   private availabilityPromise?: Promise<boolean>;
   private readonly windowAppMap = new Map<string, string>();
   private readonly secondaryActionsByTarget = new Map<string, Map<string, string[]>>();
+  private readonly now: () => number;
+  private readonly permissionCache: PermissionCache;
+  private readonly callerFactory?: () => Promise<OpenComputerUseMcpCaller & { close(): Promise<void> }>;
 
   constructor(options: OpenComputerUseMcpBackendOptions = {}) {
     this.platform = normalizeDesktopPlatform(options.platform ?? process.platform);
@@ -2663,6 +3135,9 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
     this.command = options.command ?? "open-computer-use";
     this.args = options.args ?? ["mcp"];
     this.caller = options.caller ?? options.mcpToolCaller;
+    this.callerFactory = options.callerFactory;
+    this.now = options.now ?? (() => Date.now());
+    this.permissionCache = new PermissionCache(options.permissionCacheTtlMs ?? DEFAULT_PERMISSION_CACHE_TTL_MS, this.now);
   }
 
   capabilities(): DriverCapabilities {
@@ -2721,29 +3196,56 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
     }
   }
 
+  private async ensureCaller(): Promise<OpenComputerUseMcpCaller> {
+    if (this.caller !== undefined) return this.caller;
+    await this.ensureAvailable();
+    if (this.caller === undefined) {
+      const factory = this.callerFactory ?? (() => createOpenComputerUseMcpCaller({
+        command: this.command,
+        args: this.args,
+        ...(Object.keys(this.baseEnv).length > 0 ? { env: this.baseEnv } : {})
+      }));
+      this.ownedCaller = await factory();
+      this.caller = this.ownedCaller;
+    }
+    return this.caller;
+  }
+
+  private async dropOwnedCaller(): Promise<void> {
+    const owned = this.ownedCaller;
+    this.ownedCaller = undefined;
+    if (this.caller === owned) this.caller = undefined;
+    if (owned !== undefined) {
+      try { await owned.close(); } catch { /* already gone */ }
+    }
+  }
+
   private async rawTool(
     name: string,
     args: Record<string, unknown> = {}
   ): Promise<OpenComputerUseMcpToolResult> {
-    if (this.caller === undefined) {
-      await this.ensureAvailable();
-      if (this.caller === undefined) {
-        this.ownedCaller = await createOpenComputerUseMcpCaller({
-          command: this.command,
-          args: this.args,
-          ...(Object.keys(this.baseEnv).length > 0 ? { env: this.baseEnv } : {})
-        });
-        this.caller = this.ownedCaller;
-      }
-    }
+    const caller = await this.ensureCaller();
     try {
-      const result = await this.caller(name, args);
+      const result = await caller(name, args);
       if (result.isError === true) {
         throw this.mapError(ocuResultText(result) || `open-computer-use tool ${name} failed`);
       }
       return result;
     } catch (error) {
-      throw this.mapError(error);
+      const owned = this.ownedCaller !== undefined && caller === this.ownedCaller;
+      if (!owned || error instanceof OmniError) throw this.mapError(error);
+      // The stdio child exited; lazily rebuild the persistent client once.
+      await this.dropOwnedCaller();
+      const rebuilt = await this.ensureCaller();
+      try {
+        const result = await rebuilt(name, args);
+        if (result.isError === true) {
+          throw this.mapError(ocuResultText(result) || `open-computer-use tool ${name} failed`);
+        }
+        return result;
+      } catch (retryError) {
+        throw this.mapError(retryError);
+      }
     }
   }
 
@@ -2808,11 +3310,24 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   }
 
   async permissions(): Promise<DesktopPermissions> {
+    const cached = this.permissionCache.get();
+    if (cached !== null) return cached;
     const installed = await this.available();
-    return { accessibility: installed, screenRecording: installed };
+    const fresh = { accessibility: installed, screenRecording: installed };
+    if (installed) this.permissionCache.set(fresh);
+    return fresh;
   }
 
   async targets(): Promise<DriverTargetInfo[]> {
+    try {
+      return await this.targetsImpl();
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error);
+      throw error;
+    }
+  }
+
+  private async targetsImpl(): Promise<DriverTargetInfo[]> {
     const result = await this.rawTool("list_apps", {});
     const out = mapOcuAppsResult(result);
     if (this.platform === "darwin" || this.platform === "win32") {
@@ -2890,6 +3405,15 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   }
 
   async snapshot(target: DesktopTarget, opts: SnapshotRequestOptions = {}): Promise<A11yNode[]> {
+    try {
+      return await this.snapshotImpl(target, opts);
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async snapshotImpl(target: DesktopTarget, opts: SnapshotRequestOptions = {}): Promise<A11yNode[]> {
     void opts;
     const app = await this.resolveTargetApp(target);
     const result = await this.rawTool(
@@ -2937,6 +3461,21 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   }
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
+    const started = this.now();
+    try {
+      const result = await this.actImpl(target, req, context);
+      const elapsedMs = Math.max(0, this.now() - started);
+      return {
+        ...result,
+        timingsMs: { total: elapsedMs, upstream: result.timingsMs?.upstream ?? elapsedMs }
+      };
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async actImpl(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
     const kind = req.kind;
     const index = this.elementIndexFor(context);
     const hasRef = index !== undefined;
@@ -3104,8 +3643,9 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
           hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks."
         });
       }
-      const upstreamDelivery = extractActDelivery(ocuResultJson(result));
-      return {
+      const json = ocuResultJson(result);
+      const upstreamDelivery = extractActDelivery(json);
+      const out: ActResult & { postSnapshotNodes?: A11yNode[] } = {
         kind,
         ...(req.ref !== undefined ? { ref: req.ref } : {}),
         sideEffectDelivered: kind === "scroll" ? "no" : "yes",
@@ -3113,6 +3653,12 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
         message: `open-computer-use ${tool} completed`,
         data: { upstream: "open-computer-use", tool }
       };
+      const postNodes = extractPostSnapshotNodes(json);
+      if (postNodes !== undefined && postNodes.length > 0) {
+        out.postSnapshotNodes = postNodes;
+        out.snapshot = buildSnapshot(postNodes);
+      }
+      return out;
     };
 
     if (tier === "background") return runAttempt("background");
@@ -3128,6 +3674,15 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   }
 
   async screenshot(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
+    try {
+      return await this.screenshotImpl(target, req);
+    } catch (error) {
+      backendErrorCleanup(this.permissionCache, this.windowAppMap, error, target);
+      throw error;
+    }
+  }
+
+  private async screenshotImpl(target: DesktopTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     const app = await this.resolveTargetApp(target);
     const result = await this.rawTool(
       "get_app_state",
@@ -3159,13 +3714,10 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
   }
 
   async close(): Promise<void> {
-    if (this.ownedCaller !== undefined) {
-      await this.ownedCaller.close();
-      this.ownedCaller = undefined;
-      this.caller = undefined;
-    }
+    this.permissionCache.clear();
     this.windowAppMap.clear();
     this.secondaryActionsByTarget.clear();
+    await this.dropOwnedCaller();
   }
 }
 
@@ -3181,6 +3733,8 @@ export interface DesktopBackendDetectOptions {
   readFile?: ScreenshotFileReader;
   winForegroundHelper?: WinForegroundHelper;
   winForegroundSettleMs?: number;
+  permissionCacheTtlMs?: number;
+  now?: () => number;
 }
 
 export interface ResolvedAgentDesktopBin {
@@ -3230,7 +3784,9 @@ export async function detectDesktopBackend(options: DesktopBackendDetectOptions 
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.readFile !== undefined ? { readFile: options.readFile } : {}),
     ...(options.winForegroundHelper !== undefined ? { winForegroundHelper: options.winForegroundHelper } : {}),
-    ...(options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: options.winForegroundSettleMs } : {})
+    ...(options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: options.winForegroundSettleMs } : {}),
+    ...(options.permissionCacheTtlMs !== undefined ? { permissionCacheTtlMs: options.permissionCacheTtlMs } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {})
   };  const probeOptions: ExecCommandOptions = {
     ...(options.env !== undefined ? { env: options.env } : {}),
     timeoutMs: options.timeoutMs ?? 5_000
@@ -3239,13 +3795,22 @@ export async function detectDesktopBackend(options: DesktopBackendDetectOptions 
   if (bundled !== undefined) {
     const probe = await safeExec(exec, bundled.command, [...bundled.prefixArgs, "--version"], probeOptions);
     if (probe.exitCode === 0) {
-      return new AgentDesktopCliBackend({ ...shared, command: bundled.command, prefixArgs: bundled.prefixArgs });
+      return new AgentDesktopCliBackend({
+        ...shared,
+        command: bundled.command,
+        prefixArgs: bundled.prefixArgs,
+        enableMcp: options.exec === undefined
+      });
     }
   }
   for (const probe of OFFICIAL_DESKTOP_PROBES) {
     if ((await safeExec(exec, probe.command, probe.args, probeOptions)).exitCode === 0) {
       if (probe.kind === "agent-desktop") {
-        return new AgentDesktopCliBackend({ ...shared, command: probe.command });
+        return new AgentDesktopCliBackend({
+          ...shared,
+          command: probe.command,
+          enableMcp: options.exec === undefined
+        });
       }
       if (probe.kind === "open-computer-use") {
         return new OpenComputerUseMcpBackend({ ...shared, command: probe.command });

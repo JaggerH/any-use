@@ -78,11 +78,14 @@ export interface DesktopA11yDriverOptions {
   winForegroundHelper?: WinForegroundHelper;
   /** Settle delay after the Windows foreground helper (forwarded to backend auto-detection). */
   winForegroundSettleMs?: number;
+  /** Permission-probe cache TTL in ms (default 60000; 0 disables caching). */
+  permissionCacheTtlMs?: number;
 }
 
 interface StoredSnapshot {
   state: SnapshotState;
   refNodes: Map<string, A11yNode>;
+  options?: Pick<SnapshotRequestOptions, "interactive" | "query" | "maxNodes" | "maxDepth">;
 }
 
 const REF_PATTERN = new RegExp("^@?e[0-9]+$");
@@ -191,7 +194,9 @@ export class DesktopA11yDriver implements OmniDriver {
           ...(this.options.timeoutMs !== undefined ? { timeoutMs: this.options.timeoutMs } : {}),
           ...(this.options.readFile !== undefined ? { readFile: this.options.readFile } : {}),
           ...(this.options.winForegroundHelper !== undefined ? { winForegroundHelper: this.options.winForegroundHelper } : {}),
-          ...(this.options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: this.options.winForegroundSettleMs } : {})
+          ...(this.options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: this.options.winForegroundSettleMs } : {}),
+          ...(this.options.permissionCacheTtlMs !== undefined ? { permissionCacheTtlMs: this.options.permissionCacheTtlMs } : {}),
+          ...(this.options.now !== undefined ? { now: this.options.now } : {})
         });
       }
     }
@@ -312,7 +317,16 @@ export class DesktopA11yDriver implements OmniDriver {
       previous: opts.fullTree === true ? undefined : opts.previous
     });
     const refNodes = collectInteractiveRefs(nodes);
-    this.lastSnapshots.set(formatTarget(desktop), { state: result.state, refNodes });
+    this.lastSnapshots.set(formatTarget(desktop), {
+      state: result.state,
+      refNodes,
+      options: {
+        interactive: opts.interactive,
+        query: opts.query,
+        maxNodes: opts.maxNodes,
+        maxDepth: opts.maxDepth
+      }
+    });
     return result;
   }
 
@@ -360,6 +374,7 @@ export class DesktopA11yDriver implements OmniDriver {
   }
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
+    const started = this.now();
     const desktop = requireDesktopTarget(target);
     const backend = await this.requireBackend();
     const kind = req.kind;
@@ -458,7 +473,32 @@ export class DesktopA11yDriver implements OmniDriver {
     if (focusTier === "foreground" && req.foreground !== true) {
       throw backgroundUnavailableError();
     }
-    return backend.act(desktop, backendReq, context);
+    const backendResult = await backend.act(desktop, backendReq, context) as ActResult & { postSnapshotNodes?: A11yNode[] };
+    const { postSnapshotNodes, ...publicResult } = backendResult;
+    let result: ActResult = publicResult;
+    // A usable post-action tree refreshes the ref table and diff baseline with
+    // zero extra snapshot round-trips. "No change" leaves the old refs intact.
+    if (postSnapshotNodes !== undefined && postSnapshotNodes.length > 0) {
+      const canonical = formatTarget(desktop);
+      const stored = this.lastSnapshots.get(canonical);
+      const options = stored?.options ?? {};
+      const snapshot = buildSnapshot(postSnapshotNodes, {
+        ...options,
+        ...(stored !== undefined ? { previous: stored.state } : {})
+      });
+      this.lastSnapshots.set(canonical, {
+        state: snapshot.state,
+        refNodes: collectInteractiveRefs(postSnapshotNodes),
+        ...(stored?.options !== undefined ? { options: stored.options } : {})
+      });
+      result = { ...publicResult, snapshot };
+    }
+    const total = Math.max(0, this.now() - started);
+    const upstream = result.timingsMs?.upstream ?? result.timingsMs?.total;
+    return {
+      ...result,
+      timingsMs: { total, ...(upstream !== undefined ? { upstream } : {}) }
+    };
   }
 
   onSessionRelease(target: ParsedTarget): void {
