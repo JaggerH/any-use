@@ -26,7 +26,10 @@ export const assertNoChallenge = (...parts: unknown[]): void => { if (isChalleng
   needs_login: "needs_login", invalid_argument: "invalid_argument", invalid_params: "invalid_argument", bad_request: "invalid_argument",
   unsupported: "unsupported_capability", unsupported_capability: "unsupported_capability", not_supported: "unsupported_capability",
   verification_failed: "verification_failed", session_conflict: "session_conflict", outside_viewport: "outside_viewport",
-  background_unavailable: "background_unavailable", internal_error: "internal_error"
+  background_unavailable: "background_unavailable", internal_error: "internal_error",
+  not_editable: "invalid_argument", read_only: "disabled", file_not_found: "not_found",
+  not_file_input: "invalid_argument", tab_gone: "target_offline", no_such_tab: "not_found",
+  invalid_value: "invalid_argument"
 }; export function mapUpstreamError(input: unknown): OmniError {
   if (input instanceof OmniError) return input; let message = "Upstream driver error", rawCode = "", side: "no" | "maybe" | "yes" | undefined; if (typeof input === "string") message = input;
   else if (input instanceof Error) { message = input.message || input.name; const code = (input as NodeJS.ErrnoException).code; if (typeof code === "string") rawCode = code; }

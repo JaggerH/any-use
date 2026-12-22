@@ -55,7 +55,10 @@ function agentDriver(
   options: ConstructorParameters<typeof BrowserDriver>[0] = {}
 ): { driver: BrowserDriver; harness: ExecHarness } {
   const harness = makeExec((args) => {
-    if (args.includes("tab") && args.includes("select")) return { success: true, data: {} };
+    const tail = commandTail(args);
+    if (tail[0] === "tab" && !["list", "new", "close", "keep"].includes(tail[1] ?? "")) {
+      return { success: true, data: {} };
+    }
     return handler(args);
   });
   const driver = new BrowserDriver({ exec: harness.exec, ...options });
@@ -110,6 +113,37 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
     expect(args).toContain("--session");
   });
 
+  it("switches tabs with `tab <ref>`, tracks the active tab, and normalizes numeric tab ids", async () => {
+    const { driver, harness } = agentDriver((args) => {
+      const tail = commandTail(args);
+      if (tail[0] === "snapshot") return { success: true, data: { snapshot: SNAPSHOT_LINES } };
+      if (tail[0] === "tab" && tail[1] === "new") {
+        return { success: true, data: { tabId: "t3", targetId: "CDP3", url: "https://example.com/new" } };
+      }
+      throw new Error(`unexpected args ${args.join(" ")}`);
+    });
+
+    await driver.snapshot(parseTarget("browser:chrome:t1"), {});
+    await driver.snapshot(parseTarget("browser:chrome:t2"), {});
+    await driver.snapshot(parseTarget("browser:chrome:t1"), {});
+    const opened = await driver.act(parseTarget("browser:chrome:t1"), {
+      kind: "tab-open",
+      url: "https://example.com/new"
+    });
+    expect(opened.data).toMatchObject({ tabId: "t3", target: "browser:chrome:t3" });
+    await driver.snapshot(parseTarget("browser:chrome:7"), {});
+
+    const tabCalls = harness.calls.map((call) => commandTail(call)).filter((tail) => tail[0] === "tab");
+    expect(tabCalls).toEqual([
+      ["tab", "t1"],
+      ["tab", "t2"],
+      ["tab", "t1"],
+      ["tab", "new", "https://example.com/new"],
+      ["tab", "t7"]
+    ]);
+    expect(tabCalls.some((tail) => tail[1] === "select")).toBe(false);
+  });
+
   it("maps snapshot text to @eN refs, query filtering and incremental treeDiff", async () => {
     let snapshotText = SNAPSHOT_LINES;
     const { driver, harness } = agentDriver((args) => {
@@ -156,9 +190,9 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
     expect(click).toMatchObject({ kind: "click", ref: "@e1", sideEffectDelivered: "yes" });
 
     await driver.act(target, { kind: "fill", ref: "@e2", text: "hello" });
-    expect(tail()).toEqual(["fill", "e2", "hello"]);
+    expect(tail()).toEqual(["fill", "e2", "--", "hello"]);
     await driver.act(target, { kind: "type", ref: "@e2", text: " world" });
-    expect(tail()).toEqual(["type", "e2", " world"]);
+    expect(tail()).toEqual(["type", "e2", "--", " world"]);
     await driver.act(target, { kind: "press", key: "Enter" });
     expect(tail()).toEqual(["press", "Enter"]);
     await driver.act(target, { kind: "key", key: "Tab" });
@@ -255,7 +289,13 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
     const target = parseTarget("browser:chrome:t1");
     const textWait = await driver.wait(target, { text: "Order placed", timeoutMs: 5000 });
     expect(textWait).toMatchObject({ satisfied: true, matched: { text: "Order placed" } });
-    expect(commandTail(harness.calls[harness.calls.length - 1] as string[])).toEqual(["wait", "--text", "Order placed"]);
+    expect(commandTail(harness.calls[harness.calls.length - 1] as string[])).toEqual([
+      "wait",
+      "--text",
+      "Order placed",
+      "--timeout",
+      "5000"
+    ]);
 
     const driverWithClock = new BrowserDriver({
       exec: harness.exec,
@@ -291,7 +331,15 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
     const shot = await driver.screenshot(parseTarget("browser:chrome:t1"), { fullPage: true, format: "png" });
     expect(shot).toMatchObject({ data: TINY_PNG_BASE64, mimeType: "image/png", format: "png", width: 1, height: 1 });
     const screenshotCall = harness.calls.find((call) => commandTail(call)[0] === "screenshot") as string[];
-    expect(commandTail(screenshotCall)).toEqual(["screenshot", "--full-page", "--format", "png"]);
+    expect(commandTail(screenshotCall)).toEqual(["screenshot", "--full", "--screenshot-format", "png"]);
+
+    await driver.screenshot(parseTarget("browser:chrome:t1"), { format: "jpeg" });
+    const jpegCall = harness.calls.filter((call) => commandTail(call)[0] === "screenshot").at(-1) as string[];
+    expect(commandTail(jpegCall)).toEqual(["screenshot", "--screenshot-format", "jpeg"]);
+
+    await expect(driver.screenshot(parseTarget("browser:chrome:t1"), { format: "webp" })).rejects.toMatchObject({
+      code: "unsupported_capability"
+    });
   });
 
   it("reports installed:false with official install commands when no upstream exists", async () => {

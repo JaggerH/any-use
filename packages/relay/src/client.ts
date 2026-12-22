@@ -70,6 +70,36 @@ function isEnvelopePayload(value: unknown): value is OmniEnvelope<unknown> {
   return value.ok === false && isRecord(value.error) && typeof value.error.code === "string";
 }
 
+function remotePrefixTarget(host: string, target: unknown): string | undefined {
+  if (typeof target !== "string" || target === "" || target.startsWith("remote:")) return undefined;
+  return `remote:${host}/${target}`;
+}
+
+/**
+ * Rewrite local Target URIs inside `/v1/act` results (for example the new tab
+ * target returned by `tab-open`) to `remote:<host>/<target>`. The relay server
+ * keeps returning local URIs so direct HTTP callers stay unchanged.
+ */
+function prefixActResultTargets(host: string, envelope: OmniEnvelope<ActResult>): OmniEnvelope<ActResult> {
+  if (!envelope.ok || !isRecord(envelope.data)) return envelope;
+  const result: Record<string, unknown> = { ...envelope.data };
+  let changed = false;
+  const direct = remotePrefixTarget(host, result.target);
+  if (direct !== undefined) {
+    result.target = direct;
+    changed = true;
+  }
+  if (isRecord(result.data)) {
+    const nested = remotePrefixTarget(host, result.data.target);
+    if (nested !== undefined) {
+      result.data = { ...result.data, target: nested };
+      changed = true;
+    }
+  }
+  if (!changed) return envelope;
+  return { ...envelope, data: result as unknown as ActResult };
+}
+
 /** Rebuild a structured OmniError from a failure envelope without losing fields. */
 export function envelopeToOmniError(envelope: OmniEnvelope<unknown>): OmniError | null {
   if (envelope.ok) return null;
@@ -265,7 +295,8 @@ export class RemoteRelayClient {
     target: string,
     req: ActRequest & { sessionId?: string } & RemoteCallOptions
   ): Promise<OmniEnvelope<ActResult>> {
-    return this.requestEnvelope<ActResult>(host, "/v1/act", { ...req, target }, req);
+    const envelope = await this.requestEnvelope<ActResult>(host, "/v1/act", { ...req, target }, req);
+    return prefixActResultTargets(host, envelope);
   }
 
   async wait(
