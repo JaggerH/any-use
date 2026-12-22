@@ -15,6 +15,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Block Claude / Anthropic co-author trailers
+        shell: bash
+        run: |
+          set -euo pipefail
+          pattern='co-authored-by:.*(claude|anthropic)|noreply@anthropic\.com|generated with \[?claude code'
+          bad=0
+          count=0
+          while IFS= read -r -d '' entry || [ -n "$entry" ]; do
+            count=$((count + 1))
+            if printf '%s\n' "$entry" | grep -qiE "$pattern"; then
+              sha="${entry%% *}"
+              echo "::error::Commit $sha contains a forbidden Claude/Anthropic co-author trailer or email:"
+              printf '%s\n' "$entry" | grep -iE "$pattern" || true
+              bad=1
+            fi
+          done < <(git log -z --format='%H %an <%ae> %cn <%ce>%n%B')
+          if [ "$bad" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Verified ${count} commit(s): no Claude/Anthropic co-author trailers found."
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
