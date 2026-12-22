@@ -513,6 +513,68 @@ describe("omni-use CLI", () => {
     expect(await ctx.run(["session", "release", "--session", "s_cli_fg", "--json"])).toBe(0);
   });
 
+  it("forwards --root, --x and --y flags and enforces coordinate foreground policy", async () => {
+    const snapCtx = createContext();
+    expect(await snapCtx.run(["snapshot", "browser:chrome:1", "--mock", "--json"])).toBe(0);
+    const initial = parseJson(snapCtx.stdout());
+    expect(initial.ok).toBe(true);
+    if (!initial.ok || !initial.snapshot) throw new Error("expected snapshot");
+    const rootRef = refFor(initial.snapshot, "Accept cookies");
+    expect(await snapCtx.run(["snapshot", "browser:chrome:1", "--mock", "--root", rootRef, "--json"])).toBe(0);
+    const rooted = parseJson(snapCtx.stdout());
+    expect(rooted.ok).toBe(true);
+    expect(await snapCtx.run(["snapshot", "browser:chrome:1", "--mock", "--root", "@e999", "--json"])).toBe(1);
+    const stale = parseJson(snapCtx.stdout());
+    expect(stale.ok).toBe(false);
+    if (!stale.ok) expect(stale.error.code).toBe("stale_ref");
+
+    const coordsCtx = createContext();
+    expect(
+      await coordsCtx.run(["act", "desktop:app/Notes", "click", "--x", "40", "--y", "60", "--mock", "--json"])
+    ).toBe(1);
+    const bgClick = parseJson(coordsCtx.stdout());
+    expect(bgClick.ok).toBe(false);
+    if (!bgClick.ok) expect(bgClick.error.code).toBe("background_unavailable");
+
+    expect(
+      await coordsCtx.run([
+        "act", "desktop:app/Notes", "click", "--x", "40", "--y", "60",
+        "--foreground", "--mock", "--json"
+      ])
+    ).toBe(0);
+    const fgClick = parseJson<{ kind: string; delivery: string }>(coordsCtx.stdout());
+    expect(fgClick.ok).toBe(true);
+    if (fgClick.ok) expect(fgClick.data).toMatchObject({ kind: "click", delivery: "foreground" });
+
+    expect(
+      await coordsCtx.run(["act", "desktop:app/Notes", "right-click", "--x", "1", "--y", "2", "--mock", "--json"])
+    ).toBe(1);
+    const bgRight = parseJson(coordsCtx.stdout());
+    expect(bgRight.ok).toBe(false);
+    if (!bgRight.ok) expect(bgRight.error.code).toBe("background_unavailable");
+    expect(
+      await coordsCtx.run([
+        "act", "desktop:app/Notes", "right-click", "--x", "1", "--y", "2",
+        "--foreground", "--mock", "--json"
+      ])
+    ).toBe(0);
+    expect(
+      await coordsCtx.run([
+        "act", "desktop:app/Notes", "scroll", "--x", "1", "--y", "2",
+        "--foreground", "--mock", "--json"
+      ])
+    ).toBe(0);
+    expect(
+      await coordsCtx.run([
+        "act", "desktop:app/Notes", "click", "--x", "-1", "--y", "2",
+        "--foreground", "--mock", "--json"
+      ])
+    ).toBe(1);
+    const badCoords = parseJson(coordsCtx.stdout());
+    expect(badCoords.ok).toBe(false);
+    if (!badCoords.ok) expect(badCoords.error.code).toBe("invalid_argument");
+  });
+
   it("prints and installs SKILL.md for agents and explicit directories", async () => {
     const ctx = createContext();
     expect(await ctx.run(["skills", "print"])).toBe(0);
@@ -523,6 +585,9 @@ describe("omni-use CLI", () => {
     expect(content).toContain("challenge_detected");
     expect(content).toContain("window_not_focused");
     expect(content).toContain("--foreground");
+    expect(content).toContain("--root @eN");
+    expect(content).toContain("--x <n>");
+    expect(content).toContain("--y <n>");
 
     const installDir = join(ctx.dir, "custom-skills");
     expect(await ctx.run(["skills", "install", "--dir", installDir, "--json"])).toBe(0);

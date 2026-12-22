@@ -42,8 +42,8 @@ targets  →  snapshot  →  act  →  wait  →  snapshot
 
 ```bash
 omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json]
-omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--full-tree] [--json]
-omni-use act <target> <kind> --ref @e1 [--text "..."] [--url "..."] [--key Enter] [--direction down] [--foreground] [--json]
+omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--root @eN] [--full-tree] [--json]
+omni-use act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--foreground] [--json]
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
 omni-use session acquire|release|list|status [target] [--foreground] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
@@ -58,7 +58,7 @@ Target commands also accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and repeat
 
 Add `--mock` to any target command for the offline demo driver (no browser or desktop needed).
 
-Action kinds: `click`, `right-click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`.
+Action kinds: `click`, `right-click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`. Desktop `click`/`right-click`/`scroll` can target window-relative logical coordinates with `--x <n> --y <n>` instead of `--ref`; coordinate actions require `foreground: true` (or a foreground session lease) and otherwise fail with `background_unavailable`.
 
 ## MCP tools (exactly six)
 
@@ -75,7 +75,7 @@ Every tool accepts the same parameters as its CLI counterpart and returns a JSON
 
 - Lines are `- role "name" [value=...] [focused] [disabled] [ref=@eN]`, indented by depth.
 - After the first snapshot, unchanged trees return `"No change in accessibility tree"` with `treeDiff: true`. Changed lines are prefixed `~`, removed ranges `-`. Added/reparented nodes fall back to the full tree (`treeDiff: false`) — always check `treeDiff` before assuming the text is the whole tree.
-- Use `--query <text>` (case-insensitive, keeps ancestors) or `-i/--interactive` to keep context small. Use `--full-tree` to force a full snapshot.
+- Use `--query <text>` (case-insensitive, keeps ancestors) or `-i/--interactive` to keep context small. Use `--root @eN` to snapshot only that element and its descendants (on Orca this maps to `get-app-state --element-index <n>`, much faster on heavy web pages). Use `--full-tree` to force a full snapshot.
 - Truncation shows `... N more not shown (snapshot limit)`; narrow with `--query` instead of raising limits blindly.
 
 ## Hard rules
@@ -83,9 +83,10 @@ Every tool accepts the same parameters as its CLI counterpart and returns a JSON
 - **Never use `sleep` or fixed delays.** Use `wait --text`, `wait --gone`, or `wait --enabled`; if it times out (`wait_timeout`), take a fresh snapshot and reassess.
 - **Never try to bypass login walls, CAPTCHAs, or human verification.** On `needs_login`, ask the user to sign in. On `challenge_detected`, stop and ask the user to complete the verification manually. Do not retry or script around it.
 - **Two-policy desktop focus model (background by default):**
-  - Default to **background** (`foreground` is off): snapshots, waits, screenshots, `fill`, ref-based `type`, and ref-based `click`/`scroll` never raise or switch windows; `act` reports `delivery: "background"` (or `"foreground"` only when a foreground path was actually used).
-  - If a desktop action needs foreground and fails with `background_unavailable`, acquire **one** foreground lease (`session acquire <target> --foreground` / MCP `omni_session` with `foreground: true`) and run the following steps with that lease's `sessionId` — do not pass `--foreground` per step.
-  - If an authorized foreground action reports `window_not_focused`, **never retry in a loop** (`retryable: false`): ask the user to click the target window once (bring it to the front), then retry at most once.
+  - Default to **background** (`foreground` is off): snapshots, waits, screenshots, `fill`, ref-based `type`, and ref-based `click`/`scroll` never raise or switch windows; `act` reports `delivery: "background"` (or `"foreground"` only when a foreground path was actually used). Coordinate `click`/`right-click`/`scroll` actions are foreground-only and reject with `background_unavailable` when `foreground` is off, without side effects.
+  - If a desktop action needs foreground and fails with `background_unavailable`, acquire **one** foreground lease (`session acquire <target> --foreground` / MCP `omni_session` with `foreground: true`) and run the following steps with that lease's `sessionId` — do not pass `--foreground` per step. When a session is active, `omni-use` forwards `--session <sessionId>` to `orca computer`, and `--root @eN` snapshots only that element subtree.
+  - With `foreground: true` on Windows, if upstream reports `window_not_focused` (Windows foreground lock), `omni-use` itself brings the target window to the foreground via the Windows user32 focus helper and retries the action **once** — the user does not need to click the taskbar. If it still reports `window_not_focused` after that single retry (e.g. an elevated/UAC window with UIPI isolation, or another virtual desktop), stop and surface the error (`retryable: false`, `sideEffectDelivered: "no"`); never retry in a loop. `focus` on Windows similarly ensures the launched/reported window is actually raised.
+  - `press`/`key` with `foreground: true` first sends the key **without** `--restore-window`, so an already-open context/popup menu (e.g. after `right-click`) is not dismissed by reactivating the main window; only if upstream returns `background_unavailable` or `window_not_focused` with `sideEffectDelivered: "no"` does it fall back once to `--restore-window` (and the Windows focus helper when needed).
   - Web pages always use `browser:*` targets and stay in pure background (`agent-browser` / `chrome-devtools-mcp`); never move a tab into `desktop:*` or request foreground for DOM work.
 - **Check `sideEffectDelivered` before retrying any failed act.** `yes` = the effect definitely landed; `maybe` = re-snapshot to verify before retrying; `no` = safe to retry after fixing the cause.
 - **Handle error codes, don't guess:** `invalid_argument`, `not_found`, `stale_ref`, `covered`, `disabled`, `outside_viewport`, `background_unavailable`, `window_not_focused`, `permission_denied`, `needs_login`, `challenge_detected`, `unsupported_capability`, `wait_timeout`, `verification_failed`, `target_offline`, `session_conflict`, `internal_error`.

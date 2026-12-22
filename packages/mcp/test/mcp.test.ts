@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { OmniError, OmniRouter, createMockRouter, type OmniEnvelope, type OmniSuccessEnvelope, type SnapshotView } from "@omni-use/core";
+import { OmniError, OmniRouter, buildSnapshot, createMockRouter, type OmniEnvelope, type OmniSuccessEnvelope, type SnapshotView } from "@omni-use/core";
 import {
   HTTP_HEADERS_TIMEOUT_MS,
   HTTP_KEEP_ALIVE_TIMEOUT_MS,
@@ -74,8 +74,20 @@ describe("omni-use MCP server (in-memory transport)", () => {
       }
       const snapshotTool = listed.tools.find((tool) => tool.name === "omni_snapshot");
       expect(snapshotTool?.inputSchema.required).toContain("target");
+      const snapshotSchema = snapshotTool?.inputSchema as {
+        properties?: Record<string, { type?: string }>;
+      };
+      expect(snapshotSchema.properties?.rootRef).toBeDefined();
+      expect(snapshotSchema.properties?.rootRef?.type).toBe("string");
       const actTool = listed.tools.find((tool) => tool.name === "omni_act");
       expect(actTool?.inputSchema.required).toEqual(expect.arrayContaining(["target", "kind"]));
+      const actSchema = actTool?.inputSchema as {
+        properties?: Record<string, { type?: string }>;
+      };
+      expect(actSchema.properties?.x).toBeDefined();
+      expect(actSchema.properties?.y).toBeDefined();
+      expect(actSchema.properties?.x?.type).toBe("number");
+      expect(actSchema.properties?.y?.type).toBe("number");
       const sessionTool = listed.tools.find((tool) => tool.name === "omni_session");
       expect(sessionTool?.inputSchema.required).toContain("op");
       const sessionSchema = sessionTool?.inputSchema as {
@@ -466,5 +478,76 @@ describe("omni-use MCP server (Streamable HTTP)", () => {
 
     const put = await fetch(running.url, { method: "PUT" });
     expect(put.status).toBe(405);
+  });
+
+  it("passes rootRef and x/y coordinates through omni_snapshot and omni_act", async () => {
+    const captured: Array<{
+      verb: string;
+      opts?: Record<string, unknown>;
+      req?: Record<string, unknown>;
+    }> = [];
+    const router = new OmniRouter();
+    router.registerDriver({
+      surface: "desktop",
+      capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
+      targets: () => [{ target: "desktop:app/Notes", surface: "desktop" }],
+      snapshot: async (_target, opts) => {
+        captured.push({ verb: "snapshot", ...(opts ? { opts: opts as unknown as Record<string, unknown> } : {}) });
+        return buildSnapshot([]);
+      },
+      act: async (_target, req) => {
+        captured.push({ verb: "act", req: req as unknown as Record<string, unknown> });
+        return {
+          kind: req.kind,
+          sideEffectDelivered: "yes",
+          message: "ok",
+          delivery: req.foreground === true ? "foreground" : "background"
+        };
+      },
+      wait: async () => {
+        throw new Error("unused");
+      },
+      screenshot: async () => {
+        throw new Error("unused");
+      }
+    });
+    const { client, close } = await connectClient(router);
+    try {
+      const snap = parseToolResult(await client.callTool({
+        name: "omni_snapshot",
+        arguments: {
+          target: "desktop:app/Notes",
+          rootRef: "@e1",
+          sessionId: "s_mcp_root"
+        }
+      }));
+      expect(expectOk(snap).ok).toBe(true);
+
+      const acted = parseToolResult(await client.callTool({
+        name: "omni_act",
+        arguments: {
+          target: "desktop:app/Notes",
+          kind: "click",
+          x: 12,
+          y: 34,
+          foreground: true,
+          sessionId: "s_mcp_root"
+        }
+      }));
+      expect(expectOk(acted).ok).toBe(true);
+
+      const snapshotCall = captured.find((entry) => entry.verb === "snapshot");
+      expect(snapshotCall?.opts).toMatchObject({ rootRef: "@e1", sessionId: "s_mcp_root" });
+      const actCall = captured.find((entry) => entry.verb === "act");
+      expect(actCall?.req).toMatchObject({
+        kind: "click",
+        x: 12,
+        y: 34,
+        foreground: true,
+        sessionId: "s_mcp_root"
+      });
+    } finally {
+      await close();
+    }
   });
 });

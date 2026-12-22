@@ -611,4 +611,30 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     const sessionOffline = await expectRejectsOmni(client.session("ghost", { op: "list" }), "target_offline");
     expect(sessionOffline.code).toBe("target_offline");
   });
+
+  it("relays snapshot rootRef and act x/y coordinates unchanged", async () => {
+    const running = await startLocal({ token: TOKEN });
+    const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
+    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
+    const target = "remote:cortana/desktop:app/Notes";
+
+    const snap = expectOk(await proxy.snapshot(target, { fullTree: true }));
+    const saveRef = refFor(snap.snapshot, "Save");
+    const rooted = expectOk(await proxy.snapshot(target, { rootRef: saveRef, fullTree: true }));
+    expect(rooted.ok).toBe(true);
+    const stale = await proxy.snapshot(target, { rootRef: "@e999" });
+    expect(stale.ok).toBe(false);
+    if (!stale.ok) expect(stale.error.code).toBe("stale_ref");
+
+    const background = await proxy.act(target, { kind: "click", x: 10, y: 20 });
+    expect(background.ok).toBe(false);
+    if (!background.ok) expect(background.error.code).toBe("background_unavailable");
+
+    const clicked = expectOk(await proxy.act(target, { kind: "click", x: 10, y: 20, foreground: true }));
+    expect(clicked.data).toMatchObject({ kind: "click", delivery: "foreground" });
+    const rightClicked = expectOk(await proxy.act(target, { kind: "right-click", x: 3, y: 4, foreground: true }));
+    expect(rightClicked.data?.delivery).toBe("foreground");
+    const scrolled = expectOk(await proxy.act(target, { kind: "scroll", x: 3, y: 4, foreground: true }));
+    expect(scrolled.data?.delivery).toBe("foreground");
+  });
 });

@@ -49,7 +49,12 @@ export interface ActRequest {
   key?: string;
   direction?: "up" | "down" | "left" | "right";
   amount?: number;
+  /** Window-relative logical coordinates for click/right-click/scroll without a ref. */
+  x?: number;
+  y?: number;
   foreground?: boolean;
+  /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
+  sessionId?: string;
 }
 
 export interface ActResult {
@@ -94,10 +99,15 @@ export interface ScreenshotResult {
   format: ScreenshotFormat;
   width: number;
   height: number;
+  scale?: number;
 }
 
 export interface SnapshotRequestOptions extends SnapshotOptions {
   fullTree?: boolean;
+  /** Optional subtree root ref (e.g. @e10) from the latest snapshot. */
+  rootRef?: string;
+  /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
+  sessionId?: string;
 }
 
 /** A platform driver adapts one surface to the six atomic verbs. */

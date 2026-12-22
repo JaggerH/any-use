@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { OmniError, formatTarget, parseTarget, type A11yNode } from "@omni-use/core";
 import {
@@ -785,7 +788,8 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       mimeType: "image/png",
       format: "png",
       width: 800,
-      height: 600
+      height: 600,
+      scale: 1
     });
     expect(calls.at(-1)?.args).toEqual(["screenshot", "--app", "Notes"]);
     await expectOmniError(driver.screenshot(target, { format: "gif" as never }), "invalid_argument");
@@ -1383,7 +1387,7 @@ describe("orca computer real CLI compatibility", () => {
 
   it("parses result.snapshot.treeText into A11yNode[] with cli-index keys and @eN refs", async () => {
     const { exec, calls } = createOrcaSimulator();
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     const snap = await driver.snapshot(target);
 
@@ -1472,7 +1476,7 @@ describe("orca computer real CLI compatibility", () => {
 
   it("passes --app chrome --window-id 263568 for desktop:window targets", async () => {
     const { exec, calls } = createOrcaSimulator();
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:window/263568");
     const snap = await driver.snapshot(target);
 
@@ -1491,7 +1495,7 @@ describe("orca computer real CLI compatibility", () => {
 
   it("forwards --query and --max-elements with --no-screenshot on snapshot", async () => {
     const { exec, calls } = createOrcaSimulator();
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target, { query: "Stream", maxNodes: 5 });
     const call = calls.filter((item) => item.args[1] === "get-app-state").at(-1);
@@ -1503,7 +1507,7 @@ describe("orca computer real CLI compatibility", () => {
 
   it("uses positional app argument for launch-app on an open action", async () => {
     const { exec, calls } = createOrcaSimulator();
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     const opened = await driver.act(target, { kind: "open" });
     expect(opened.sideEffectDelivered).toBe("yes");
@@ -1512,7 +1516,7 @@ describe("orca computer real CLI compatibility", () => {
 
   it("requires foreground for right-click and passes --restore-window only on that path", async () => {
     const { exec, calls } = createOrcaSimulator();
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
 
@@ -1565,7 +1569,7 @@ describe("orca computer real CLI compatibility", () => {
       }
       return undefined;
     });
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
 
@@ -1599,7 +1603,7 @@ describe("orca computer real CLI compatibility", () => {
     expect(typeCall?.args).not.toContain("--restore-window");
   });
 
-  it("maps orca focus-lock failures to window_not_focused without retrying", async () => {
+  it("maps orca focus-lock failures to window_not_focused after one Windows focus fallback retry", async () => {
     const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
     for (const message of [
       "window_not_focused",
@@ -1625,17 +1629,24 @@ describe("orca computer real CLI compatibility", () => {
         }
         return undefined;
       });
-      const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+      const helperTargets: string[] = [];
+      const driver = new DesktopA11yDriver({
+        exec,
+        platform: "win32",
+        winForegroundSettleMs: 0,
+        winForegroundHelper: (target) => { helperTargets.push(`${target.kind}/${target.id}`); }
+      });
       const target = parseTarget("desktop:app/chrome");
       await driver.snapshot(target);
       const error = await expectOmniError(
-        driver.act(target, { kind: "click", ref: "@e1", foreground: true }),
+        driver.act(target, { kind: "right-click", ref: "@e1", foreground: true }),
         "window_not_focused"
       );
       expect(error.retryable).toBe(false);
       expect(error.sideEffectDelivered).toBe("no");
       expect(error.hint).toBe("Bring the target window to the foreground (click it on the taskbar) and retry once.");
-      expect(clickCalls).toHaveLength(1);
+      expect(clickCalls).toHaveLength(2);
+      expect(helperTargets).toEqual(["app/chrome"]);
     }
   });
 
@@ -1655,7 +1666,7 @@ describe("orca computer real CLI compatibility", () => {
       if (args[1] === "click") return clickResponse;
       return undefined;
     });
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
 
@@ -1688,7 +1699,7 @@ describe("orca computer real CLI compatibility", () => {
 
   it("reports background_unavailable when a foreground window is not authorized", async () => {
     const { exec } = createOrcaSimulator();
-    const driver = new DesktopA11yDriver({ exec, platform: "windows" });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
     const error = await expectOmniError(driver.act(target, { kind: "focus" }), "background_unavailable");
@@ -1697,5 +1708,548 @@ describe("orca computer real CLI compatibility", () => {
 
     const focused = await driver.act(target, { kind: "focus", foreground: true });
     expect(focused.delivery).toBe("foreground");
+  });
+
+  it("reads result.screenshot.path via the injectable file reader and preserves metadata", async () => {
+    const { exec, calls } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({
+          ok: true,
+          result: {
+            screenshot: {
+              path: "C:/temp/omni-shot.png",
+              format: "png",
+              mimeType: "image/png",
+              width: 1280,
+              height: 720,
+              scale: 2
+            }
+          }
+        });
+      }
+      return undefined;
+    });
+    const readPaths: string[] = [];
+    const driver = new DesktopA11yDriver({
+      exec,
+      platform: "win32",
+      readFile: async (filePath) => {
+        readPaths.push(filePath);
+        return Buffer.from(TINY_PNG_BASE64, "base64");
+      }
+    });
+    const shot = await driver.screenshot(parseTarget("desktop:app/chrome"), { format: "png" });
+    expect(readPaths).toEqual(["C:/temp/omni-shot.png"]);
+    expect(shot).toEqual({
+      data: TINY_PNG_BASE64,
+      mimeType: "image/png",
+      format: "png",
+      width: 1280,
+      height: 720,
+      scale: 2
+    });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "get-app-state", "--app", "chrome", "--screenshot-format", "png", "--json"
+    ]);
+  });
+
+  it("prefers screenshot.path over inline data and falls back to inline base64 without a path", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    void treeText;
+    let response: ExecCommandResult = jsonOk({
+      ok: true,
+      result: {
+        screenshot: {
+          path: "/tmp/preferred.png",
+          data: TINY_PNG_BASE64,
+          format: "png",
+          width: 800,
+          height: 600
+        }
+      }
+    });
+    const readPaths: string[] = [];
+    const { exec } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") return response;
+      return undefined;
+    });
+    const driver = new DesktopA11yDriver({
+      exec,
+      platform: "win32",
+      readFile: async (filePath) => {
+        readPaths.push(filePath);
+        return Buffer.from(TINY_PNG_BASE64, "base64");
+      }
+    });
+    const target = parseTarget("desktop:app/chrome");
+    const fromPath = await driver.screenshot(target, { format: "png" });
+    expect(readPaths).toEqual(["/tmp/preferred.png"]);
+    expect(fromPath.data).toBe(TINY_PNG_BASE64);
+    expect(fromPath.width).toBe(800);
+    expect(fromPath.height).toBe(600);
+
+    response = jsonOk({
+      ok: true,
+      result: {
+        screenshot: {
+          data: TINY_PNG_BASE64,
+          format: "png",
+          width: 1024,
+          height: 768,
+          scaleFactor: 1.5
+        }
+      }
+    });
+    const inline = await driver.screenshot(target, { format: "png" });
+    expect(readPaths).toHaveLength(1);
+    expect(inline).toEqual({
+      data: TINY_PNG_BASE64,
+      mimeType: "image/png",
+      format: "png",
+      width: 1024,
+      height: 768,
+      scale: 1.5
+    });
+  });
+
+  it("default screenshot file reader reads local screenshot files as base64", async () => {
+    const dir = mkdtempSync(join(os.tmpdir(), "omni-shot-"));
+    try {
+      const shotPath = join(dir, "shot.png");
+      writeFileSync(shotPath, Buffer.from(TINY_PNG_BASE64, "base64"));
+      const { exec } = makeExec((command, args) => {
+        if (command !== "orca" || args[0] !== "computer") return undefined;
+        if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+        if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+        if (args[1] === "list-apps") {
+          return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+        }
+        if (args[1] === "get-app-state") {
+          return jsonOk({ ok: true, result: { screenshot: { path: shotPath, format: "png", width: 640, height: 480 } } });
+        }
+        return undefined;
+      });
+      const driver = new DesktopA11yDriver({ exec, platform: "win32" });
+      const shot = await driver.screenshot(parseTarget("desktop:app/chrome"), { format: "png" });
+      expect(shot.data).toBe(TINY_PNG_BASE64);
+      expect(shot.width).toBe(640);
+      expect(shot.height).toBe(480);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Windows foreground right-click triggers winForegroundHelper and retries once", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    let clickAttempts = 0;
+    const successCalls: string[][] = [];
+    const { exec } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 1 } } });
+      }
+      if (args[1] === "click") {
+        clickAttempts += 1;
+        if (clickAttempts === 1) {
+          return { stdout: "", stderr: "window_not_focused: Windows refused to bring it to the front", exitCode: 1 };
+        }
+        successCalls.push([...args]);
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "right click completed" });
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const driver = new DesktopA11yDriver({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (target) => { helperTargets.push(`${target.kind}/${target.id}`); }
+    });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+    const result = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
+    expect(result).toMatchObject({
+      kind: "right-click",
+      ref: "@e1",
+      sideEffectDelivered: "yes",
+      delivery: "foreground"
+    });
+    expect(clickAttempts).toBe(2);
+    expect(helperTargets).toEqual(["app/chrome"]);
+    expect(successCalls).toEqual([
+      [
+        "computer", "click", "--app", "chrome", "--element-index", "42",
+        "--mouse-button", "right", "--no-screenshot", "--restore-window", "--json"
+      ]
+    ]);
+  });
+
+  it("Windows foreground retry stops after one helper attempt and surfaces window_not_focused", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    let clickAttempts = 0;
+    const { exec } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 1 } } });
+      }
+      if (args[1] === "click") {
+        clickAttempts += 1;
+        return { stdout: "", stderr: "window_not_focused: Windows refused to bring it to the front", exitCode: 1 };
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const driver = new DesktopA11yDriver({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (target) => { helperTargets.push(`${target.kind}/${target.id}`); }
+    });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+    const error = await expectOmniError(
+      driver.act(target, { kind: "right-click", ref: "@e1", foreground: true }),
+      "window_not_focused"
+    );
+    expect(error.retryable).toBe(false);
+    expect(error.sideEffectDelivered).toBe("no");
+    expect(clickAttempts).toBe(2);
+    expect(helperTargets).toEqual(["app/chrome"]);
+  });
+
+  it("never invokes winForegroundHelper when foreground is false or omitted", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    let clickAttempts = 0;
+    const { exec, calls } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 1 } } });
+      }
+      if (args[1] === "click") {
+        clickAttempts += 1;
+        return { stdout: "", stderr: "window_not_focused", exitCode: 1 };
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const driver = new DesktopA11yDriver({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (target) => { helperTargets.push(`${target.kind}/${target.id}`); }
+    });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+    await expectOmniError(driver.act(target, { kind: "click", ref: "@e1", foreground: false }), "window_not_focused");
+    await expectOmniError(driver.act(target, { kind: "click", ref: "@e1" }), "window_not_focused");
+    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1", foreground: false }), "background_unavailable");
+    expect(clickAttempts).toBe(2);
+    expect(helperTargets).toEqual([]);
+    expect(calls.filter((call) => call.args[1] === "click")).toHaveLength(2);
+  });
+
+  it("Windows foreground focus ensures the window is raised via winForegroundHelper", async () => {
+    const { exec, calls } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "launch-app" || args[1] === "get-app-state") {
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "focused" });
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const driver = new DesktopA11yDriver({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (target) => { helperTargets.push(`${target.kind}/${target.id}`); }
+    });
+    const focusedApp = await driver.act(parseTarget("desktop:app/chrome"), { kind: "focus", foreground: true });
+    expect(focusedApp.delivery).toBe("foreground");
+    expect(helperTargets).toEqual(["app/chrome"]);
+
+    const focusedWindow = await driver.act(parseTarget("desktop:window/263568"), { kind: "focus", foreground: true });
+    expect(focusedWindow.delivery).toBe("foreground");
+    expect(helperTargets).toEqual(["app/chrome", "window/263568"]);
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "get-app-state", "--app", "chrome", "--window-id", "263568", "--restore-window", "--json"
+    ]);
+  });
+
+  it("default Windows foreground helper runs powershell with env-based target and no synthetic Alt key", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    let clickAttempts = 0;
+    const psCalls: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
+    const { exec } = makeExec((command, args, options) => {
+      if (command === "powershell.exe") {
+        psCalls.push({
+          args: [...args],
+          ...(options?.env !== undefined ? { env: { ...options.env } } : {})
+        });
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 1 } } });
+      }
+      if (args[1] === "click") {
+        clickAttempts += 1;
+        if (clickAttempts === 1) {
+          return { stdout: "", stderr: "window_not_focused: Windows refused to bring it to the front", exitCode: 1 };
+        }
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "right click completed" });
+      }
+      return undefined;
+    });
+    const driver = new DesktopA11yDriver({ exec, platform: "win32", winForegroundSettleMs: 0 });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+    const result = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
+    expect(result.delivery).toBe("foreground");
+    expect(clickAttempts).toBe(2);
+    expect(psCalls).toHaveLength(1);
+    const ps = psCalls[0]!;
+    expect(ps.args.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-Command"]);
+    expect(ps.env?.OMNI_FG_PROCESS).toBe("chrome");
+    const script = ps.args[3] ?? "";
+    expect(script).not.toContain("chrome");
+    expect(script).not.toContain("VK_MENU");
+    expect(script).not.toContain("keybd_event");
+    expect(script).not.toContain("SendKeys");
+    expect(script).toContain("AttachThreadInput");
+    expect(script).toContain("GetForegroundWindow");
+    expect(script).toContain("IsIconic");
+    expect(script).toContain("BringWindowToTop");
+    expect(script).toContain("SetForegroundWindow");
+    expect(script).toContain("SwitchToThisWindow");
+    expect(script).toContain("finally");
+  });
+
+  it("press/key with foreground first sends without --restore-window so context menus stay open", async () => {
+    const treeText = 'Window "Google Chrome"\n  [42] Button "Stream"';
+    const clickCalls: string[][] = [];
+    const pressCalls: string[][] = [];
+    const { exec } = makeExec((command, args) => {
+      if (command !== "orca" || args[0] !== "computer") return undefined;
+      if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+      if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+      if (args[1] === "list-apps") {
+        return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+      }
+      if (args[1] === "get-app-state") {
+        return jsonOk({ ok: true, result: { snapshot: { treeText, elementCount: 1 } } });
+      }
+      if (args[1] === "click") {
+        clickCalls.push([...args]);
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "right click completed" });
+      }
+      if (args[1] === "press-key") {
+        pressCalls.push([...args]);
+        return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "press completed" });
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const driver = new DesktopA11yDriver({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (target) => { helperTargets.push(`${target.kind}/${target.id}`); }
+    });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.snapshot(target);
+    await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
+    const pressed = await driver.act(target, { kind: "press", key: "Up", foreground: true });
+    expect(pressed).toMatchObject({ kind: "press", sideEffectDelivered: "yes", delivery: "foreground" });
+    expect(clickCalls).toHaveLength(1);
+    expect(pressCalls).toHaveLength(1);
+    expect(pressCalls[0]).toEqual([
+      "computer", "press-key", "--app", "chrome", "--key", "Up", "--no-screenshot", "--json"
+    ]);
+    expect(pressCalls[0]).not.toContain("--restore-window");
+    expect(helperTargets).toEqual([]);
+  });
+
+  it("press/key with foreground falls back once to --restore-window on background_unavailable/window_not_focused", async () => {
+    for (const [stderr, expectedHelpers] of [
+      ["background_unavailable: requires foreground", 0],
+      ["window_not_focused: Windows refused to bring it to the front", 1]
+    ] as const) {
+      let pressAttempts = 0;
+      const pressCalls: string[][] = [];
+      const { exec } = makeExec((command, args) => {
+        if (command !== "orca" || args[0] !== "computer") return undefined;
+        if (args[1] === "--help") return { stdout: "Usage: orca computer", stderr: "", exitCode: 0 };
+        if (args[1] === "capabilities") return jsonOk({ permissions: { accessibility: true, screenRecording: true } });
+        if (args[1] === "list-apps") {
+          return jsonOk([{ name: "chrome", pid: 123, active: true, windows: [{ id: "263568", title: "Google Chrome" }] }]);
+        }
+        if (args[1] === "press-key") {
+          pressAttempts += 1;
+          pressCalls.push([...args]);
+          if (pressAttempts === 1) return { stdout: "", stderr, exitCode: 1 };
+          return jsonOk({ ok: true, sideEffectDelivered: "yes", message: "press completed" });
+        }
+        return undefined;
+      });
+      const helperTargets: string[] = [];
+      const driver = new DesktopA11yDriver({
+        exec,
+        platform: "win32",
+        winForegroundSettleMs: 0,
+        winForegroundHelper: (target) => { helperTargets.push(`${target.kind}/${target.id}`); }
+      });
+      const pressed = await driver.act(parseTarget("desktop:app/chrome"), {
+        kind: "key",
+        key: "Up",
+        foreground: true
+      });
+      expect(pressed).toMatchObject({ kind: "key", sideEffectDelivered: "yes", delivery: "foreground" });
+      expect(pressCalls).toHaveLength(2);
+      expect(pressCalls[0]).not.toContain("--restore-window");
+      expect(pressCalls[1]).toContain("--restore-window");
+      expect(helperTargets).toHaveLength(expectedHelpers);
+    }
+  });
+
+  it("coordinate click/right-click/scroll require foreground and pass --x/--y", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.capabilities();
+
+    const beforeRejected = calls.length;
+    const rejectedClick = await expectOmniError(
+      driver.act(target, { kind: "click", x: 100, y: 200 }),
+      "background_unavailable"
+    );
+    expect(rejectedClick.sideEffectDelivered).toBe("no");
+    expect(calls.length).toBe(beforeRejected);
+
+    const clicked = await driver.act(target, { kind: "click", x: 100, y: 200, foreground: true });
+    expect(clicked).toMatchObject({ kind: "click", sideEffectDelivered: "yes", delivery: "foreground" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "click", "--app", "chrome", "--x", "100", "--y", "200",
+      "--no-screenshot", "--restore-window", "--json"
+    ]);
+
+    const rightClicked = await driver.act(target, { kind: "right-click", x: 10, y: 20, foreground: true });
+    expect(rightClicked.delivery).toBe("foreground");
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "click", "--app", "chrome", "--x", "10", "--y", "20",
+      "--mouse-button", "right", "--no-screenshot", "--restore-window", "--json"
+    ]);
+
+    const beforeRejectedScroll = calls.length;
+    await expectOmniError(driver.act(target, { kind: "scroll", x: 15, y: 25 }), "background_unavailable");
+    expect(calls.length).toBe(beforeRejectedScroll);
+    const scrolled = await driver.act(target, { kind: "scroll", x: 15, y: 25, foreground: true });
+    expect(scrolled.delivery).toBe("foreground");
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "scroll", "--app", "chrome", "--x", "15", "--y", "25",
+      "--direction", "down", "--pages", "1", "--no-screenshot", "--restore-window", "--json"
+    ]);
+  });
+
+  it("rejects invalid or missing coordinates before calling upstream", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
+    const target = parseTarget("desktop:app/chrome");
+    await driver.capabilities();
+    const before = calls.length;
+    await expectOmniError(driver.act(target, { kind: "click" }), "invalid_argument");
+    await expectOmniError(driver.act(target, { kind: "right-click" }), "invalid_argument");
+    await expectOmniError(driver.act(target, { kind: "click", x: 5, foreground: true }), "invalid_argument");
+    await expectOmniError(driver.act(target, { kind: "click", x: -1, y: 2, foreground: true }), "invalid_argument");
+    await expectOmniError(driver.act(target, { kind: "scroll", x: Number.NaN, y: 2, foreground: true }), "invalid_argument");
+    expect(calls.length).toBe(before);
+  });
+
+  it("supports snapshot rootRef via --element-index and forwards sessionId to orca commands", async () => {
+    const { exec, calls } = createOrcaSimulator();
+    const driver = new DesktopA11yDriver({ exec, platform: "win32" });
+    const target = parseTarget("desktop:app/chrome");
+
+    await expectOmniError(driver.snapshot(target, { rootRef: "@e1" }), "stale_ref");
+    await driver.snapshot(target);
+    const beforeStale = calls.length;
+    await expectOmniError(driver.snapshot(target, { rootRef: "@e99" }), "stale_ref");
+    expect(calls.length).toBe(beforeStale);
+
+    const beforeRooted = calls.length;
+    const rooted = await driver.snapshot(target, { rootRef: "@e1", sessionId: "s_test" });
+    expect(rooted.refs["@e1"]).toBeDefined();
+    const rootedCall = calls.slice(beforeRooted).find((call) => call.args[1] === "get-app-state");
+    expect(rootedCall?.args).toEqual([
+      "computer", "get-app-state", "--app", "chrome",
+      "--element-index", "42", "--session", "s_test", "--no-screenshot", "--json"
+    ]);
+
+    const clicked = await driver.act(target, { kind: "click", ref: "@e1", sessionId: "s_test" });
+    expect(clicked.delivery).toBe("background");
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "click", "--app", "chrome", "--element-index", "42",
+      "--session", "s_test", "--no-screenshot", "--json"
+    ]);
+
+    await driver.act(target, { kind: "fill", ref: "@e2", text: "query", sessionId: "s_test" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "set-value", "--app", "chrome", "--element-index", "43",
+      "--value", "query", "--session", "s_test", "--no-screenshot", "--json"
+    ]);
+
+    await driver.act(target, { kind: "type", ref: "@e2", text: "more", sessionId: "s_test" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "type-text", "--app", "chrome", "--element-index", "43",
+      "--text", "more", "--session", "s_test", "--no-screenshot", "--json"
+    ]);
+
+    await driver.act(target, { kind: "press", key: "Up", foreground: true, sessionId: "s_test" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "press-key", "--app", "chrome", "--key", "Up",
+      "--session", "s_test", "--no-screenshot", "--json"
+    ]);
+
+    await driver.act(target, { kind: "scroll", ref: "@e1", direction: "down", amount: 300, sessionId: "s_test" });
+    expect(calls.at(-1)?.args).toEqual([
+      "computer", "scroll", "--app", "chrome", "--element-index", "42",
+      "--direction", "down", "--pages", "1", "--session", "s_test", "--no-screenshot", "--json"
+    ]);
   });
 });

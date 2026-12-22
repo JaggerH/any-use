@@ -96,6 +96,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         interactive: z.boolean().optional().describe("Only include interactive elements (plus ancestors)"),
         query: z.string().optional().describe("Case-insensitive text filter; matching nodes keep their ancestors"),
         maxNodes: z.number().int().positive().optional().describe("Maximum node lines before a truncation placeholder"),
+        rootRef: z.string().optional().describe("Optional subtree root ref (@eN from the latest snapshot); scans only that element and its descendants"),
         fullTree: z.boolean().optional().describe("Ignore the previous snapshot and return the full tree"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
@@ -104,6 +105,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
       const envelope = await router.snapshot(args.target, {
         interactive: args.interactive,
         query: args.query,
+        rootRef: args.rootRef,
         maxNodes: args.maxNodes,
         fullTree: args.fullTree,
         sessionId: args.sessionId
@@ -129,6 +131,8 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         key: z.string().optional().describe("Key name for press (Enter, Tab, Escape, ...)"),
         direction: z.enum(["up", "down", "left", "right"]).optional().describe("Scroll direction"),
         amount: z.number().optional().describe("Scroll amount in pixels"),
+        x: z.number().finite().nonnegative().optional().describe("Window-relative logical x coordinate for click/right-click/scroll without a ref (requires foreground)"),
+        y: z.number().finite().nonnegative().optional().describe("Window-relative logical y coordinate for click/right-click/scroll without a ref (requires foreground)"),
         foreground: z.boolean().optional().describe("Bring the target to the foreground when supported"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
@@ -142,6 +146,8 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         key: args.key,
         direction: args.direction,
         amount: args.amount,
+        x: args.x,
+        y: args.y,
         foreground: args.foreground,
         sessionId: args.sessionId
       });

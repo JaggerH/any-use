@@ -118,7 +118,8 @@ function snapshotCacheKey(canonical: string, opts: SnapshotRequestOptions): stri
     interactive: opts.interactive === true,
     query: (opts.query ?? "").trim().toLowerCase(),
     maxNodes: opts.maxNodes ?? null,
-    maxDepth: opts.maxDepth ?? null
+    maxDepth: opts.maxDepth ?? null,
+    rootRef: (opts.rootRef ?? "").trim()
   };
   return `${canonical}|${JSON.stringify(filters)}`;
 }

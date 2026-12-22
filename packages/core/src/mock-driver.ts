@@ -489,6 +489,18 @@ export class MockDriver implements OmniDriver {
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const world = this.readWorld();
+    if (opts.rootRef !== undefined && opts.rootRef.trim() !== "") {
+      const normalized = this.normalizeRef(opts.rootRef);
+      const canonical = formatTarget(target);
+      const state = world.lastSnapshots[canonical];
+      if (state === undefined || !state.entries.some((item) => item.ref === normalized)) {
+        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+          retryable: true,
+          sideEffectDelivered: "no",
+          hint: "Take a fresh snapshot and pass one of its current @eN refs as rootRef."
+        });
+      }
+    }
     const result = buildSnapshot(this.treeFor(world, target), {
       interactive: opts.interactive,
       query: opts.query,
@@ -598,6 +610,32 @@ export class MockDriver implements OmniDriver {
     const world = this.readWorld();
     this.applyDueEffects(world);
     const page = this.getPage(world, target);
+    const hasCoords = req.x !== undefined || req.y !== undefined
+    if (hasCoords) {
+      if (
+        typeof req.x !== "number" ||
+        typeof req.y !== "number" ||
+        !Number.isFinite(req.x) ||
+        !Number.isFinite(req.y) ||
+        req.x < 0 ||
+        req.y < 0
+      ) {
+        throw new OmniError("invalid_argument", 'Coordinates require finite non-negative numeric "x" and "y".');
+      }
+      if (kind === "click" || kind === "right-click" || kind === "scroll") {
+        if (req.foreground !== true) {
+          throw new OmniError(
+            "background_unavailable",
+            "This desktop action only supports foreground coordinates/input and cannot run in the background.",
+            {
+              retryable: true,
+              sideEffectDelivered: "no",
+              hint: "Pass foreground:true only with explicit user approval."
+            }
+          );
+        }
+      }
+    }
     let result: ActResult;
     switch (kind) {
       case "click":
@@ -637,6 +675,13 @@ export class MockDriver implements OmniDriver {
   }
 
   private click(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
+    if ((req.ref === undefined || req.ref.trim() === "") && typeof req.x === "number" && typeof req.y === "number") {
+      return {
+        kind: req.kind,
+        sideEffectDelivered: "yes",
+        message: `Clicked (${req.x}, ${req.y}) on ${page.kind} target.`
+      };
+    }
     const resolved = this.resolveChecked(world, target, page, req);
     const { ref, key, node } = resolved;
     if (page.kind === "desktop") {
@@ -716,6 +761,14 @@ export class MockDriver implements OmniDriver {
   }
 
   private rightClick(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
+    if ((req.ref === undefined || req.ref.trim() === "") && typeof req.x === "number" && typeof req.y === "number") {
+      return {
+        kind: req.kind,
+        sideEffectDelivered: "yes",
+        message: `Right-clicked (${req.x}, ${req.y}) on ${page.kind} target.`,
+        data: { x: req.x, y: req.y, contextMenu: true }
+      };
+    }
     const resolved = this.resolveChecked(world, target, page, req);
     const { ref, key, node } = resolved;
     if (page.kind === "browser" && key === "challenge") {

@@ -223,6 +223,15 @@ function parseInteger(value: string, name: string): number {
   return parsed;
 }
 
+function parseCoordinate(value: string, name: string): number {
+  const trimmed = value.trim();
+  const parsed = Number(trimmed);
+  if (trimmed === "" || !Number.isFinite(parsed) || parsed < 0) {
+    throw new OmniError("invalid_argument", `${name} must be a finite non-negative number, got "${value}"`);
+  }
+  return parsed;
+}
+
 function sessionsFilePath(io: CliIO): string {
   const override = io.env.OMNI_USE_SESSIONS_FILE;
   if (override !== undefined && override.trim() !== "") return override;
@@ -301,10 +310,10 @@ Commands:
   targets [--surface <surface>] [--capabilities] [--json] [--mock]
       List controllable targets with Target URIs and optional capability self-check.
 
-  snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--full-tree] [--json] [--mock]
-      Print the accessibility tree with @eN refs; incremental treeDiff on repeat calls.
+  snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--root @eN] [--full-tree] [--json] [--mock]
+      Print the accessibility tree with @eN refs; --root limits to one subtree; incremental treeDiff on repeat calls.
 
-  act <target> <kind> [--ref @e1] [--text <text>] [--url <url>] [--key <key>]
+  act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--url <url>] [--key <key>]
       [--direction up|down|left|right] [--amount <px>] [--foreground] [--json] [--mock]
       Atomic action: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover.
 
@@ -463,6 +472,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
     { name: "interactive", alias: "i", type: "boolean" },
     { name: "query", type: "string" },
     { name: "max-nodes", type: "string" },
+    { name: "root", type: "string" },
     { name: "full-tree", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
@@ -487,6 +497,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
     interactive: getBool(parsed, "interactive"),
     ...(getString(parsed, "query") !== undefined ? { query: getString(parsed, "query") } : {}),
     ...(maxNodes !== undefined ? { maxNodes } : {}),
+    ...(getString(parsed, "root") !== undefined ? { rootRef: getString(parsed, "root") } : {}),
     fullTree: getBool(parsed, "full-tree"),
     sessionId: getString(parsed, "session")
   });
@@ -506,6 +517,8 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     { name: "key", type: "string" },
     { name: "direction", type: "string" },
     { name: "amount", type: "string" },
+    { name: "x", type: "string" },
+    { name: "y", type: "string" },
     { name: "foreground", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
@@ -530,6 +543,17 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     }
   }
   const direction = getString(parsed, "direction");
+  let x: number | undefined;
+  let y: number | undefined;
+  for (const [flagName, setter] of [["x", (value: number) => { x = value; }], ["y", (value: number) => { y = value; }]] as const) {
+    const raw = getString(parsed, flagName);
+    if (raw === undefined) continue;
+    try {
+      setter(parseCoordinate(raw, `--${flagName}`));
+    } catch (error) {
+      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+    }
+  }
   const router = routerFromParsed(io, parsed, json, target);
   if (typeof router === "number") return router;
   const envelope = await router.act(target, {
@@ -540,6 +564,8 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     key: getString(parsed, "key"),
     ...(direction !== undefined ? { direction: direction as "up" | "down" | "left" | "right" } : {}),
     ...(amount !== undefined ? { amount } : {}),
+    ...(x !== undefined ? { x } : {}),
+    ...(y !== undefined ? { y } : {}),
     ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {}),
     sessionId: getString(parsed, "session")
   });
