@@ -29,27 +29,29 @@ targets  →  snapshot  →  act  →  wait  →  snapshot
 | iOS | `ios:sim/<udid>`, `ios:device/<udid>` |
 | Remote relay | `remote:<host>/<innerTarget>` (e.g. `remote:cortana/browser:chrome:123`) |
 
-## Official upstream preinstall (all four surfaces)
+## Bundled official upstream engines (all four surfaces)
 
-| Surface | Official upstream engine(s) | Install / enable command |
+Official upstream engines ship **inside omni-use** — install only `omni-use`; no separate global `agent-browser`, `agent-desktop`, `chrome-devtools-mcp` or `mobile-mcp` install is required. Drivers resolve the bundled JS entrypoints from `node_modules` and run them with `node`, identically on Windows/Linux/macOS.
+
+| Surface | Bundled official upstream engine(s) | Enable / optional fallback |
 | --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI (default) · Google `chrome-devtools-mcp` | `npm i -g agent-browser`, then enable `chrome://inspect/#remote-debugging` (or pass `--cdp-url`); alternate: `npx -y chrome-devtools-mcp@latest --autoConnect` |
-| Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | Install one: `npm i -g agent-desktop`, `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`), or Orca with `orca computer --help`; grant Accessibility + Screen Recording |
-| Android | `@mobilenext/mobile-mcp` | `npx -y @mobilenext/mobile-mcp@latest`; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
-| iOS | `@mobilenext/mobile-mcp` | `npx -y @mobilenext/mobile-mcp@latest`; install Xcode and boot an iOS Simulator or connect a paired device |
+| Browser | Vercel `agent-browser` CLI (default) · Google `chrome-devtools-mcp` | Enable remote debugging in Chrome/Edge at `chrome://inspect/#remote-debugging` (or pass `--cdp-url`); no global install needed (optional fallback: `npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`) |
+| Desktop | `agent-desktop` (bundled) · `open-computer-use` (`ocu`) · `orca computer` | Bundled `agent-desktop` is used automatically; grant Accessibility + Screen Recording. Optional alternates: `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`) or Orca with `orca computer --help` |
+| Android | `@mobilenext/mobile-mcp` (bundled) | Install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
+| iOS | `@mobilenext/mobile-mcp` (bundled) | Install Xcode and boot an iOS Simulator or connect a paired device |
 
 ## CLI cheat sheet
 
 ```bash
 omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json]
 omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--root @eN] [--full-tree] [--json]
-omni-use act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--foreground] [--json]
+omni-use act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--expression <js>] [--file <path>]... [--selector <css>] [--foreground] [--json]
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
 omni-use session acquire|release|list|status [target] [--foreground] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
 omni-use doctor [--json]
-omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
-omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
+omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--mock]
+omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--mock]
 omni-use skills print
 omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
 ```
@@ -58,7 +60,9 @@ Target commands also accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and repeat
 
 Add `--mock` to any target command for the offline demo driver (no browser or desktop needed).
 
-Action kinds: `click`, `right-click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`. Desktop `click`/`right-click`/`scroll` can target window-relative logical coordinates with `--x <n> --y <n>` instead of `--ref`; coordinate actions require `foreground: true` (or a foreground session lease) and otherwise fail with `background_unavailable`.
+Relay/MCP are default-safe for high-risk browser primitives: `eval` is denied unless started with `--allow-eval` or `OMNI_USE_ALLOW_EVAL=1`; `upload` is denied unless `--upload-dir <dir>` (repeatable) or `OMNI_USE_UPLOAD_DIRS` is set. Paths are canonicalized (symlinks/`..`) and must remain inside allowed directories; violations return `permission_denied`. CLI `act` accepts the same `--allow-eval` / `--upload-dir` flags. `targets` without `--surface` tolerates unavailable surfaces, returning ready targets plus `data.unavailable`.
+
+Action kinds: `click`, `right-click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`, `tab-open` (`--url`), `tab-close`, `eval` (`--expression <js>`), `upload` (`--ref` or `--selector`, repeatable `--file <path>`). Desktop `click`/`right-click`/`scroll` can target window-relative logical coordinates with `--x <n> --y <n>` instead of `--ref`; coordinate actions require `foreground: true` (or a foreground session lease) and otherwise fail with `background_unavailable`.
 
 ## MCP tools (exactly six)
 

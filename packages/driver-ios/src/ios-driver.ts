@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { isAbsolute, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
@@ -6,6 +7,7 @@ import {
   OMNI_ERROR_CODES,
   OmniError,
   buildSnapshot,
+  resolveBundledNodeBin,
   type A11yNode,
   type ActRequest,
   type ActResult,
@@ -25,6 +27,7 @@ import {
 
 export const MOBILE_MCP_ARGS = ["-y", "@mobilenext/mobile-mcp@latest"];
 export const MOBILE_MCP_INSTALL_HINT =
+  'Official @mobilenext/mobile-mcp is bundled inside omni-use, so no separate global install is required (optional fallback/override: `npx -y @mobilenext/mobile-mcp@latest`; MCP config command `npx`, args `["-y", "@mobilenext/mobile-mcp@latest"]`). Requires Xcode + an iOS Simulator (or a paired physical iOS device).';
   'Official upstream missing: run `npx -y @mobilenext/mobile-mcp@latest` (one-line MCP config: command `npx`, args `["-y", "@mobilenext/mobile-mcp@latest"]`). Requires Xcode + an iOS Simulator (or a paired physical iOS device).';
 
 export interface MobileMcpToolResult {
@@ -60,11 +63,11 @@ const defaultExec: MobileExecFn = (command, args, options = {}) =>
   });
 
 export async function createMobileMcpCaller(
-  options: { command?: string; args?: string[] } = {}
+  options: { command?: string; args?: string[]; prefixArgs?: string[] } = {}
 ): Promise<MobileMcpCaller & { close(): Promise<void> }> {
   const transport = new StdioClientTransport({
     command: options.command ?? "npx",
-    args: options.args ?? MOBILE_MCP_ARGS
+    args: [...(options.prefixArgs ?? []), ...(options.args ?? MOBILE_MCP_ARGS)]
   });
   const client = new Client({ name: "omni-use-driver-mobile", version: "0.1.0" });
   await client.connect(transport);
@@ -553,10 +556,49 @@ export interface MobileDriverOptions {
   detect?: () => boolean | Promise<boolean>;
   command?: string;
   args?: string[];
+  prefixArgs?: string[];
   exec?: MobileExecFn;
+  env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+}
+
+export interface ResolvedMobileMcpBin {
+  command: string;
+  args: string[];
+  prefixArgs: string[];
+  bundled: boolean;
+}
+
+const MOBILE_MCP_BIN_ENV = "OMNI_USE_MOBILE_MCP_BIN";
+
+/** Resolve the bundled `@mobilenext/mobile-mcp` entrypoint (or explicit override). */
+export function resolveMobileMcpBin(options: MobileDriverOptions = {}): ResolvedMobileMcpBin | null {
+  if (options.command !== undefined || options.args !== undefined || options.prefixArgs !== undefined) {
+    return {
+      command: options.command ?? "npx",
+      args: options.args ?? MOBILE_MCP_ARGS,
+      prefixArgs: options.prefixArgs ?? [],
+      bundled: false
+    };
+  }
+  const raw = options.env?.[MOBILE_MCP_BIN_ENV] ?? process.env[MOBILE_MCP_BIN_ENV];
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const bin = raw.trim();
+    if (/\.(?:[cm]?js)$/i.test(bin)) {
+      const abs = isAbsolute(bin) ? bin : resolve(bin);
+      return { command: process.execPath, args: [], prefixArgs: [abs], bundled: false };
+    }
+    return { command: bin, args: [], prefixArgs: [], bundled: false };
+  }
+  if (options.exec === undefined) {
+    const bundled = resolveBundledNodeBin("@mobilenext/mobile-mcp", "lib/index.js", import.meta.url);
+    if (bundled !== undefined) {
+      return { command: bundled.command, args: [], prefixArgs: bundled.prefixArgs, bundled: true };
+    }
+  }
+  return null;
 }
 
 export interface MobileDriverCapabilities extends DriverCapabilities {
@@ -574,10 +616,12 @@ abstract class MobileBase implements OmniDriver {
   private owned: (MobileMcpCaller & { close(): Promise<void> }) | undefined;
   private detection?: Promise<boolean>;
   private readonly refs = new Map<string, Map<string, A11yNode>>();
+  private readonly resolvedBin: ResolvedMobileMcpBin | null;
 
   constructor(opts: MobileDriverOptions = {}) {
     this.opts = opts;
     this.caller = opts.caller;
+    this.resolvedBin = resolveMobileMcpBin(opts);
   }
 
   protected abstract hint(): string;
@@ -586,16 +630,31 @@ abstract class MobileBase implements OmniDriver {
   private async available(): Promise<boolean> {
     if (this.opts.caller !== undefined) return true;
     if (this.detection === undefined) {
-      this.detection = (async () =>
-        this.opts.detect !== undefined
-          ? Boolean(await this.opts.detect())
-          : (
-              await (this.opts.exec ?? defaultExec)(
-                "npx",
-                ["--no-install", "@mobilenext/mobile-mcp", "--help"],
-                { timeoutMs: this.opts.timeoutMs ?? 5000 }
-              )
-            ).exitCode === 0)();
+      this.detection = (async () => {
+        if (this.opts.detect !== undefined) return Boolean(await this.opts.detect());
+        const exec = this.opts.exec ?? defaultExec;
+        const timeoutMs = this.opts.timeoutMs ?? 5000;
+        if (
+          this.opts.exec === undefined &&
+          this.resolvedBin !== null
+        ) {
+          return (
+            await exec(this.resolvedBin.command, [...this.resolvedBin.prefixArgs, "--help"], { timeoutMs })
+          ).exitCode === 0;
+        }
+        if (this.opts.exec !== undefined && this.opts.command !== undefined) {
+          return (
+            await exec(
+              this.resolvedBin?.command ?? this.opts.command,
+              [...(this.resolvedBin?.prefixArgs ?? []), "--help"],
+              { timeoutMs }
+            )
+          ).exitCode === 0;
+        }
+        return (
+          await exec("npx", ["--no-install", "@mobilenext/mobile-mcp", "--help"], { timeoutMs })
+        ).exitCode === 0;
+      })();
     }
     return this.detection;
   }
@@ -614,8 +673,9 @@ abstract class MobileBase implements OmniDriver {
     await this.requireAvailable();
     if (this.caller === undefined) {
       this.owned = await createMobileMcpCaller({
-        command: this.opts.command,
-        args: this.opts.args
+        command: this.resolvedBin?.command ?? this.opts.command,
+        args: this.resolvedBin?.args ?? this.opts.args,
+        ...(this.resolvedBin !== null ? { prefixArgs: this.resolvedBin.prefixArgs } : {})
       });
       this.caller = this.owned;
     }
@@ -643,7 +703,7 @@ abstract class MobileBase implements OmniDriver {
       installed,
       upstream: "@mobilenext/mobile-mcp",
       notes: installed
-        ? "Thin official wrapper around @mobilenext/mobile-mcp; no self-built ADB/uiautomator/simctl/WDA engine."
+        ? "Thin official wrapper around @mobilenext/mobile-mcp (bundled inside omni-use); no self-built ADB/uiautomator/simctl/WDA engine."
         : `Official @mobilenext/mobile-mcp not found. ${this.hint()}`
     };
   }

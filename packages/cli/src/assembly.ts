@@ -239,10 +239,10 @@ export function createDefaultDrivers(
   options: AssemblyOptions = {}
 ): DefaultDrivers {
   return {
-    browser: createBrowserDriver(resolveBrowserDriverOptions(io, options)),
+    browser: createBrowserDriver({ ...resolveBrowserDriverOptions(io, options), env: io.env }),
     desktop: new DesktopA11yDriver({ env: io.env }),
-    android: createAndroidDriver(),
-    ios: createIosDriver()
+    android: createAndroidDriver({ env: io.env }),
+    ios: createIosDriver({ env: io.env })
   };
 }
 

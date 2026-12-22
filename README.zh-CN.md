@@ -27,17 +27,19 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 ## 官方上游薄封装哲学（Thin Official Upstream Wrapper）
 
-**原则：直接薄封装官方/主流上游引擎，严禁手搓半成品底层引擎。**
+**原则：直接薄封装并内置官方/主流上游引擎，严禁手搓半成品底层引擎。**
 
-| 端 | 官方/主流上游引擎 | omni-use 驱动 | 前置安装 / 开启命令 |
+**官方上游引擎已内置在 `omni-use` 中**——只需安装 `omni-use`，无需单独全局安装 `agent-browser`、`agent-desktop`、`chrome-devtools-mcp` 或 `mobile-mcp`。各驱动通过 `createRequire` 从 `node_modules` 解析内置 JS 入口，并用 `process.execPath` 启动（`node <entry> ...`），在 Windows / Linux / macOS 上行为一致，不依赖 PATH shim 或 `npx -y` 冷启动。显式 `options.bin` / `command` / 环境变量覆盖以及系统 PATH / `npx` 仍作为回退保留。
+
+| 端 | 内置官方/主流上游引擎 | omni-use 驱动 | 开启 / 可选回退 |
 | --- | --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`）· Google `chrome-devtools-mcp`（`npx -y chrome-devtools-mcp@latest --autoConnect`） | `@omni-use/driver-browser` | `npm i -g agent-browser`，然后在 `chrome://inspect/#remote-debugging` 开启远程调试（或传 `--cdp-url`）；备选 `npx -y chrome-devtools-mcp@latest --autoConnect` |
-| Desktop | `agent-desktop` · `open-computer-use`（`ocu`）· `orca computer` | `@omni-use/driver-desktop` | 安装任一：`npm i -g agent-desktop`、`npm i -g open-computer-use`（通过 `open-computer-use mcp` / `ocu mcp` 提供 stdio MCP）或已安装 `orca computer` 的 Orca；授予辅助功能 + 屏幕录制权限 |
-| Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | `npx -y @mobilenext/mobile-mcp@latest`；安装 Android platform-tools（`adb`），并启动已开 USB 调试的模拟器/真机 |
-| iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | `npx -y @mobilenext/mobile-mcp@latest`；安装 Xcode，并启动 iOS 模拟器或连接已配对设备 |
+| Browser | Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`）· Google `chrome-devtools-mcp`（`--autoConnect`） | `@omni-use/driver-browser` | 在 `chrome://inspect/#remote-debugging` 开启 Chrome/Edge 远程调试（或传 `--cdp-url`），无需全局安装（可选回退：`npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`） |
+| Desktop | `agent-desktop` · `open-computer-use`（`ocu`）· `orca computer` | `@omni-use/driver-desktop` | 自动使用内置 `agent-desktop`；授予辅助功能 + 屏幕录制权限。可选备选：`npm i -g open-computer-use`（通过 `open-computer-use mcp` / `ocu mcp` 提供 stdio MCP）或已安装 `orca computer` 的 Orca |
+| Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | 已内置；安装 Android platform-tools（`adb`），并启动已开 USB 调试的模拟器/真机 |
+| iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | 已内置；安装 Xcode，并启动 iOS 模拟器或连接已配对设备 |
 
 - 驱动只做极薄适配：调用官方 CLI / MCP 工具，再归一化为 Target URI、`@eN` 引用 + `treeDiff`（核心 `buildSnapshot`）、动作、等待、截图与统一错误码。
-- `capabilities()` 自动探测并回报 `installed: true/false` 与官方安装命令；Chrome/Edge 需按提示开启 `chrome://inspect/#remote-debugging` 或传入 CDP URL。
+- `capabilities()` 自动探测并回报 `installed: true/false`、实际上游引擎与内置/PATH 状态；Chrome/Edge 需按提示开启 `chrome://inspect/#remote-debugging` 或传入 CDP URL。
 - 上游缺失时明确返回 `unsupported_capability` 与一键配置指引，绝不悄悄退回半成品自研实现。
 - 全部测试离线：可注入 `ExecCommandFn` / `McpToolCaller`，配合假本地子进程与 MCP `InMemoryTransport`，零真实浏览器/手机/外网依赖。
 
@@ -64,19 +66,21 @@ node packages/cli/dist/bin.js wait browser:chrome:1 --text "Order placed" --time
 ```bash
 omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json] [--mock]
 omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--full-tree] [--json] [--mock]
-omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--foreground] [--json] [--mock]
+omni-use act <target> <kind> [--ref @e1] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--expression <js>] [--file <path>]... [--selector <css>] [--foreground] [--json] [--mock]
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"按钮名"] [--timeout <ms>] [--json] [--mock]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
 omni-use session acquire|release|list|status [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
 omni-use doctor [--json]
-omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]
+omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--mock]
 omni-use skills print
 omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
-omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--mock]
+omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--mock]
 ```
 
 - `--json` 始终输出单个 JSON Envelope；成功退出码 `0`，失败退出码 `1`。
-- 动作类型：`click`、`right-click`、`type`（追加）、`fill`（覆盖）、`press`/`key`、`scroll`、`navigate`/`goto`/`open`、`focus`、`hover`。
+- `targets` 不带 `--surface` 时容忍单端失败：返回可用端设备，失败端记录在 `data.unavailable`；显式 `--surface <name>` 仍会明确报错。
+- Relay/MCP 默认安全：`eval` 默认拒绝，需 `--allow-eval` 或 `OMNI_USE_ALLOW_EVAL=1` 开启；`upload` 默认拒绝，需 `--upload-dir <dir>`（可重复）或 `OMNI_USE_UPLOAD_DIRS`（按路径分隔符拆分）配置允许目录。路径会解析符号链接与 `..` 并校验必须位于允许目录内。CLI `act` 同样支持 `--allow-eval` / `--upload-dir`。
+- 动作类型：`click`、`right-click`、`type`（追加）、`fill`（覆盖）、`press`/`key`、`scroll`、`navigate`/`goto`/`open`、`focus`、`hover`、`tab-open`（`--url`）、`tab-close`、`eval`（`--expression <js>`）、`upload`（`--ref`/`--selector` + 可重复 `--file <path>`）。
 - 目标命令支持 `--cdp-url <url>`（或 `OMNI_USE_CDP_URL`）与 `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp`。
 - 远端目标 `remote:<host>/<innerTarget>` 通过可重复的 `--relay <host>=<url>[,token=<secret>]` 或 `OMNI_USE_RELAYS`（JSON 主机映射）转发；`--mock` 为离线演示驱动（Browser + Desktop），状态持久化在 `~/.omni-use/`，多命令流程可连贯执行。
 

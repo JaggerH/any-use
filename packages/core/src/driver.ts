@@ -36,7 +36,11 @@ export const ACT_KINDS = [
   "goto",
   "open",
   "focus",
-  "hover"
+  "hover",
+  "tab-open",
+  "tab-close",
+  "eval",
+  "upload"
 ] as const;
 
 export type ActKind = (typeof ACT_KINDS)[number];
@@ -53,6 +57,12 @@ export interface ActRequest {
   x?: number;
   y?: number;
   foreground?: boolean;
+  /** JavaScript expression/script for the `eval` action. */
+  expression?: string;
+  /** File paths on the browser host for the `upload` action. */
+  paths?: string[];
+  /** Optional CSS selector for `upload` (or CSS-selector recipe bridging). */
+  selector?: string;
   /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
   sessionId?: string;
 }

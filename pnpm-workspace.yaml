@@ -3,3 +3,9 @@ packages:
 
 allowBuilds:
   esbuild: true
+  # These upstream packages ship cross-platform native binaries in their
+  # packages; their postinstall scripts only re-link optional GLIBC wrappers or
+  # try to download. Launchers handle linking on first run, so skip scripts to
+  # keep installs deterministic, offline-safe, and CI-friendly.
+  agent-browser: false
+  agent-desktop: false

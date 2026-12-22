@@ -40,6 +40,7 @@ import {
 export interface ChromeDevtoolsMcpCallerOptions {
   command?: string;
   args?: string[];
+  prefixArgs?: string[];
 }
 
 /** Default stdio MCP client for official Google `chrome-devtools-mcp`. */
@@ -48,7 +49,10 @@ export async function createChromeDevtoolsMcpCaller(
 ): Promise<McpToolCaller & { close(): Promise<void> }> {
   const transport = new StdioClientTransport({
     command: options.command ?? "npx",
-    args: options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"]
+    args: [
+      ...(options.prefixArgs ?? []),
+      ...(options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"])
+    ]
   });
   const client = new Client({ name: "omni-use-driver-browser", version: "0.1.0" });
   await client.connect(transport);
@@ -70,6 +74,7 @@ export interface ChromeDevtoolsMcpOptions {
   caller?: McpToolCaller;
   command: string;
   args: string[];
+  prefixArgs?: string[];
   exec: ExecCommandFn;
   timeoutMs: number;
 }
@@ -116,6 +121,51 @@ function parsePagesText(text: string): Array<Record<string, unknown>> {
   return pages;
 }
 
+function parseEvaluateScriptResult(result: McpToolResult): unknown {
+  const text = mcpText(result);
+  const data = mcpData(result);
+  if (isRecord(data)) {
+    for (const key of ["result", "value"]) {
+      if (Object.prototype.hasOwnProperty.call(data, key)) return data[key];
+    }
+  }
+  const fence = /```json\s*\n?([\s\S]*?)\n?```/.exec(text);
+  const raw = (fence?.[1] ?? "").trim();
+  if (raw !== "") {
+    if (raw === "null") return null;
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch {
+      return raw;
+    }
+  }
+  const trimmed = text.trim();
+  if (trimmed !== "") {
+    try {
+      return JSON.parse(trimmed) as unknown;
+    } catch {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function requireUploadPaths(req: ActRequest): string[] {
+  if (!Array.isArray(req.paths) || req.paths.length === 0) {
+    throw new OmniError("invalid_argument", 'act "upload" requires non-empty "paths"', {
+      hint: "Pass one or more file paths (CLI: repeatable --file <path>)."
+    });
+  }
+  const paths: string[] = [];
+  for (const item of req.paths) {
+    if (typeof item !== "string" || item.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "upload" requires non-empty string "paths"');
+    }
+    paths.push(item);
+  }
+  return paths;
+}
+
 /**
  * Thin wrapper around official Google `chrome-devtools-mcp` (v1.17.0).
  *
@@ -135,6 +185,13 @@ export class ChromeDevtoolsMcpUpstream {
 
   async available(): Promise<boolean> {
     if (this.opts.caller !== undefined) return true;
+    if ((this.opts.prefixArgs ?? []).length > 0) {
+      return (
+        await this.opts.exec(this.opts.command, [...(this.opts.prefixArgs ?? []), "--version"], {
+          timeoutMs: 5000
+        })
+      ).exitCode === 0;
+    }
     return (
       await this.opts.exec("npx", ["--no-install", "chrome-devtools-mcp", "--version"], {
         timeoutMs: 5000
@@ -154,7 +211,8 @@ export class ChromeDevtoolsMcpUpstream {
     if (this.caller === undefined) {
       this.ownedCaller = await createChromeDevtoolsMcpCaller({
         command: this.opts.command,
-        args: this.opts.args
+        args: this.opts.args,
+        ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {})
       });
       this.caller = this.ownedCaller;
     }
@@ -282,12 +340,160 @@ export class ChromeDevtoolsMcpUpstream {
     return { result: buildSnapshot(nodes, opts), nodes };
   }
 
+  private async openTab(req: ActRequest): Promise<ActResult> {
+    const url = typeof req.url === "string" && req.url.trim() !== "" ? req.url.trim() : "about:blank";
+    const knownIds = new Set(this.pageIdByTab.values());
+    const result = await this.tool("new_page", {
+      url,
+      background: req.foreground !== true
+    });
+    const pages = this.parsePagesResult(result);
+    for (const page of pages) {
+      this.pageIdByTab.set(page.id, page.pageId);
+      this.pageIdByTab.set(String(page.pageId), page.pageId);
+    }
+    const urlMatches = pages.filter((page) => page.url === url);
+    let created =
+      (req.foreground !== false ? urlMatches.find((page) => page.selected) : undefined) ??
+      urlMatches.find((page) => !knownIds.has(page.pageId)) ??
+      urlMatches[urlMatches.length - 1];
+    let pageId: number | undefined = created?.pageId;
+    if (pageId === undefined) {
+      const data = mcpData(result);
+      if (isRecord(data)) {
+        pageId = num(data.pageId) ?? num(data.newPageId) ?? num(data.id);
+      }
+    }
+    if (pageId === undefined) {
+      const listed = await this.listPages();
+      const candidates = listed.filter((page) => page.url === url);
+      const chosen =
+        candidates.find((page) => !knownIds.has(page.pageId)) ??
+        candidates[candidates.length - 1] ??
+        listed.find((page) => page.selected) ??
+        listed[listed.length - 1];
+      pageId = chosen?.pageId;
+      created = chosen;
+    }
+    if (pageId === undefined) {
+      throw new OmniError("internal_error", "chrome-devtools-mcp new_page returned no pageId.");
+    }
+    assertNoChallenge(mcpText(result));
+    const tabId = String(pageId);
+    this.pageIdByTab.set(tabId, pageId);
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: `chrome-devtools-mcp new_page completed`,
+      data: {
+        upstream: "chrome-devtools-mcp",
+        tool: "new_page",
+        tabId,
+        pageId,
+        target: `browser:${this.opts.browser}:${pageId}`,
+        url: created?.url ?? url
+      }
+    };
+  }
+
+  private async closeTab(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
+    const tabId = target.tabId;
+    if (tabId === undefined || tabId.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:1', {
+        hint: "Pass the tab id returned by tab-open or listed by targets."
+      });
+    }
+    const pageId = await this.pageIdFor(target);
+    const result = await this.tool("close_page", { pageId });
+    this.pageIdByTab.delete(tabId);
+    assertNoChallenge(mcpText(result));
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: "chrome-devtools-mcp close_page completed",
+      data: {
+        upstream: "chrome-devtools-mcp",
+        tool: "close_page",
+        closed: true,
+        tabId,
+        pageId
+      }
+    };
+  }
+
+  private async evalScript(
+    target: BrowserTarget,
+    req: ActRequest,
+    pageId: number
+  ): Promise<ActResult> {
+    const expression = req.expression ?? req.text;
+    if (typeof expression !== "string" || expression.trim() === "") {
+      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+        hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
+      });
+    }
+    await this.selectPage(target, pageId);
+    const result = await this.tool("evaluate_script", {
+      pageId,
+      format: "script",
+      function: expression
+    });
+    const value = parseEvaluateScriptResult(result);
+    // The returned value is page data (untrusted): never scan it for challenge markers.
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: "chrome-devtools-mcp evaluate_script completed",
+      data: { upstream: "chrome-devtools-mcp", tool: "evaluate_script", value: value ?? null }
+    };
+  }
+
+  private async uploadFiles(
+    target: BrowserTarget,
+    req: ActRequest,
+    upstreamRef: string | undefined,
+    paths: string[],
+    pageId: number
+  ): Promise<ActResult> {
+    const uid = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
+    if (uid === undefined) {
+      throw new OmniError("invalid_argument", 'act "upload" requires --ref from the latest snapshot.', {
+        hint:
+          req.selector !== undefined
+            ? "chrome-devtools-mcp upload targets snapshot uids; pass the @eN ref of the file input (CSS --selector is only supported by agent-browser)."
+            : "Run snapshot first and pass the @eN ref of the file input."
+      });
+    }
+    await this.selectPage(target, pageId);
+    await this.tool("upload_file", { pageId, uid, filePaths: paths });
+    return {
+      kind: req.kind,
+      ...(req.ref !== undefined ? { ref: req.ref } : {}),
+      sideEffectDelivered: "yes",
+      message: "chrome-devtools-mcp upload_file completed",
+      data: { upstream: "chrome-devtools-mcp", tool: "upload_file", paths }
+    };
+  }
+
   async act(
     target: BrowserTarget,
     req: ActRequest,
     upstreamRef: string | undefined
   ): Promise<ActResult> {
+    if (req.kind === "tab-open") return this.openTab(req);
+    if (req.kind === "tab-close") return this.closeTab(target, req);
+    const uploadPaths = req.kind === "upload" ? requireUploadPaths(req) : [];
+    const expression = req.expression ?? req.text;
+    if (req.kind === "eval" && (typeof expression !== "string" || expression.trim() === "")) {
+      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+        hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
+      });
+    }
     const pageId = await this.pageIdFor(target);
+    if (req.kind === "eval") return this.evalScript(target, req, pageId);
+    if (req.kind === "upload") {
+      return this.uploadFiles(target, req, upstreamRef, uploadPaths, pageId);
+    }
     await this.selectPage(target, pageId);
     const uid =
       upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
@@ -382,7 +588,7 @@ export class ChromeDevtoolsMcpUpstream {
           `Action kind "${req.kind}" is not mapped to chrome-devtools-mcp.`,
           {
             hint:
-              "click, right-click (unsupported upstream), type, fill, press, key, scroll (up/down), navigate, goto, open and hover are mapped; use agent-browser for focus."
+              "click, right-click (unsupported upstream), type, fill, press, key, scroll (up/down), navigate, goto, open, hover, tab-open, tab-close, eval and upload are mapped; use agent-browser for focus."
           }
         );
     }

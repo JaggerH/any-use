@@ -26,5 +26,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
+  },
+  "optionalDependencies": {
+    "agent-desktop": "^1.4.1"
   }
 }

@@ -5,7 +5,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import type { OmniEnvelope, OmniRouter } from "@omni-use/core";
+import {
+  assertActSecurity,
+  resolveServerActSecurity,
+  toErrorEnvelope,
+  type ActSecurityPolicy,
+  type OmniEnvelope,
+  type OmniRouter
+} from "@omni-use/core";
 
 /** The strictly limited set of six MCP tools exposed by omni-use. */
 export const OMNI_MCP_TOOL_NAMES = [
@@ -30,6 +37,8 @@ export const HTTP_HEADERS_TIMEOUT_MS = 125_000;
 export interface CreateOmniMcpServerOptions {
   name?: string;
   version?: string;
+  /** Default-safe policy for `eval`/`upload`; omitted means deny both. */
+  security?: ActSecurityPolicy;
 }
 
 export interface OmniMcpTextContent {
@@ -61,6 +70,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
     name: options.name ?? MCP_SERVER_NAME,
     version: options.version ?? MCP_SERVER_VERSION
   });
+  const actSecurity = resolveServerActSecurity(options.security);
 
   server.registerTool(
     "omni_targets",
@@ -119,12 +129,12 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
     {
       title: "Act on a target",
       description:
-        "Perform one atomic action on a target using refs from the latest snapshot: click, type, fill, press, key, scroll, navigate, goto, open, focus or hover. Returns a structured envelope with sideEffectDelivered so failures are never ambiguous.",
+        "Perform one atomic action on a target using refs from the latest snapshot: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval or upload. Returns a structured envelope with sideEffectDelivered so failures are never ambiguous.",
       inputSchema: {
         target: z.string().describe("Target URI from omni_targets"),
         kind: z
           .string()
-          .describe("Action kind: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover"),
+          .describe("Action kind: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload"),
         ref: z.string().optional().describe("@eN ref from the latest omni_snapshot"),
         text: z.string().optional().describe("Text to type/fill"),
         url: z.string().optional().describe("URL for navigate/goto/open"),
@@ -133,12 +143,15 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         amount: z.number().optional().describe("Scroll amount in pixels"),
         x: z.number().finite().nonnegative().optional().describe("Window-relative logical x coordinate for click/right-click/scroll without a ref (requires foreground)"),
         y: z.number().finite().nonnegative().optional().describe("Window-relative logical y coordinate for click/right-click/scroll without a ref (requires foreground)"),
+        expression: z.string().optional().describe("JavaScript expression/script for eval"),
+        paths: z.array(z.string()).optional().describe("File paths on the browser host for upload"),
+        selector: z.string().optional().describe("Optional CSS selector for upload (or CSS-selector recipe bridging)"),
         foreground: z.boolean().optional().describe("Bring the target to the foreground when supported"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
     },
     async (args) => {
-      const envelope = await router.act(args.target, {
+      const req = {
         kind: args.kind,
         ref: args.ref,
         text: args.text,
@@ -148,9 +161,18 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
         amount: args.amount,
         x: args.x,
         y: args.y,
+        expression: args.expression,
+        paths: args.paths,
+        selector: args.selector,
         foreground: args.foreground,
         sessionId: args.sessionId
-      });
+      };
+      try {
+        assertActSecurity(actSecurity, req);
+      } catch (error) {
+        return envelopeToToolResult(toErrorEnvelope(error, args.target));
+      }
+      const envelope = await router.act(args.target, req);
       return envelopeToToolResult(envelope);
     }
   );
@@ -236,8 +258,11 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
 }
 
 /** Serve the 6-tool MCP server over stdio (default transport for CLI/agents). */
-export async function startStdioServer(router: OmniRouter): Promise<McpServer> {
-  const server = createOmniMcpServer(router);
+export async function startStdioServer(
+  router: OmniRouter,
+  options: CreateOmniMcpServerOptions = {}
+): Promise<McpServer> {
+  const server = createOmniMcpServer(router, options);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   return server;
@@ -245,6 +270,8 @@ export async function startStdioServer(router: OmniRouter): Promise<McpServer> {
 
 export interface OmniHttpHandlerOptions {
   path?: string;
+  /** Default-safe policy for `eval`/`upload`; omitted means deny both. */
+  security?: ActSecurityPolicy;
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -347,7 +374,7 @@ export function createOmniHttpRequestHandler(
       return;
     }
 
-    const server = createOmniMcpServer(router);
+    const server = createOmniMcpServer(router, options.security !== undefined ? { security: options.security } : {});
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableJsonResponse: true,
