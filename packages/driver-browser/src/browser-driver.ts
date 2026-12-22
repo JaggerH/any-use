@@ -244,10 +244,15 @@ export class BrowserDriver implements OmniDriver {
 
   private selectUpstream(detection: BrowserUpstreamDetection): BrowserUpstreamKind {
     if (this.opts.upstream !== undefined) return this.opts.upstream;
+    const envEngine = envOverride(this.opts.env, "OMNI_USE_BROWSER_ENGINE");
+    if (envEngine === "agent-browser" || envEngine === "chrome-devtools-mcp") return envEngine;
     if (this.opts.mcpToolCaller !== undefined) return "chrome-devtools-mcp";
-    if (detection.agentBrowser) return "agent-browser";
+    // Hot-path default: prefer the persistent chrome-devtools-mcp stdio MCP
+    // channel (one long-lived child + autoConnect) over spawning the
+    // agent-browser CLI per step. Explicit overrides and fallbacks still work.
     if (detection.chromeDevtoolsMcp) return "chrome-devtools-mcp";
-    return "agent-browser";
+    if (detection.agentBrowser) return "agent-browser";
+    return "chrome-devtools-mcp";
   }
 
   private async requireAdapter(): Promise<AgentBrowserUpstream | ChromeDevtoolsMcpUpstream> {

@@ -31,6 +31,8 @@ export interface SnapshotOptions {
   maxNodes?: number;
   /** Maximum rendered tree depth, with roots at level 1. */
   maxDepth?: number;
+  /** Prefer a compact upstream tree (collapse single-child unnamed containers) when supported. */
+  compact?: boolean;
   /** Previous snapshot state used to compute an incremental treeDiff. */
   previous?: SnapshotState;
 }

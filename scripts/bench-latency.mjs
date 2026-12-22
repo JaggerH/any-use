@@ -275,6 +275,65 @@ async function benchMaxDepth() {
   };
 }
 
+async function benchBatch() {
+  const target = "desktop:app/Notes";
+  const stepCount = 4;
+  const makeSteps = () => [
+    { op: "snapshot", request: { fullTree: true } },
+    { op: "act", request: { kind: "click", ref: "@e2" } },
+    { op: "snapshot", request: { fullTree: true } },
+    { op: "act", request: { kind: "click", ref: "@e2" } }
+  ];
+  const singleSamples = [];
+  let singleUpstream = 0;
+  for (let i = 0; i < iterations; i += 1) {
+    const router = core.createMockRouter({ asyncDelayMs: 1 });
+    singleSamples.push(await timed(async () => {
+      for (const step of makeSteps()) {
+        if (step.op === "snapshot") {
+          singleUpstream += 1;
+          await router.snapshot(target, step.request);
+        } else {
+          singleUpstream += 1;
+          await router.act(target, step.request);
+        }
+      }
+    }));
+    await router.close();
+  }
+  const batchSamples = [];
+  let batchUpstream = 0;
+  let stoppedEarly = 0;
+  for (let i = 0; i < iterations; i += 1) {
+    const router = core.createMockRouter({ asyncDelayMs: 1 });
+    batchSamples.push(await timed(async () => {
+      const envelope = await router.batch(target, { steps: makeSteps(), stopOnError: true });
+      if (envelope.ok && envelope.data) {
+        batchUpstream += envelope.data.results.length;
+        if (envelope.data.stoppedEarly) stoppedEarly += 1;
+      }
+    }));
+    await router.close();
+  }
+  return {
+    unit: `MockRouter ${stepCount} deterministic steps (snapshot+click) per iteration`,
+    singleSteps: {
+      iterations,
+      roundTrips: iterations * stepCount,
+      upstreamCalls: singleUpstream,
+      latency: summarize(singleSamples)
+    },
+    singleBatch: {
+      iterations,
+      roundTrips: iterations,
+      upstreamCalls: batchUpstream,
+      stoppedEarly,
+      latency: summarize(batchSamples)
+    },
+    roundTripReductionRatio: round(iterations / (iterations * stepCount), 3)
+  };
+}
+
 function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -352,7 +411,8 @@ if (output.mode === "mock") {
   output.scenarios = {
     permissionCache: await benchPermissionCache(),
     postSnapshotReuse: await benchPostSnapshotReuse(),
-    maxDepthPrune: await benchMaxDepth()
+    maxDepthPrune: await benchMaxDepth(),
+    batchVsSingleSteps: await benchBatch()
   };
 } else {
   output.results = await benchReal();

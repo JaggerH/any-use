@@ -2349,12 +2349,14 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     await this.ensurePermission("accessibility");
     const args = ["snapshot", ...targetArgs(target)];
     if (opts.interactive === true) args.push("-i");
+    if (opts.compact === true) args.push("--compact");
     if (opts.maxDepth !== undefined) args.push("--max-depth", String(opts.maxDepth));
     args.push("--include-bounds");
     const mcpArgs: Record<string, unknown> = {
       include_bounds: true,
       ...(target.kind === "app" ? { app: target.id } : { window_id: target.id }),
       ...(opts.interactive === true ? { interactive_only: true } : {}),
+      ...(opts.compact === true ? { compact: true } : {}),
       ...(opts.maxDepth !== undefined ? { max_depth: opts.maxDepth } : {})
     };
     const result = await this.invokeWithMcp({ tool: "desktop_snapshot", args: mcpArgs }, args);

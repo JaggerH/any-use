@@ -296,7 +296,7 @@ describe("desktop fast path execution", () => {
     const target = { surface: "desktop" as const, kind: "app" as const, id: "Notes" };
     const nodes = await backend.snapshot(target);
     expect(nodes[0]?.name).toBe("Save");
-    await backend.snapshot(target, { interactive: true, maxDepth: 3 });
+    await backend.snapshot(target, { interactive: true, maxDepth: 3, compact: true });
     expect(execCalls).toBe(0);
     expect(mcpCalls.map((call) => call.name)).toEqual([
       "desktop_status",
@@ -306,6 +306,7 @@ describe("desktop fast path execution", () => {
     expect(mcpCalls[2]?.args).toMatchObject({
       app: "Notes",
       interactive_only: true,
+      compact: true,
       max_depth: 3,
       include_bounds: true
     });

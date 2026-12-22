@@ -35,7 +35,7 @@ Official upstream engines ship **inside omni-use** — install only `omni-use`; 
 
 | Surface | Bundled official upstream engine(s) | Enable / optional fallback |
 | --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI (default) · Google `chrome-devtools-mcp` | Enable remote debugging in Chrome/Edge at `chrome://inspect/#remote-debugging` (or pass `--cdp-url`); no global install needed (optional fallback: `npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`) |
+| Browser | Google `chrome-devtools-mcp` (default hot channel) · Vercel `agent-browser` CLI (fallback / explicit) | Enable remote debugging in Chrome/Edge at `chrome://inspect/#remote-debugging` (or pass `--cdp-url`); no global install needed. The bundled stdio MCP keeps one persistent child + autoConnect connection. Set `OMNI_USE_BROWSER_ENGINE=agent-browser` to force the CLI upstream, or `chrome-devtools-mcp` to require the MCP channel. |
 | Desktop | `agent-desktop` (bundled) · `open-computer-use` (`ocu`) · `orca computer` | Bundled `agent-desktop` is used automatically; grant Accessibility + Screen Recording. Optional alternates: `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`) or Orca with `orca computer --help` |
 | Android | `@mobilenext/mobile-mcp` (bundled) | Install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
 | iOS | `@mobilenext/mobile-mcp` (bundled) | Install Xcode and boot an iOS Simulator or connect a paired device |
@@ -44,8 +44,9 @@ Official upstream engines ship **inside omni-use** — install only `omni-use`; 
 
 ```bash
 omni-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json]
-omni-use snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json]
+omni-use snapshot <target> [-i|--interactive] [--compact] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json]
 omni-use act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--expression <js>] [--file <path>]... [--selector <css>] [--foreground] [--json]
+omni-use batch <target> --steps '<json>' [--session <id>] [--foreground] [--continue-on-error] [--allow-eval] [--upload-dir <dir>]... [--json] [--mock]
 omni-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
 omni-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
 omni-use session acquire|release|list|status [target] [--foreground] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
@@ -59,6 +60,8 @@ omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
 Target commands also accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and repeatable `--relay <host>=<url>[,token=<secret>]` (or `OMNI_USE_RELAYS` JSON host map) to route `remote:<host>/<innerTarget>` through an HTTP relay.
 
 Add `--mock` to any target command for the offline demo driver (no browser or desktop needed).
+
+**Deterministic batches (`batch` / `POST /v1/batch`, max 20 steps):** send 2–8 fixed short steps (`act`, `wait`, `snapshot`) for one target in a single call. Steps execute in order and inherit the batch `sessionId` / `foreground`; the first error stops execution by default (`stopOnError: true`; CLI `--continue-on-error` to keep going). Each step returns `ok`, `data`/`snapshot` or `error`, plus `durationMs` and a batch `totalDurationMs`. For a `remote:<host>/<target>` target the whole batch is forwarded to the relay in **one** HTTP request. The 6-tool MCP surface stays unchanged (use CLI `omni-use batch` or the router/relay API for batches); `eval`/`upload` security gates apply to every batch step. Example: `omni-use batch browser:chrome:1 --steps '[{"op":"act","request":{"kind":"click","ref":"@e1"}},{"op":"act","request":{"kind":"press","key":"Return"}}]' --json`.
 
 Relay/MCP are default-safe for high-risk browser primitives: `eval` is denied unless started with `--allow-eval` or `OMNI_USE_ALLOW_EVAL=1`; `upload` is denied unless `--upload-dir <dir>` (repeatable) or `OMNI_USE_UPLOAD_DIRS` is set. Paths are canonicalized (symlinks/`..`) and must remain inside allowed directories; violations return `permission_denied`. CLI `act` accepts the same `--allow-eval` / `--upload-dir` flags. `targets` without `--surface` tolerates unavailable surfaces, returning ready targets plus `data.unavailable`.
 
@@ -79,7 +82,7 @@ Every tool accepts the same parameters as its CLI counterpart and returns a JSON
 
 - Lines are `- role "name" [value=...] [focused] [disabled] [ref=@eN]`, indented by depth.
 - After the first snapshot, unchanged trees return `"No change in accessibility tree"` with `treeDiff: true`. Changed lines are prefixed `~`, removed ranges `-`. Added/reparented nodes fall back to the full tree (`treeDiff: false`) — always check `treeDiff` before assuming the text is the whole tree.
-- Use `--query <text>` (case-insensitive, keeps ancestors) or `-i/--interactive` to keep context small. Use `--root @eN` to snapshot only that element and its descendants (on Orca this maps to `get-app-state --element-index <n>`, much faster on heavy web pages). Use `--full-tree` to force a full snapshot.
+- Use `--query <text>` (case-insensitive, keeps ancestors) or `-i/--interactive` to keep context small. Use `--compact` to collapse single-child unnamed containers on `agent-desktop` (maps to its native `--compact` / MCP `compact` flag). Use `--root @eN` to snapshot only that element and its descendants (on Orca this maps to `get-app-state --element-index <n>`, much faster on heavy web pages). Use `--full-tree` to force a full snapshot.
 - Truncation shows `... N more not shown (snapshot limit)`; narrow with `--query` instead of raising limits blindly.
 - **Fast path — reuse the action snapshot:** when an upstream action returns a post-action tree (Orca `result.snapshot.treeText`, agent-desktop snapshots, `agent-browser --observe`, or `chrome-devtools-mcp` `includeSnapshot`), `omni_act` refreshes the `@eN` ref table and returns it as `data.snapshot` (`text`, `refs`, `treeDiff`, `nodeCount`, `truncated`, plus `data.timingsMs`). Act on the new `refs` straight from that reply instead of issuing an extra `snapshot`; if the reply carries no tree or says `"No change in the accessibility tree"`, the previous `@eN` refs stay valid.
 - **Prune deep trees on big desktop windows:** use `--root @eN` to scope a `snapshot` to one subtree, or `--max-depth <n>` (CLI/MCP `maxDepth`) to cut deep subtrees before they reach the agent; desktop UIA trees can otherwise drag thousands of web-page DOM nodes into view. On agent-browser, `maxDepth` is forwarded to the native `--depth` flag.
@@ -115,6 +118,6 @@ omni-use snapshot browser:chrome:1 --mock --json
 - **MCP (stdio)**: command `npx -y omni-use mcp` (or `omni-use mcp --mock` for offline demos).
 - **MCP (Streamable HTTP)**: `omni-use mcp --transport http --host 127.0.0.1 --port 8765`, endpoint `http://127.0.0.1:8765/mcp`.
 - **Diagnose**: `omni-use doctor` (or `--json`) checks Node version, all four official upstream drivers, and configured relays.
-- **Browser engine**: `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp` with optional `OMNI_USE_CDP_URL` / `--cdp-url`.
+- **Browser engine**: default hot channel prefers the bundled persistent `chrome-devtools-mcp` stdio MCP connection; `agent-browser` is used when the MCP is unavailable or explicitly selected. Force either with `OMNI_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser`; optional `OMNI_USE_CDP_URL` / `--cdp-url`.
 - **Relay server**: `omni-use relay serve --host 127.0.0.1 --port 8766 --token $OMNI_USE_RELAY_TOKEN` (use `--allow-insecure-localhost` only for tokenless loopback tests); health check `GET http://127.0.0.1:8766/health`.
 - **Relay client routing**: `--relay cortana=http://cortana:8766,token=<secret>` (repeatable) or `OMNI_USE_RELAYS='{"cortana":{"url":"http://cortana:8766","token":"<secret>"}}'`; then use `remote:cortana/browser:chrome:1`.

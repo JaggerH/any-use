@@ -9,6 +9,10 @@ import { ACT_KINDS } from "./driver.js";
 import type {
   ActRequest,
   ActResult,
+  BatchRequest,
+  BatchResult,
+  BatchStep,
+  BatchStepResult,
   DriverCapabilities,
   DriverTargetInfo,
   OmniDriver,
@@ -20,7 +24,7 @@ import type {
 } from "./driver.js";
 import { SessionLeaseManager, type SessionLease } from "./session.js";
 import { SURFACES, formatTarget, parseTarget, type ParsedTarget, type Surface } from "./target.js";
-import type { SnapshotState } from "./tree.js";
+import type { SnapshotBuildResult, SnapshotState } from "./tree.js";
 
 export interface TargetInfo extends DriverTargetInfo {
   capabilities?: DriverCapabilities;
@@ -61,6 +65,8 @@ export interface RemoteTargetsProvider {
     host: string,
     options: { surface?: Surface; includeCapabilities?: boolean }
   ): Promise<OmniEnvelope<TargetsData>>;
+  /** Forward a whole deterministic batch to a relay host in one HTTP round-trip. */
+  batch?(target: string, req: BatchRequest): Promise<OmniEnvelope<BatchResult>>;
 }
 
 export interface SnapshotEnvelopeData {
@@ -145,6 +151,34 @@ export interface OmniRouterOptions {
   security?: ActSecurityPolicy;
 }
 
+export const MAX_BATCH_STEPS = 20;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function snapshotBuildFromView(view: SnapshotView): SnapshotBuildResult {
+  return {
+    ...view,
+    state: { version: 1, entries: [] },
+    hiddenCount: 0
+  };
+}
+
+function stepSnapshot(
+  step: BatchStep,
+  envelope: OmniEnvelope<unknown>
+): SnapshotBuildResult | undefined {
+  if (!envelope.ok) return undefined;
+  if (step.op === "snapshot") {
+    return envelope.snapshot !== undefined ? snapshotBuildFromView(envelope.snapshot) : undefined;
+  }
+  if (step.op === "act" && isRecord(envelope.data) && isRecord(envelope.data.snapshot)) {
+    return envelope.data.snapshot as unknown as SnapshotBuildResult;
+  }
+  return undefined;
+}
+
 function snapshotCacheKey(canonical: string, opts: SnapshotRequestOptions): string {
   const filters = {
     interactive: opts.interactive === true,
@@ -164,10 +198,12 @@ export class OmniRouter {
   private readonly drivers = new Map<Surface, OmniDriver>();
   private readonly snapshotCacheStore: SnapshotCacheStore;
   private readonly security: ActSecurityPolicy | undefined;
+  private readonly now: () => number;
   private remoteTargetsProvider?: RemoteTargetsProvider;
   readonly sessions: SessionLeaseManager;
 
   constructor(options: OmniRouterOptions = {}) {
+    this.now = options.now ?? (() => Date.now());
     this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now });
     this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore();
     this.security = options.security;
@@ -494,6 +530,136 @@ export class OmniRouter {
       return { ok: true, target: canonical, data: result };
     } catch (error) {
       return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
+    }
+  }
+
+  /**
+   * Execute a deterministic small batch (max 20 steps) in order. Each step
+   * reuses this router's act/wait/snapshot paths so session leases, foreground
+   * policy, security gates and capability checks remain identical. Remote
+   * targets are forwarded whole to the relay host in one HTTP request.
+   */
+  async batch(targetRaw: string, req: BatchRequest): Promise<OmniEnvelope<BatchResult>> {
+    let parsed: ParsedTarget | undefined;
+    try {
+      parsed = parseTarget(targetRaw);
+      const canonical = formatTarget(parsed);
+      this.validateBatchRequest(req);
+      this.sessions.checkAccess(canonical, req.sessionId);
+      for (const step of req.steps) {
+        if (step.op === "act") assertActSecurity(this.security, step.request as ActRequest);
+      }
+      if (
+        parsed.remote !== undefined &&
+        this.remoteTargetsProvider?.batch !== undefined
+      ) {
+        return await this.remoteTargetsProvider.batch(canonical, req);
+      }
+      const stopOnError = req.stopOnError !== false;
+      const results: BatchStepResult[] = [];
+      let completed = 0;
+      let stoppedEarly = false;
+      const totalStarted = this.now();
+      for (let index = 0; index < req.steps.length; index += 1) {
+        const step = req.steps[index] as BatchStep;
+        const started = this.now();
+        const requestRecord = step.request as unknown as Record<string, unknown>;
+        const requestSessionId =
+          req.sessionId ??
+          (typeof requestRecord.sessionId === "string" ? requestRecord.sessionId : undefined);
+        let envelope: OmniEnvelope<unknown>;
+        if (step.op === "act") {
+          const actReq = { ...(step.request as ActRequest) } as ActRequest & { sessionId?: string };
+          if (requestSessionId !== undefined) actReq.sessionId = requestSessionId;
+          if (actReq.foreground === undefined && req.foreground !== undefined) {
+            actReq.foreground = req.foreground;
+          }
+          envelope = await this.act(targetRaw, actReq);
+        } else if (step.op === "wait") {
+          const waitReq = { ...(step.request as WaitRequest) } as WaitRequest & { sessionId?: string };
+          if (requestSessionId !== undefined) waitReq.sessionId = requestSessionId;
+          envelope = await this.wait(targetRaw, waitReq);
+        } else {
+          const snapshotReq = { ...(step.request as SnapshotRequestOptions) } as SnapshotRequestOptions & {
+            sessionId?: string;
+          };
+          if (requestSessionId !== undefined) snapshotReq.sessionId = requestSessionId;
+          envelope = await this.snapshot(targetRaw, snapshotReq);
+        }
+        const durationMs = Math.max(0, this.now() - started);
+        if (envelope.ok) {
+          completed += 1;
+          const snapshot = stepSnapshot(step, envelope);
+          results.push({
+            index,
+            op: step.op,
+            ok: true,
+            ...(envelope.data !== undefined ? { data: envelope.data } : {}),
+            ...(snapshot !== undefined ? { snapshot } : {}),
+            durationMs
+          });
+        } else {
+          results.push({ index, op: step.op, ok: false, error: envelope.error, durationMs });
+          if (stopOnError) {
+            stoppedEarly = true;
+            break;
+          }
+        }
+      }
+      return {
+        ok: true,
+        target: canonical,
+        data: {
+          completed,
+          total: req.steps.length,
+          stoppedEarly,
+          results,
+          totalDurationMs: Math.max(0, this.now() - totalStarted)
+        }
+      };
+    } catch (error) {
+      return toErrorEnvelope(
+        error,
+        parsed !== undefined ? formatTarget(parsed) : undefined,
+      );
+    }
+  }
+
+  private validateBatchRequest(req: BatchRequest): void {
+    if (!isRecord(req)) {
+      throw new OmniError("invalid_argument", "batch requires a JSON object request.");
+    }
+    if (!Array.isArray(req.steps)) {
+      throw new OmniError("invalid_argument", 'batch requires a "steps" array.', {
+        hint: 'Example: {"steps":[{"op":"act","request":{"kind":"click","ref":"@e1"}}]}'
+      });
+    }
+    if (req.steps.length === 0) {
+      throw new OmniError("invalid_argument", "batch requires at least one step.");
+    }
+    if (req.steps.length > MAX_BATCH_STEPS) {
+      throw new OmniError(
+        "invalid_argument",
+        `batch supports at most ${MAX_BATCH_STEPS} steps, got ${req.steps.length}.`
+      );
+    }
+    if (req.stopOnError !== undefined && typeof req.stopOnError !== "boolean") {
+      throw new OmniError("invalid_argument", 'batch "stopOnError" must be a boolean.');
+    }
+    for (let index = 0; index < req.steps.length; index += 1) {
+      const step = req.steps[index] as unknown;
+      if (!isRecord(step)) {
+        throw new OmniError("invalid_argument", `batch step ${index} must be an object.`);
+      }
+      if (step.op !== "act" && step.op !== "wait" && step.op !== "snapshot") {
+        throw new OmniError(
+          "invalid_argument",
+          `batch step ${index} has invalid op "${String(step.op)}"; use act, wait or snapshot.`
+        );
+      }
+      if (!isRecord(step.request)) {
+        throw new OmniError("invalid_argument", `batch step ${index} requires a "request" object.`);
+      }
     }
   }
 

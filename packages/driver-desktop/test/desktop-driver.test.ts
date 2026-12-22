@@ -465,6 +465,15 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       "--include-bounds"
     ]);
 
+    await driver.snapshot(target, { compact: true });
+    expect(calls.filter((call) => call.args[0] === "snapshot").at(-1)?.args).toEqual([
+      "snapshot",
+      "--app",
+      "Notes",
+      "--compact",
+      "--include-bounds"
+    ]);
+
     const windowTarget = parseTarget("desktop:window/w-1");
     await driver.snapshot(windowTarget);
     expect(calls.filter((call) => call.args[0] === "snapshot").at(-1)?.args).toEqual([
