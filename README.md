@@ -18,7 +18,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 ## Why omni-use?
 
-- **Thin official upstream wrappers — zero hand-rolled engines.** Browser → Vercel `agent-browser` CLI (default) or Google `chrome-devtools-mcp`; Desktop → `agent-desktop` / `open-computer-use` / `orca computer`; Android + iOS → `@mobilenext/mobile-mcp`. We never re-implement CDP/AX, uiautomator XML, simctl or WDA; drivers only map official tool I/O into the six-verb contract and pass through `challenge_detected` untouched.
+- **Thin official upstream wrappers — zero hand-rolled engines.** Browser → Google `chrome-devtools-mcp` (default hot channel) or Vercel `agent-browser` CLI (fallback / explicit); Desktop → `agent-desktop` / `open-computer-use` / `orca computer`; Android + iOS → `@mobilenext/mobile-mcp`. We never re-implement CDP/AX, uiautomator XML, simctl or WDA; drivers only map official tool I/O into the six-verb contract and pass through `challenge_detected` untouched.
 - **CLI-first + one-page skill.** Agents learn the whole loop — `targets → snapshot → act → wait` — from a single `SKILL.md`. Works with Orca, Claude Code, Codex, OpenCode, Antigravity and any shell-capable agent.
 - **Strictly 6 MCP tools.** `omni_targets`, `omni_snapshot`, `omni_act`, `omni_wait`, `omni_screenshot`, `omni_session`. Nothing else bloating tool schemas. stdio and Streamable HTTP.
 - **Deterministic `@eN` refs + incremental `treeDiff`.** Compact accessibility trees, interactive/query filters, `maxNodes`/`maxDepth` limit placeholders, and `~` / `-` deltas instead of re-reading the whole page.
@@ -52,7 +52,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 | Surface | Bundled official upstream(s) | omni-use driver | Enable / optional fallback |
 | --- | --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`) · Google `chrome-devtools-mcp` (`--autoConnect`) | `@omni-use/driver-browser` | Enable remote debugging in Chrome/Edge at `chrome://inspect/#remote-debugging` (or pass `--cdp-url` / `--cdp <url>`); no global install needed (optional fallback: `npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`) |
+| Browser | Google `chrome-devtools-mcp` (`--autoConnect`, default hot channel) · Vercel `agent-browser` CLI (`--auto-connect` / `--cdp <url>`, `--session <id>`, fallback / explicit) | `@omni-use/driver-browser` | Enable remote debugging in Chrome/Edge at `chrome://inspect/#remote-debugging` (or pass `--cdp-url` / `--cdp <url>`); no global install needed (optional fallback: `npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`) |
 | Desktop | `agent-desktop` · `open-computer-use` (`ocu`) · `orca computer` | `@omni-use/driver-desktop` | Bundled `agent-desktop` is used automatically; grant Accessibility + Screen Recording. Optional alternates: `npm i -g open-computer-use` (stdio MCP via `open-computer-use mcp` / `ocu mcp`) or Orca with `orca computer --help` |
 | Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | Bundled; install Android platform-tools (`adb`) and boot an emulator/USB device with USB debugging |
 | iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | Bundled; install Xcode and boot an iOS Simulator or connect a paired device |
@@ -114,7 +114,7 @@ omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-
 - Relay/MCP are default-safe: `eval` is denied unless started with `--allow-eval` or `OMNI_USE_ALLOW_EVAL=1`; `upload` is denied unless `--upload-dir <dir>` (repeatable) or `OMNI_USE_UPLOAD_DIRS` (`:`/`;`-separated) is configured. Paths are canonicalized (symlinks/`..`) and must stay inside allowed directories. CLI `act` accepts the same `--allow-eval` / `--upload-dir` flags.
 - Action kinds: `click`, `right-click`, `type` (append), `fill` (replace), `press`/`key`, `scroll`, `navigate`/`goto`/`open`, `focus`, `hover`, `tab-open` (`--url`), `tab-close`, `eval` (`--expression <js>`), `upload` (`--ref`/`--selector` + repeatable `--file <path>`).
 - Add `--session <id>` to target commands when a lease is held by your session.
-- Target commands accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp` for the browser driver.
+- Target commands accept `--cdp-url <url>` (or `OMNI_USE_CDP_URL`) and `OMNI_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser` for the browser driver (default prefers the persistent `chrome-devtools-mcp` stdio MCP; `agent-browser` is the fallback / explicit override).
 - Remote targets `remote:<host>/<innerTarget>` are routed with repeatable `--relay <host>=<url>[,token=<secret>]` or `OMNI_USE_RELAYS` (JSON host map, e.g. `{"cortana":{"url":"http://cortana:8766","token":"..."}}`).
 
 ### Target URIs

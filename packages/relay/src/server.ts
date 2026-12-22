@@ -9,6 +9,7 @@ import {
   toErrorEnvelope,
   type ActRequest,
   type ActSecurityPolicy,
+  type BatchRequest,
   type OmniEnvelope,
   type ScreenshotRequest,
   type SessionRequest,
@@ -35,6 +36,7 @@ export interface RelayRouter {
     options?: SnapshotRequestOptions & { sessionId?: string }
   ): Promise<OmniEnvelope<unknown>>;
   act(target: string, req: ActRequest & { sessionId?: string }): Promise<OmniEnvelope<unknown>>;
+  batch?(target: string, req: BatchRequest & { sessionId?: string }): Promise<OmniEnvelope<unknown>>;
   wait(target: string, req: WaitRequest & { sessionId?: string }): Promise<OmniEnvelope<unknown>>;
   screenshot(
     target: string,
@@ -103,6 +105,7 @@ const PROTECTED_ROUTES = new Set([
   "/v1/targets",
   "/v1/snapshot",
   "/v1/act",
+  "/v1/batch",
   "/v1/wait",
   "/v1/screenshot",
   "/v1/session"
@@ -327,7 +330,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
         404,
         toErrorEnvelope(
           new OmniError("not_found", `Unknown relay route ${method} ${pathname}.`, {
-            hint: "Use GET /health or POST /v1/{targets,snapshot,act,wait,screenshot,session}."
+            hint: "Use GET /health or POST /v1/{targets,snapshot,act,batch,wait,screenshot,session}."
           })
         )
       );
@@ -392,6 +395,35 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
             return;
           }
           sendJson(res, 200, await router.act(target, actReq));
+          return;
+        }
+        case "/v1/batch": {
+          const target = targetFromBody(body, nested);
+          const batchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
+          if (Array.isArray(batchReq.steps)) {
+            for (const step of batchReq.steps) {
+              if (isRecord(step) && step.op === "act" && isRecord(step.request)) {
+                try {
+                  assertActSecurity(actSecurity, step.request as unknown as ActRequest);
+                } catch (error) {
+                  sendJson(res, 200, envelopeError(error, target));
+                  return;
+                }
+              }
+            }
+          }
+          if (typeof router.batch !== "function") {
+            sendJson(
+              res,
+              200,
+              envelopeError(
+                new OmniError("unsupported_capability", "Relay router does not support POST /v1/batch."),
+                target
+              )
+            );
+            return;
+          }
+          sendJson(res, 200, await router.batch(target, batchReq));
           return;
         }
         case "/v1/wait": {

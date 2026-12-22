@@ -6,6 +6,8 @@ import {
   toErrorEnvelope,
   type ActRequest,
   type ActResult,
+  type BatchRequest,
+  type BatchResult,
   type OmniEnvelope,
   type OmniErrorCode,
   type OmniErrorOptions,
@@ -98,6 +100,36 @@ function prefixActResultTargets(host: string, envelope: OmniEnvelope<ActResult>)
   }
   if (!changed) return envelope;
   return { ...envelope, data: result as unknown as ActResult };
+}
+
+/** Prefix local target strings inside every batch step result with `remote:<host>/`. */
+function prefixBatchResultTargets(host: string, envelope: OmniEnvelope<BatchResult>): OmniEnvelope<BatchResult> {
+  if (!envelope.ok || !envelope.data) return envelope;
+  let changed = false;
+  const results = envelope.data.results.map((step) => {
+    if (!step.ok || !isRecord(step.data)) return step;
+    const data: Record<string, unknown> = { ...step.data };
+    let stepChanged = false;
+    const direct = remotePrefixTarget(host, data.target);
+    if (direct !== undefined) {
+      data.target = direct;
+      stepChanged = true;
+    }
+    if (isRecord(data.data)) {
+      const nested = remotePrefixTarget(host, data.data.target);
+      if (nested !== undefined) {
+        data.data = { ...data.data, target: nested };
+        stepChanged = true;
+      }
+    }
+    if (!stepChanged) return step;
+    changed = true;
+    return { ...step, data };
+  });
+  if (!changed) return envelope;
+  return {
+    ...envelope, data: { ...envelope.data, results }
+  };
 }
 
 /** Rebuild a structured OmniError from a failure envelope without losing fields. */
@@ -299,6 +331,15 @@ export class RemoteRelayClient {
     return prefixActResultTargets(host, envelope);
   }
 
+  async batch(
+    host: string,
+    target: string,
+    req: BatchRequest & { sessionId?: string } & RemoteCallOptions
+  ): Promise<OmniEnvelope<BatchResult>> {
+    const envelope = await this.requestEnvelope<BatchResult>(host, "/v1/batch", { ...req, target }, req);
+    return prefixBatchResultTargets(host, envelope);
+  }
+
   async wait(
     host: string,
     target: string,
@@ -406,6 +447,23 @@ export class RemoteDriverProxy {
     }
     try {
       return await this.client.act(parts.host, parts.innerTarget, req);
+    } catch (error) {
+      return toErrorEnvelope(error, parts.remoteTarget);
+    }
+  }
+
+  async batch(
+    target: string | ParsedTarget,
+    req: BatchRequest & { sessionId?: string }
+  ): Promise<OmniEnvelope<BatchResult>> {
+    let parts: RemoteTargetParts;
+    try {
+      parts = splitRemoteTarget(target);
+    } catch (error) {
+      return toErrorEnvelope(error, rawTargetForError(target));
+    }
+    try {
+      return await this.client.batch(parts.host, parts.innerTarget, req);
     } catch (error) {
       return toErrorEnvelope(error, parts.remoteTarget);
     }

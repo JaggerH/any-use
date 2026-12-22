@@ -1,4 +1,4 @@
-import type { SideEffectDelivered } from "./errors.js";
+import type { OmniErrorPayload, SideEffectDelivered } from "./errors.js";
 import type { SessionLease } from "./session.js";
 import type { Surface, ParsedTarget } from "./target.js";
 import type { SnapshotBuildResult, SnapshotOptions } from "./tree.js";
@@ -122,6 +122,44 @@ export interface SnapshotRequestOptions extends SnapshotOptions {
   rootRef?: string;
   /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
   sessionId?: string;
+}
+
+/**
+ * One deterministic step inside a small relay-side batch. Steps execute in
+ * order against the same target and inherit the batch session/foreground.
+ */
+export interface BatchStep {
+  op: "act" | "wait" | "snapshot";
+  request: ActRequest | WaitRequest | SnapshotRequestOptions;
+}
+
+/** A small deterministic sequence (max 20 steps) executed atomically per step in order. */
+export interface BatchRequest {
+  steps: readonly BatchStep[];
+  /** Default true: stop immediately after the first failing step. */
+  stopOnError?: boolean;
+  /** Session lease id applied to every step. */
+  sessionId?: string;
+  /** Foreground fallback applied to act steps when they omit it. */
+  foreground?: boolean;
+}
+
+export interface BatchStepResult {
+  index: number;
+  op: BatchStep["op"];
+  ok: boolean;
+  data?: unknown;
+  snapshot?: SnapshotBuildResult;
+  error?: OmniErrorPayload;
+  durationMs: number;
+}
+
+export interface BatchResult {
+  completed: number;
+  total: number;
+  stoppedEarly: boolean;
+  results: BatchStepResult[];
+  totalDurationMs: number;
 }
 
 /** A platform driver adapts one surface to the six atomic verbs. */

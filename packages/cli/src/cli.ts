@@ -12,6 +12,9 @@ import {
   errorEnvelope,
   toErrorEnvelope,
   type ActSecurityPolicy,
+  type BatchRequest,
+  type BatchResult,
+  type BatchStep,
   type OmniEnvelope,
   type OmniFailureEnvelope,
   type SessionData,
@@ -371,7 +374,7 @@ Commands:
       --host <name> forwards /v1/targets to a configured relay and prefixes URIs with remote:<name>/;
       --host all aggregates local targets plus every configured relay host.
 
-  snapshot <target> [-i|--interactive] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json] [--mock]
+  snapshot <target> [-i|--interactive] [--compact] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json] [--mock]
       Print the accessibility tree with @eN refs; --root limits to one subtree; --max-depth prunes deep subtrees; incremental treeDiff on repeat calls.
 
   act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--url <url>] [--key <key>]
@@ -379,6 +382,11 @@ Commands:
       [--selector <css>] [--allow-eval] [--upload-dir <dir>]... [--foreground] [--json] [--mock]
       Atomic action: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover,
       tab-open, tab-close, eval, upload.
+
+  batch <target> --steps '<json>' [--session <id>] [--foreground] [--continue-on-error]
+      [--allow-eval] [--upload-dir <dir>]... [--json] [--mock]
+      Execute a deterministic small sequence (max 20 act/wait/snapshot steps) in order on one target;
+      stops at the first failing step by default. Remote targets are forwarded in one relay request.
 
   wait <target> [--text <text>] [--gone <text>] [--enabled @e1|<text>] [--timeout <ms>] [--json] [--mock]
       Declaratively wait for a condition. Never use sleep loops.
@@ -414,7 +422,7 @@ Commands:
 Common options:
   --json          Print the unified JSON envelope (exit 0 on ok, exit 1 on error)
   --mock          Use the offline MockDriver (browser + desktop)
-  --session <id>  Pass a session lease id to target commands (snapshot/act/wait/screenshot)
+  --session <id>  Pass a session lease id to target commands (snapshot/act/batch/wait/screenshot)
   --cdp-url <url> Pass a Chrome/Edge CDP URL to the browser driver (or OMNI_USE_CDP_URL)
   --relay <host=url[,token=<token>]>  Route remote:<host>/<target> via an HTTP relay
                   (repeatable; or set OMNI_USE_RELAYS to a JSON host map)
@@ -422,7 +430,7 @@ Common options:
   --version       Show the version
 
 Environment:
-  OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp
+  OMNI_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser   (default: chrome-devtools-mcp hot channel; agent-browser fallback)
   OMNI_USE_CDP_URL=http://127.0.0.1:9222
   OMNI_USE_ALLOW_EVAL=1                  Allow eval on relay/mcp (denied by default)
   OMNI_USE_UPLOAD_DIRS=/a:/b             Allowed upload dirs on relay/mcp (empty = denied)
@@ -435,6 +443,7 @@ Examples:
   omni-use relay serve --host 127.0.0.1 --port 8766 --token <secret>
   omni-use snapshot browser:chrome:1 --mock -i --json
   omni-use act browser:chrome:1 click --ref @e1 --mock --json
+  omni-use batch desktop:app/Notes --steps '[{"op":"snapshot","request":{}},{"op":"act","request":{"kind":"click","ref":"@e2"}}]' --mock --json
   omni-use act desktop:app/Notes right-click --ref @e1 --mock --json
   omni-use wait browser:chrome:1 --text "Order placed" --mock --json
   omni-use skills install --agent claude
@@ -555,6 +564,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
   const specs: OptionSpec[] = [
     ...COMMON_TARGET_SPECS,
     { name: "interactive", alias: "i", type: "boolean" },
+    { name: "compact", type: "boolean" },
     { name: "query", type: "string" },
     { name: "max-nodes", type: "string" },
     { name: "max-depth", type: "string" },
@@ -593,6 +603,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
     const root = getString(parsed, "root");
     const envelope = await router.snapshot(target, {
       interactive: getBool(parsed, "interactive"),
+      compact: getBool(parsed, "compact"),
       ...(query !== undefined ? { query } : {}),
       ...(maxNodes !== undefined ? { maxNodes } : {}),
       ...(maxDepth !== undefined ? { maxDepth } : {}),
@@ -697,6 +708,113 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
           `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})${refsUpdated ? " (refs updated)" : ""}`
         );
       }
+    });
+  } finally {
+    await router.close();
+  }
+}
+
+function parseBatchSteps(raw: string): BatchStep[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch (error) {
+    throw new OmniError("invalid_argument", `--steps must be valid JSON: ${error instanceof Error ? error.message : String(error)}`, {
+      hint: 'Example: --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\''
+    });
+  }
+  let steps: unknown = parsed;
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    Array.isArray((parsed as { steps?: unknown }).steps)
+  ) {
+    steps = (parsed as { steps: unknown }).steps;
+  }
+  if (!Array.isArray(steps)) {
+    throw new OmniError("invalid_argument", '--steps must be a JSON array of batch steps (or {"steps":[...]})', {
+      hint: 'Example: --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\''
+    });
+  }
+  return steps as BatchStep[];
+}
+
+function renderBatch(io: CliIO, result: BatchResult): void {
+  for (const step of result.results) {
+    if (step.ok) {
+      emit(io, `step ${step.index} ${step.op}: ok (${step.durationMs}ms)`);
+    } else {
+      const code = step.error?.code ?? "internal_error";
+      emit(io, `step ${step.index} ${step.op}: error [${code}]: ${step.error?.message ?? "failed"} (${step.durationMs}ms)`);
+    }
+  }
+  emit(
+    io,
+    `batch ${result.completed}/${result.total} completed in ${result.totalDurationMs}ms${result.stoppedEarly ? " (stopped early)" : ""}`
+  );
+}
+
+async function handleBatch(io: CliIO, argv: string[]): Promise<number> {
+  const specs: OptionSpec[] = [
+    ...COMMON_TARGET_SPECS,
+    { name: "steps", type: "string" },
+    { name: "foreground", type: "boolean" },
+    { name: "continue-on-error", type: "boolean" },
+    { name: "allow-eval", type: "boolean" },
+    { name: "upload-dir", type: "string" }
+  ];
+  const parsed = parseArgs(argv, specs);
+  const json = getBool(parsed, "json");
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  const target = parsed.positionals[0];
+  if (target === undefined) {
+    return finishError(
+      io,
+      failure("invalid_argument", "batch requires a <target> URI", "Example: omni-use batch browser:chrome:1 --steps '[...]' --mock --json"),
+      json
+    );
+  }
+  const stepsRaw = getString(parsed, "steps");
+  if (stepsRaw === undefined) {
+    return finishError(
+      io,
+      failure(
+        "invalid_argument",
+        "batch requires --steps '<json>'",
+        'Example: omni-use batch browser:chrome:1 --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\' --mock --json'
+      ),
+      json
+    );
+  }
+  let steps: BatchStep[];
+  try {
+    steps = parseBatchSteps(stepsRaw);
+  } catch (error) {
+    const envelope = errorEnvelope(
+      error instanceof OmniError ? error.toPayload() : new OmniError("invalid_argument", String(error)).toPayload(),
+      target
+    );
+    return finishError(io, envelope, json);
+  }
+  const security = resolveCliActSecurity(
+    io,
+    { allowEval: getBool(parsed, "allow-eval"), uploadDirs: getStrings(parsed, "upload-dir") },
+    false
+  );
+  const router = routerFromParsed(io, parsed, json, target, security);
+  if (typeof router === "number") return router;
+  try {
+    const sessionId = getString(parsed, "session");
+    const request: BatchRequest = {
+      steps,
+      stopOnError: !getBool(parsed, "continue-on-error"),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {})
+    };
+    const envelope = await router.batch(target, request);
+    return finishEnvelope(io, envelope, json, () => {
+      if (envelope.ok && envelope.data) renderBatch(io, envelope.data as BatchResult);
     });
   } finally {
     await router.close();
@@ -1130,6 +1248,8 @@ export async function runCli(argv: string[], ioInput: IOInput = {}): Promise<num
       return handleSnapshot(io, rest);
     case "act":
       return handleAct(io, rest);
+    case "batch":
+      return handleBatch(io, rest);
     case "wait":
       return handleWait(io, rest);
     case "screenshot":

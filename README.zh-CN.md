@@ -16,7 +16,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 ## 核心特性
 
-- **官方上游薄封装 —— 绝不手搓底层引擎**：Browser → Vercel `agent-browser` CLI（默认）或 Google `chrome-devtools-mcp`；Desktop → `agent-desktop` / `open-computer-use` / `orca computer`；Android + iOS → `@mobilenext/mobile-mcp`。不重写 CDP/AX、uiautomator XML、simctl 或 WDA，只把上游工具 I/O 极薄映射到六动词协议，并原样透传 `challenge_detected`。
+- **官方上游薄封装 —— 绝不手搓底层引擎**：Browser → Google `chrome-devtools-mcp`（默认热通道）或 Vercel `agent-browser` CLI（回退 / 显式覆盖）；Desktop → `agent-desktop` / `open-computer-use` / `orca computer`；Android + iOS → `@mobilenext/mobile-mcp`。不重写 CDP/AX、uiautomator XML、simctl 或 WDA，只把上游工具 I/O 极薄映射到六动词协议，并原样透传 `challenge_detected`。
 - **CLI + `SKILL.md` 优先**：核心循环 `targets → snapshot → act → wait`，适配 Orca、Claude Code、Codex、OpenCode、Antigravity 等任意 Agent。
 - **严格 6 工具 MCP**：`omni_targets` / `omni_snapshot` / `omni_act` / `omni_wait` / `omni_screenshot` / `omni_session`，支持 stdio 与 Streamable HTTP。
 - **`@eN` 短引用 + 增量 `treeDiff`**：交互/查询过滤、`maxNodes`/`maxDepth` 截断提示、`~` 变更行与 `-` 移除区间；结构新增/重排自动回落全量树。
@@ -33,7 +33,7 @@ omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000 --json
 
 | 端 | 内置官方/主流上游引擎 | omni-use 驱动 | 开启 / 可选回退 |
 | --- | --- | --- | --- |
-| Browser | Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`）· Google `chrome-devtools-mcp`（`--autoConnect`） | `@omni-use/driver-browser` | 在 `chrome://inspect/#remote-debugging` 开启 Chrome/Edge 远程调试（或传 `--cdp-url`），无需全局安装（可选回退：`npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`） |
+| Browser | Google `chrome-devtools-mcp`（`--autoConnect`，默认热通道）· Vercel `agent-browser` CLI（`--auto-connect` / `--cdp <url>`、`--session <id>`，回退 / 显式覆盖） | `@omni-use/driver-browser` | 在 `chrome://inspect/#remote-debugging` 开启 Chrome/Edge 远程调试（或传 `--cdp-url`），无需全局安装（可选回退：`npm i -g agent-browser` / `npx -y chrome-devtools-mcp@latest --autoConnect`） |
 | Desktop | `agent-desktop` · `open-computer-use`（`ocu`）· `orca computer` | `@omni-use/driver-desktop` | 自动使用内置 `agent-desktop`；授予辅助功能 + 屏幕录制权限。可选备选：`npm i -g open-computer-use`（通过 `open-computer-use mcp` / `ocu mcp` 提供 stdio MCP）或已安装 `orca computer` 的 Orca |
 | Android | `@mobilenext/mobile-mcp` | `@omni-use/driver-android` | 已内置；安装 Android platform-tools（`adb`），并启动已开 USB 调试的模拟器/真机 |
 | iOS | `@mobilenext/mobile-mcp` | `@omni-use/driver-ios` | 已内置；安装 Xcode，并启动 iOS 模拟器或连接已配对设备 |
@@ -81,7 +81,7 @@ omni-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-
 - `targets` 不带 `--surface` 时容忍单端失败：返回可用端设备，失败端记录在 `data.unavailable`；显式 `--surface <name>` 仍会明确报错。
 - Relay/MCP 默认安全：`eval` 默认拒绝，需 `--allow-eval` 或 `OMNI_USE_ALLOW_EVAL=1` 开启；`upload` 默认拒绝，需 `--upload-dir <dir>`（可重复）或 `OMNI_USE_UPLOAD_DIRS`（按路径分隔符拆分）配置允许目录。路径会解析符号链接与 `..` 并校验必须位于允许目录内。CLI `act` 同样支持 `--allow-eval` / `--upload-dir`。
 - 动作类型：`click`、`right-click`、`type`（追加）、`fill`（覆盖）、`press`/`key`、`scroll`、`navigate`/`goto`/`open`、`focus`、`hover`、`tab-open`（`--url`）、`tab-close`、`eval`（`--expression <js>`）、`upload`（`--ref`/`--selector` + 可重复 `--file <path>`）。
-- 目标命令支持 `--cdp-url <url>`（或 `OMNI_USE_CDP_URL`）与 `OMNI_USE_BROWSER_ENGINE=agent-browser|chrome-devtools-mcp`。
+- 目标命令支持 `--cdp-url <url>`（或 `OMNI_USE_CDP_URL`）与 `OMNI_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser`（默认优先常驻 `chrome-devtools-mcp` stdio MCP，`agent-browser` 为回退 / 显式覆盖）。
 - 远端目标 `remote:<host>/<innerTarget>` 通过可重复的 `--relay <host>=<url>[,token=<secret>]` 或 `OMNI_USE_RELAYS`（JSON 主机映射）转发；`--mock` 为离线演示驱动（Browser + Desktop），状态持久化在 `~/.omni-use/`，多命令流程可连贯执行。
 
 ## Target URI

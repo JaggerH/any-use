@@ -407,7 +407,8 @@ export function attachRelayTargetsProvider(
   const hosts = Object.keys(relays);
   router.setRemoteTargetsProvider({
     hosts: () => hosts,
-    targets: (host, targetsOptions) => driverProxy.targets({ host, ...targetsOptions })
+    targets: (host, targetsOptions) => driverProxy.targets({ host, ...targetsOptions }),
+    batch: (target, req) => driverProxy.batch(target, req)
   });
 }
 
