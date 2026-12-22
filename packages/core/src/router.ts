@@ -35,13 +35,32 @@ export interface TargetsUnavailableInfo {
 export interface TargetsData {
   targets: TargetInfo[];
   capabilities?: Partial<Record<Surface, DriverCapabilities>>;
-  /** Surfaces that failed during all-surface discovery (partial results remain usable). */
-  unavailable?: Partial<Record<Surface, TargetsUnavailableInfo>>;
+  /**
+   * Surfaces (local) or relay hosts (`remote:<host>`, and `remote:<host>/<surface>`)
+   * that failed during discovery; partial results remain usable.
+   */
+  unavailable?: Record<string, TargetsUnavailableInfo>;
 }
 
 export interface TargetsOptions {
   surface?: Surface;
   includeCapabilities?: boolean;
+  /**
+   * Configured relay host name to query (e.g. `cortana`), or `all` to aggregate
+   * local targets plus every configured relay host. Omit for local-only targets.
+   */
+  host?: string;
+}
+
+/** Injectable bridge to configured remote relays for multi-host target discovery. */
+export interface RemoteTargetsProvider {
+  /** Configured relay host names. */
+  hosts(): string[];
+  /** Forward a targets request to one relay host. */
+  targets(
+    host: string,
+    options: { surface?: Surface; includeCapabilities?: boolean }
+  ): Promise<OmniEnvelope<TargetsData>>;
 }
 
 export interface SnapshotEnvelopeData {
@@ -145,6 +164,7 @@ export class OmniRouter {
   private readonly drivers = new Map<Surface, OmniDriver>();
   private readonly snapshotCacheStore: SnapshotCacheStore;
   private readonly security: ActSecurityPolicy | undefined;
+  private remoteTargetsProvider?: RemoteTargetsProvider;
   readonly sessions: SessionLeaseManager;
 
   constructor(options: OmniRouterOptions = {}) {
@@ -156,6 +176,23 @@ export class OmniRouter {
   registerDriver(driver: OmniDriver): this {
     this.drivers.set(driver.surface, driver);
     return this;
+  }
+
+  setRemoteTargetsProvider(provider: RemoteTargetsProvider | undefined): this {
+    this.remoteTargetsProvider = provider;
+    return this;
+  }
+
+  /** Close every registered driver, ignoring individual cleanup failures. */
+  async close(): Promise<void> {
+    const drivers = [...this.drivers.values()];
+    for (const driver of drivers) {
+      try {
+        await driver.close?.();
+      } catch {
+        // Best-effort cleanup: one failing driver must not leak the others.
+      }
+    }
   }
 
   getDriver(surface: Surface): OmniDriver | undefined {
@@ -201,6 +238,152 @@ export class OmniRouter {
     }
   }
 
+  private async collectLocalTargets(
+    options: TargetsOptions,
+    tolerateSurfaceFailures: boolean
+  ): Promise<{
+    targets: TargetInfo[];
+    capabilities: Partial<Record<Surface, DriverCapabilities>>;
+    unavailable: Record<string, TargetsUnavailableInfo>;
+  }> {
+    const allSurfaces = options.surface === undefined;
+    const wanted: Surface[] =
+      options.surface === undefined
+        ? SURFACES.filter((surface) => this.drivers.has(surface))
+        : [options.surface];
+    const targets: TargetInfo[] = [];
+    const capabilities: Partial<Record<Surface, DriverCapabilities>> = {};
+    const unavailable: Record<string, TargetsUnavailableInfo> = {};
+    for (const surface of wanted) {
+      const collect = async (): Promise<void> => {
+        const driver = this.drivers.get(surface);
+        if (!driver) {
+          throw new OmniError(
+            "unsupported_capability",
+            `No driver is registered for surface "${surface}".`,
+            { hint: "Run with --mock for the offline MockDriver, or omit --surface to list available surfaces." }
+          );
+        }
+        await this.ensureCapability(driver, "targets");
+        const caps = await driver.capabilities();
+        if (options.includeCapabilities) capabilities[surface] = caps;
+        const infos = await driver.targets();
+        for (const info of infos) {
+          const entry: TargetInfo = { ...info, surface: info.surface ?? surface };
+          if (options.includeCapabilities) entry.capabilities = caps;
+          targets.push(entry);
+        }
+      };
+      if (tolerateSurfaceFailures || allSurfaces) {
+        try {
+          await collect();
+        } catch (error) {
+          const payload = toErrorEnvelope(error).error;
+          unavailable[surface] = {
+            code: payload.code,
+            message: payload.message,
+            ...(payload.hint !== undefined ? { hint: payload.hint } : {})
+          };
+        }
+      } else {
+        await collect();
+      }
+    }
+    return { targets, capabilities, unavailable };
+  }
+
+  private async remoteTargetsForHost(
+    host: string,
+    options: TargetsOptions
+  ): Promise<OmniEnvelope<TargetsData>> {
+    const provider = this.remoteTargetsProvider;
+    const hosts = provider?.hosts() ?? [];
+    if (!provider || !hosts.includes(host)) {
+      throw new OmniError("invalid_argument", `Unknown relay host "${host}".`, {
+        hint:
+          hosts.length > 0
+            ? `Configured relay hosts: ${hosts.join(", ")}`
+            : "Configure relays with --relay <host>=<url>, OMNI_USE_RELAYS, or ~/.config/omni-use/relays.json."
+      });
+    }
+    const envelope = await provider.targets(host, {
+      ...(options.surface !== undefined ? { surface: options.surface } : {}),
+      ...(options.includeCapabilities !== undefined ? { includeCapabilities: options.includeCapabilities } : {})
+    });
+    if (!envelope.ok) return envelope;
+    const data = envelope.data ?? { targets: [] };
+    return {
+      ok: true,
+      data: {
+        ...data,
+        targets: (data.targets ?? []).map((info) => ({
+          ...info,
+          target: info.target.startsWith("remote:") ? info.target : `remote:${host}/${info.target}`
+        }))
+      }
+    };
+  }
+
+  private async allHostsTargets(options: TargetsOptions): Promise<OmniEnvelope<TargetsData>> {
+    const local = await this.collectLocalTargets(options, true);
+    const targets: TargetInfo[] = [...local.targets];
+    const capabilities: Partial<Record<Surface, DriverCapabilities>> = { ...local.capabilities };
+    const unavailable: Record<string, TargetsUnavailableInfo> = { ...local.unavailable };
+    const provider = this.remoteTargetsProvider;
+    const hosts = provider?.hosts() ?? [];
+    if (provider && hosts.length > 0) {
+      const results = await Promise.all(
+        hosts.map(async (host) => {
+          try {
+            const envelope = await provider.targets(host, {
+              ...(options.surface !== undefined ? { surface: options.surface } : {}),
+              ...(options.includeCapabilities !== undefined
+                ? { includeCapabilities: options.includeCapabilities }
+                : {})
+            });
+            return { host, envelope };
+          } catch (error) {
+            return { host, envelope: toErrorEnvelope(error) };
+          }
+        })
+      );
+      for (const { host, envelope } of results) {
+        if (!envelope.ok) {
+          const payload = envelope.error;
+          unavailable[`remote:${host}`] = {
+            code: payload.code,
+            message: payload.message,
+            ...(payload.hint !== undefined ? { hint: payload.hint } : {})
+          };
+          continue;
+        }
+        const data = envelope.data ?? { targets: [] };
+        for (const info of data.targets ?? []) {
+          targets.push({
+            ...info,
+            target: info.target.startsWith("remote:") ? info.target : `remote:${host}/${info.target}`
+          });
+        }
+        if (options.includeCapabilities && data.capabilities) {
+          for (const [surface, caps] of Object.entries(data.capabilities)) {
+            if (caps && capabilities[surface as Surface] === undefined) {
+              capabilities[surface as Surface] = caps;
+            }
+          }
+        }
+        if (data.unavailable) {
+          for (const [key, info] of Object.entries(data.unavailable)) {
+            if (info) unavailable[`remote:${host}/${key}`] = info;
+          }
+        }
+      }
+    }
+    const data: TargetsData = { targets };
+    if (options.includeCapabilities) data.capabilities = capabilities;
+    if (Object.keys(unavailable).length > 0) data.unavailable = unavailable;
+    return { ok: true, data };
+  }
+
   async targets(options: TargetsOptions = {}): Promise<OmniEnvelope<TargetsData>> {
     try {
       if (options.surface !== undefined && !SURFACES.includes(options.surface)) {
@@ -210,52 +393,17 @@ export class OmniRouter {
           { hint: `Use one of: ${SURFACES.join(", ")}` }
         );
       }
-      const allSurfaces = options.surface === undefined;
-      const wanted: Surface[] =
-        options.surface === undefined
-          ? SURFACES.filter((surface) => this.drivers.has(surface))
-          : [options.surface];
-      const targets: TargetInfo[] = [];
-      const capabilities: Partial<Record<Surface, DriverCapabilities>> = {};
-      const unavailable: Partial<Record<Surface, TargetsUnavailableInfo>> = {};
-      for (const surface of wanted) {
-        const collect = async (): Promise<void> => {
-          const driver = this.drivers.get(surface);
-          if (!driver) {
-            throw new OmniError(
-              "unsupported_capability",
-              `No driver is registered for surface "${surface}".`,
-              { hint: "Run with --mock for the offline MockDriver, or omit --surface to list available surfaces." }
-            );
-          }
-          await this.ensureCapability(driver, "targets");
-          const caps = await driver.capabilities();
-          if (options.includeCapabilities) capabilities[surface] = caps;
-          const infos = await driver.targets();
-          for (const info of infos) {
-            const entry: TargetInfo = { ...info, surface: info.surface ?? surface };
-            if (options.includeCapabilities) entry.capabilities = caps;
-            targets.push(entry);
-          }
-        };
-        if (allSurfaces) {
-          try {
-            await collect();
-          } catch (error) {
-            const payload = toErrorEnvelope(error).error;
-            unavailable[surface] = {
-              code: payload.code,
-              message: payload.message,
-              ...(payload.hint !== undefined ? { hint: payload.hint } : {})
-            };
-          }
-        } else {
-          await collect();
-        }
+      const host = options.host?.trim();
+      if (host !== undefined && host !== "" && host !== "all") {
+        return await this.remoteTargetsForHost(host, options);
       }
-      const data: TargetsData = { targets };
-      if (options.includeCapabilities) data.capabilities = capabilities;
-      if (Object.keys(unavailable).length > 0) data.unavailable = unavailable;
+      if (host === "all") {
+        return await this.allHostsTargets(options);
+      }
+      const local = await this.collectLocalTargets(options, false);
+      const data: TargetsData = { targets: local.targets };
+      if (options.includeCapabilities) data.capabilities = local.capabilities;
+      if (Object.keys(local.unavailable).length > 0) data.unavailable = local.unavailable;
       return { ok: true, data };
     } catch (error) {
       return toErrorEnvelope(error);
