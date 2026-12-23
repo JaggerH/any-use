@@ -52,13 +52,22 @@ export interface ChromeDevtoolsMcpCallerOptions {
 }
 
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
-const DEFAULT_SCREENSHOT_TIMEOUT_MS = 15_000;
+const DEFAULT_SCREENSHOT_TIMEOUT_MS = 20_000;
+const DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000;
 const READ_ONLY_CDT_TOOLS: ReadonlySet<string> = new Set([
   "list_pages",
   "select_page",
   "take_snapshot",
   "take_screenshot",
   "wait_for"
+]);
+const TRANSPORT_DEATH_CODES: ReadonlySet<string> = new Set([
+  "EPIPE",
+  "ECONNRESET",
+  "ERR_STREAM_DESTROYED",
+  "ERR_STREAM_WRITE_AFTER_END",
+  "EOF",
+  "ESHUTDOWN"
 ]);
 
 class McpToolTimeoutError extends Error {
@@ -75,9 +84,60 @@ function isTimeoutFailure(error: unknown): boolean {
   if (error instanceof Error) {
     const code = (error as { code?: unknown }).code;
     if (code === -32001) return true;
-    return /\b(?:request\s+)?timed?\s*out\b/i.test(error.message);
+    return /\b(?:timed?\s*out|timeout)\b/i.test(error.message);
   }
   return false;
+}
+
+function isTransportDeathError(error: unknown): boolean {
+  if (error instanceof AnyError || isTimeoutFailure(error)) return false;
+  if (isRecord(error)) {
+    if (error.code === -32000) return true;
+    if (typeof error.code === "string" && TRANSPORT_DEATH_CODES.has(error.code)) return true;
+  }
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === -32000) return true;
+    if (typeof code === "string" && TRANSPORT_DEATH_CODES.has(code)) return true;
+    return /\b(?:connection closed|not connected|transport(?: is)? closed|closed(?: mcp)? transport|broken pipe|epipe|stream (?:was )?destroyed|write after end|child(?: process)? exited|process exited|stdio.*closed)\b/i.test(
+      error.message
+    );
+  }
+  return false;
+}
+
+function normalizeUrlPath(pathname: string): string {
+  return pathname.replace(/\/+$/, "");
+}
+
+function normalizeUrlFragment(value: string): string {
+  try {
+    return decodeURIComponent(value.replace(/\+/g, " "));
+  } catch {
+    return value;
+  }
+}
+
+function matchesOpenedUrl(
+  pageUrl: string | undefined,
+  requestedUrl: string,
+  allowSameOriginPath: boolean
+): boolean {
+  if (pageUrl === undefined) return false;
+  if (pageUrl === requestedUrl) return true;
+  try {
+    const actual = new URL(pageUrl);
+    const expected = new URL(requestedUrl);
+    if (actual.origin !== expected.origin) return false;
+    if (normalizeUrlPath(actual.pathname) !== normalizeUrlPath(expected.pathname)) return false;
+    if (allowSameOriginPath) return true;
+    return (
+      normalizeUrlFragment(actual.search) === normalizeUrlFragment(expected.search) &&
+      normalizeUrlFragment(actual.hash) === normalizeUrlFragment(expected.hash)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Default stdio MCP client for official Google `chrome-devtools-mcp`. */
@@ -424,6 +484,28 @@ export class ChromeDevtoolsMcpUpstream {
     return Math.max(1, Math.trunc(Math.min(base, cap)));
   }
 
+  private upstreamNavigationTimeoutMs(toolName: string): number {
+    const toolTimeoutMs = this.callTimeoutFor(toolName);
+    const bounded =
+      toolTimeoutMs > 3_000
+        ? Math.min(DEFAULT_NAVIGATION_TIMEOUT_MS, toolTimeoutMs - 3_000)
+        : Math.max(1, Math.trunc(toolTimeoutMs * 0.75));
+    return Math.max(1, Math.trunc(bounded));
+  }
+
+  private timeoutError(name: string, timeoutMs: number, error: unknown): AnyError {
+    const message =
+      error instanceof AnyError
+        ? error.message
+        : `chrome-devtools-mcp tool "${name}" timed out after ${timeoutMs}ms.`;
+    return new AnyError("wait_timeout", message, {
+      retryable: true,
+      sideEffectDelivered: READ_ONLY_CDT_TOOLS.has(name) ? "no" : "maybe",
+      hint:
+        "The page or operation timed out while keeping the approved chrome-devtools-mcp session alive, so retrying or calling targets will not trigger a new Chrome remote-debugging approval popup."
+    });
+  }
+
   private async invokeTool(
     caller: McpToolCaller,
     name: string,
@@ -461,41 +543,26 @@ export class ChromeDevtoolsMcpUpstream {
     } catch (error) {
       const owned = this.ownedCaller !== undefined && caller === this.ownedCaller;
       if (isTimeoutFailure(error)) {
-        // A hung chrome-devtools-mcp call keeps its page/browser task queue
-        // locked indefinitely. Reset the owned stdio child so future calls start
-        // clean, and never blindly retry the timed-out call in place.
+        // NEVER kill or reset the owned --autoConnect child process on a
+        // per-tool timeout: spawning a new --autoConnect process re-triggers
+        // Chrome's remote-debugging approval dialog and causes a reset spiral.
         this.lastSelectedPageId = undefined;
-        if (owned) await this.dropOwnedCaller(caller);
-        throw new AnyError(
-          "wait_timeout",
-          `chrome-devtools-mcp tool "${name}" timed out after ${timeoutMs}ms.`,
-          {
-            retryable: true,
-            sideEffectDelivered: READ_ONLY_CDT_TOOLS.has(name) ? "no" : "maybe",
-            hint: owned
-              ? "The hung chrome-devtools-mcp session was reset so subsequent calls can proceed cleanly; retry the operation."
-              : "Retry the operation or check that the target browser page is responsive."
-          }
-        );
+        throw this.timeoutError(name, timeoutMs, error);
       }
-      // A semantic MCP tool error is final; only a broken owned stdio
-      // connection is rebuilt once lazily before retrying.
-      if (!owned || error instanceof AnyError) throw mapUpstreamError(error);
+      // Only reset/rebuild on an actual transport/process death (child exited,
+      // EPIPE/broken stdio pipe, closed MCP transport). Semantic errors are final.
+      if (!owned || !isTransportDeathError(error)) throw mapUpstreamError(error);
       await this.dropOwnedCaller(caller);
       const rebuilt = await this.ensureCaller();
       try {
         return await this.invokeTool(rebuilt, name, args, timeoutMs);
       } catch (retryError) {
         if (isTimeoutFailure(retryError)) {
+          this.lastSelectedPageId = undefined;
+          throw this.timeoutError(name, timeoutMs, retryError);
+        }
+        if (isTransportDeathError(retryError)) {
           await this.dropOwnedCaller(rebuilt);
-          throw new AnyError(
-            "wait_timeout",
-            `chrome-devtools-mcp tool "${name}" timed out after ${timeoutMs}ms.`,
-            {
-              retryable: true,
-              sideEffectDelivered: READ_ONLY_CDT_TOOLS.has(name) ? "no" : "maybe"
-            }
-          );
         }
         throw mapUpstreamError(retryError);
       }
@@ -658,13 +725,75 @@ export class ChromeDevtoolsMcpUpstream {
     return { result: buildSnapshot(nodes, opts), nodes };
   }
 
+  private findRecoveredTab(
+    pages: ParsedPage[],
+    requestedUrl: string,
+    knownIds: ReadonlySet<number>,
+    preferSelected: boolean
+  ): ParsedPage | undefined {
+    const candidates = knownIds.size > 0
+      ? pages.filter((page) => !knownIds.has(page.pageId))
+      : pages;
+    const exactMatches = candidates.filter((page) => page.url === requestedUrl);
+    if (exactMatches.length > 0) {
+      return (
+        (preferSelected ? exactMatches.find((page) => page.selected) : undefined) ??
+        exactMatches[exactMatches.length - 1]
+      );
+    }
+    const allowSameOriginPath = knownIds.size > 0;
+    const normalizedMatches = candidates.filter((page) =>
+      matchesOpenedUrl(page.url, requestedUrl, allowSameOriginPath)
+    );
+    if (normalizedMatches.length > 0) {
+      return (
+        (preferSelected ? normalizedMatches.find((page) => page.selected) : undefined) ??
+        normalizedMatches[normalizedMatches.length - 1]
+      );
+    }
+    return undefined;
+  }
+
   private async openTab(req: ActRequest): Promise<ActResult> {
     const url = typeof req.url === "string" && req.url.trim() !== "" ? req.url.trim() : "about:blank";
     const knownIds = new Set(this.pageIdByTab.values());
-    const result = await this.tool("new_page", {
-      url,
-      background: req.foreground !== true
-    });
+    const navTimeoutMs = this.upstreamNavigationTimeoutMs("new_page");
+    let result: McpToolResult;
+    try {
+      result = await this.tool("new_page", {
+        url,
+        background: req.foreground !== true,
+        timeout: navTimeoutMs
+      });
+    } catch (error) {
+      if (!isTimeoutFailure(error)) throw error;
+      let listed: ParsedPage[];
+      try {
+        listed = await this.listPages();
+      } catch {
+        throw error;
+      }
+      const recovered = this.findRecoveredTab(listed, url, knownIds, req.foreground === true);
+      if (recovered === undefined) throw error;
+      const tabId = String(recovered.pageId);
+      this.pageIdByTab.set(tabId, recovered.pageId);
+      this.lastSelectedPageId = undefined;
+      return {
+        kind: req.kind,
+        sideEffectDelivered: "yes",
+        message:
+          "chrome-devtools-mcp new_page opened the tab; initial page load timed out while still settling",
+        data: {
+          upstream: "chrome-devtools-mcp",
+          tool: "new_page",
+          tabId,
+          pageId: recovered.pageId,
+          target: `browser:${this.opts.browser}:${recovered.pageId}`,
+          url: recovered.url ?? url,
+          settling: true
+        }
+      };
+    }
     const pages = this.parsePagesResult(result);
     for (const page of pages) {
       this.pageIdByTab.set(page.id, page.pageId);
@@ -890,7 +1019,12 @@ export class ChromeDevtoolsMcpUpstream {
           throw new AnyError("invalid_argument", `act "${req.kind}" requires --url.`);
         }
         tool = "navigate_page";
-        args = { pageId, type: "url", url };
+        args = {
+          pageId,
+          type: "url",
+          url,
+          timeout: this.upstreamNavigationTimeoutMs("navigate_page")
+        };
         break;
       }
       case "open": {
@@ -901,7 +1035,7 @@ export class ChromeDevtoolsMcpUpstream {
         tool = "new_page";
         // `new_page` is not a page-scoped tool in v1.17.0; it takes only url
         // (plus optional background/isolatedContext/timeout).
-        args = { url };
+        args = { url, timeout: this.upstreamNavigationTimeoutMs("new_page") };
         break;
       }
       case "hover":
