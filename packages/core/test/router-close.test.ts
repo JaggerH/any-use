@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
-  OmniRouter,
+  AnyRouter,
   type DriverCapabilities,
-  type OmniDriver,
+  type AnyDriver,
   type Surface
 } from "../src/index.js";
 
-function stubDriver(surface: Surface, onClose?: () => Promise<void>): OmniDriver {
+function stubDriver(surface: Surface, onClose?: () => Promise<void>): AnyDriver {
   const capabilities: DriverCapabilities = {
     snapshot: true,
     act: true,
@@ -28,10 +28,10 @@ function stubDriver(surface: Surface, onClose?: () => Promise<void>): OmniDriver
   };
 }
 
-describe("OmniRouter.close()", () => {
+describe("AnyRouter.close()", () => {
   it("closes every registered driver, including ones that fail", async () => {
     const closed: string[] = [];
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(stubDriver("browser", async () => {
       closed.push("browser");
     }));

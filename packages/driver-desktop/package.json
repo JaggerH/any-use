@@ -1,7 +1,7 @@
 {
-  "name": "@omni-use/driver-desktop",
+  "name": "@any-use/driver-desktop",
   "version": "0.1.0",
-  "description": "Desktop accessibility-tree driver for omni-use: background-first native/CLI backends with @eN refs.",
+  "description": "Desktop accessibility-tree driver for any-use: background-first native/CLI backends with @eN refs.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@omni-use/core": "workspace:*"
+    "@any-use/core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

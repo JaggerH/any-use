@@ -3,7 +3,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { OmniError, parseTarget } from "@omni-use/core";
+import { AnyError, parseTarget } from "@any-use/core";
 import {
   BROWSER_INSTALL_HINT,
   BrowserDriver,
@@ -97,7 +97,7 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
     expect(targets.map((item) => item.target)).toEqual(["browser:chrome:t1", "browser:chrome:t2"]);
     expect(targets[0]).toMatchObject({ title: "First", url: "https://example.com/a", active: true, meta: { upstream: "agent-browser" } });
     const listCall = harness.calls.find((call) => call.includes("tab") && call.includes("list"));
-    expect(listCall).toEqual(["agent-browser", "--json", "--auto-connect", "--session", "omni-use", "tab", "list"]);
+    expect(listCall).toEqual(["agent-browser", "--json", "--auto-connect", "--session", "any-use", "tab", "list"]);
   });
 
   it("passes --cdp <url> instead of --auto-connect when configured", async () => {
@@ -584,7 +584,7 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
       driver.act(target, { kind: "right-click", ref: "@e1" })
     ).rejects.toMatchObject({
       code: "unsupported_capability",
-      hint: expect.stringContaining("OMNI_USE_BROWSER_ENGINE=agent-browser")
+      hint: expect.stringContaining("ANY_USE_BROWSER_ENGINE=agent-browser")
     });
     expect(byName("click").length).toBe(clickCallsBefore);
     expect(calls.some((call) => call.name === "click" && "button" in call.args)).toBe(false);

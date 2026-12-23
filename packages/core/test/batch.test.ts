@@ -3,11 +3,11 @@ import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  OmniRouter,
+  AnyRouter,
   createMockRouter,
   type BatchRequest,
   type BatchResult,
-  type OmniEnvelope
+  type AnyEnvelope
 } from "../src/index.js";
 
 const cleanups: Array<() => void> = [];
@@ -15,7 +15,7 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
-describe("OmniRouter.batch deterministic local sequences", () => {
+describe("AnyRouter.batch deterministic local sequences", () => {
   it("executes act/wait/snapshot steps in order and returns per-step data, snapshots and timings", async () => {
     const router = createMockRouter({ asyncDelayMs: 0 });
     try {
@@ -221,7 +221,7 @@ describe("OmniRouter.batch deterministic local sequences", () => {
 
   it("forwards a remote batch whole in one call to the remote provider", async () => {
     const calls: Array<{ target: string; req: BatchRequest }> = [];
-    const response: OmniEnvelope<BatchResult> = {
+    const response: AnyEnvelope<BatchResult> = {
       ok: true,
       target: "remote:box/desktop:app/Notes",
       data: {
@@ -235,7 +235,7 @@ describe("OmniRouter.batch deterministic local sequences", () => {
         totalDurationMs: 3
       }
     };
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     let localCalled = false;
     router.registerDriver({
       surface: "desktop",

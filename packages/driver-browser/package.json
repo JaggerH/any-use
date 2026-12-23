@@ -1,7 +1,7 @@
 {
-  "name": "@omni-use/driver-browser",
+  "name": "@any-use/driver-browser",
   "version": "0.1.0",
-  "description": "Thin official-upstream browser driver for omni-use: wraps Vercel agent-browser CLI and Google chrome-devtools-mcp.",
+  "description": "Thin official-upstream browser driver for any-use: wraps Vercel agent-browser CLI and Google chrome-devtools-mcp.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@omni-use/core": "workspace:*",
+    "@any-use/core": "workspace:*",
     "agent-browser": "^0.45.1",
     "chrome-devtools-mcp": "^1.17.0"
   },

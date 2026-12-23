@@ -1,20 +1,20 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  OmniRouter,
+  AnyRouter,
   buildSnapshot,
   createMockRouter,
-  type OmniDriver,
-  type OmniEnvelope,
+  type AnyDriver,
+  type AnyEnvelope,
   type SnapshotView
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   RemoteRelayClient,
   startRelayServer,
   type RunningRelayServer
-} from "@omni-use/relay";
+} from "@any-use/relay";
 
 const TOKEN = "relay-fast-token";
-const EMPTY_ENV: NodeJS.ProcessEnv = { OMNI_USE_RELAY_TOKEN: "" };
+const EMPTY_ENV: NodeJS.ProcessEnv = { ANY_USE_RELAY_TOKEN: "" };
 const closers: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
@@ -69,7 +69,7 @@ describe("relay fast path pass-through", () => {
 
   it("keeps one router and driver instance hot across relay requests", async () => {
     let snapshotCalls = 0;
-    const driver: OmniDriver = {
+    const driver: AnyDriver = {
       surface: "desktop",
       capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
       targets: () => [],
@@ -81,7 +81,7 @@ describe("relay fast path pass-through", () => {
       wait: async () => ({ satisfied: true, elapsedMs: 0, conditions: [] }),
       screenshot: async () => ({ data: "", mimeType: "image/png", format: "png", width: 1, height: 1 })
     };
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(driver);
     const started: RunningRelayServer = await startRelayServer(router, {
       token: TOKEN,
@@ -91,7 +91,7 @@ describe("relay fast path pass-through", () => {
     });
     closers.push(() => started.close());
     const client = new RemoteRelayClient({ baseUrl: started.url, token: TOKEN });
-    const first: OmniEnvelope<unknown> = await client.snapshot("cortana", "desktop:app/X");
+    const first: AnyEnvelope<unknown> = await client.snapshot("cortana", "desktop:app/X");
     expect(first.ok).toBe(true);
     const second = await client.snapshot("cortana", "desktop:app/X");
     expect(second.ok).toBe(true);

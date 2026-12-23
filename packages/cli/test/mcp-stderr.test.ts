@@ -2,9 +2,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createMobileMcpCaller } from "@omni-use/driver-android";
-import { createChromeDevtoolsMcpCaller } from "@omni-use/driver-browser";
-import { createOpenComputerUseMcpCaller } from "@omni-use/driver-desktop";
+import { createMobileMcpCaller } from "@any-use/driver-android";
+import { createChromeDevtoolsMcpCaller } from "@any-use/driver-browser";
+import { createOpenComputerUseMcpCaller } from "@any-use/driver-desktop";
 
 const FAKE_MCP_SCRIPT = `process.stderr.write("fake-upstream-noise mobile-mcp 1.0.23 server running on stdio...\\n");
 let buffer = "";

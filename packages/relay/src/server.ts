@@ -4,21 +4,22 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname as osHostname } from "node:os";
 import { attachWebSocketEndpoint, type WebSocketEndpoint } from "./ws-server.js";
 import {
-  OmniError,
+  AnyError,
   assertActSecurity,
+  readEnvWithFallback,
   resolveServerActSecurity,
   toErrorEnvelope,
   type ActRequest,
   type ActSecurityPolicy,
   type BatchRequest,
-  type OmniEnvelope,
+  type AnyEnvelope,
   type ScreenshotRequest,
   type SessionRequest,
   type SnapshotRequestOptions,
   type Surface,
   type TargetsOptions,
   type WaitRequest
-} from "@omni-use/core";
+} from "@any-use/core";
 
 export const RELAY_KEEP_ALIVE_TIMEOUT_MS = 120_000;
 export const RELAY_HEADERS_TIMEOUT_MS = 125_000;
@@ -26,28 +27,29 @@ export const RELAY_DEFAULT_HOST = "127.0.0.1";
 export const RELAY_DEFAULT_PORT = 8766;
 export const RELAY_SERVER_VERSION = "0.1.0";
 export const RELAY_MAX_BODY_BYTES = 5 * 1024 * 1024;
-export const RELAY_TOKEN_ENV = "OMNI_USE_RELAY_TOKEN";
+export const RELAY_TOKEN_ENV = "ANY_USE_RELAY_TOKEN";
+export const LEGACY_RELAY_TOKEN_ENV = "OMNI_USE_RELAY_TOKEN";
 
-/** Minimal router surface required by the relay server (satisfied by OmniRouter). */
+/** Minimal router surface required by the relay server (satisfied by AnyRouter). */
 export interface RelayRouter {
   registeredSurfaces?(): Surface[];
-  targets(options?: TargetsOptions): Promise<OmniEnvelope<unknown>>;
+  targets(options?: TargetsOptions): Promise<AnyEnvelope<unknown>>;
   snapshot(
     target: string,
     options?: SnapshotRequestOptions & { sessionId?: string }
-  ): Promise<OmniEnvelope<unknown>>;
-  act(target: string, req: ActRequest & { sessionId?: string }): Promise<OmniEnvelope<unknown>>;
-  batch?(target: string, req: BatchRequest & { sessionId?: string }): Promise<OmniEnvelope<unknown>>;
-  wait(target: string, req: WaitRequest & { sessionId?: string }): Promise<OmniEnvelope<unknown>>;
+  ): Promise<AnyEnvelope<unknown>>;
+  act(target: string, req: ActRequest & { sessionId?: string }): Promise<AnyEnvelope<unknown>>;
+  batch?(target: string, req: BatchRequest & { sessionId?: string }): Promise<AnyEnvelope<unknown>>;
+  wait(target: string, req: WaitRequest & { sessionId?: string }): Promise<AnyEnvelope<unknown>>;
   screenshot(
     target: string,
     req?: ScreenshotRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<unknown>>;
-  session(req: SessionRequest): Promise<OmniEnvelope<unknown>>;
+  ): Promise<AnyEnvelope<unknown>>;
+  session(req: SessionRequest): Promise<AnyEnvelope<unknown>>;
 }
 
 export interface RelayServerOptions {
-  /** Bearer token; defaults to options.env/process.env OMNI_USE_RELAY_TOKEN. */
+  /** Bearer token; defaults to options.env/process.env ANY_USE_RELAY_TOKEN (fallback OMNI_USE_RELAY_TOKEN). */
   token?: string;
   /** Bind host; defaults to 127.0.0.1. */
   host?: string;
@@ -122,14 +124,16 @@ function isLoopbackHost(host: string): boolean {
 }
 
 function resolveToken(options: RelayServerOptions): string | undefined {
-  const raw = options.token ?? options.env?.[RELAY_TOKEN_ENV] ?? process.env[RELAY_TOKEN_ENV];
-  return raw !== undefined && raw !== "" ? raw : undefined;
+  if (options.token !== undefined) {
+    return options.token !== "" ? options.token : undefined;
+  }
+  return readEnvWithFallback(RELAY_TOKEN_ENV, LEGACY_RELAY_TOKEN_ENV, options.env, true);
 }
 
 function validateTokenPolicy(token: string | undefined, host: string, allowInsecureLocalhost: boolean): void {
   if (token !== undefined) return;
   if (allowInsecureLocalhost !== true || !isLoopbackHost(host)) {
-    throw new OmniError(
+    throw new AnyError(
       "permission_denied",
       "Relay server requires a bearer token unless allowInsecureLocalhost is true and it is bound to 127.0.0.1 or ::1.",
       {
@@ -164,9 +168,9 @@ function isAuthorized(req: IncomingMessage, token: string | undefined): boolean 
   return tokenEquals(token, provided);
 }
 
-function unauthorizedEnvelope(): OmniEnvelope<never> {
+function unauthorizedEnvelope(): AnyEnvelope<never> {
   return toErrorEnvelope(
-    new OmniError("permission_denied", "Missing or invalid bearer token.", {
+    new AnyError("permission_denied", "Missing or invalid bearer token.", {
       retryable: false,
       sideEffectDelivered: "no",
       hint: "Send Authorization: Bearer <token> matching the relay server configuration."
@@ -207,7 +211,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function asObjectBody(value: unknown): Record<string, unknown> {
   if (value === null || value === undefined) return {};
   if (!isRecord(value)) {
-    throw new OmniError("invalid_argument", "Request body must be a JSON object.", {
+    throw new AnyError("invalid_argument", "Request body must be a JSON object.", {
       hint: 'Send Content-Type: application/json with an object body such as {"target":"desktop:app/Notes"}.'
     });
   }
@@ -217,7 +221,7 @@ function asObjectBody(value: unknown): Record<string, unknown> {
 async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   const declared = req.headers["content-length"];
   if (typeof declared === "string" && Number.isFinite(Number(declared)) && Number(declared) > maxBytes) {
-    throw new OmniError("invalid_argument", `Request body exceeds ${maxBytes} bytes.`);
+    throw new AnyError("invalid_argument", `Request body exceeds ${maxBytes} bytes.`);
   }
   const chunks: Buffer[] = [];
   let total = 0;
@@ -233,7 +237,7 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
     }
   }
   if (tooLarge) {
-    throw new OmniError("invalid_argument", `Request body exceeds ${maxBytes} bytes.`);
+    throw new AnyError("invalid_argument", `Request body exceeds ${maxBytes} bytes.`);
   }
   if (total === 0) return {};
   const text = Buffer.concat(chunks).toString("utf8").trim();
@@ -241,7 +245,7 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    throw new OmniError("invalid_argument", "Request body must be valid JSON.", {
+    throw new AnyError("invalid_argument", "Request body must be valid JSON.", {
       hint: "Ensure the request body is a single JSON object."
     });
   }
@@ -260,7 +264,7 @@ function targetFromBody(body: Record<string, unknown>, nested: Record<string, un
   const nestedTarget = nested !== undefined && typeof nested.target === "string" ? nested.target : undefined;
   const target = direct ?? nestedTarget;
   if (target === undefined) {
-    throw new OmniError("invalid_argument", 'Request body requires a string "target".', {
+    throw new AnyError("invalid_argument", 'Request body requires a string "target".', {
       hint: 'Example: {"target":"desktop:app/Notes"}'
     });
   }
@@ -288,13 +292,13 @@ function formatUrlHost(host: string): string {
   return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
-function envelopeError(error: unknown, target?: string): OmniEnvelope<never> {
+function envelopeError(error: unknown, target?: string): AnyEnvelope<never> {
   return toErrorEnvelope(error, target);
 }
 
 /**
- * Create a thin HTTP relay in front of an OmniRouter. Exposes the six omni-use
- * verbs as POST JSON endpoints and returns OmniEnvelope JSON for every call.
+ * Create a thin HTTP relay in front of an AnyRouter. Exposes the six any-use
+ * verbs as POST JSON endpoints and returns AnyEnvelope JSON for every call.
  * keepAliveTimeout/headersTimeout are raised to 120s/125s so Go net/http
  * clients (e.g. Orca) do not see 5s idle-connection EOFs.
  */
@@ -335,7 +339,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
       return {
         status: 404,
         payload: toErrorEnvelope(
-          new OmniError("not_found", `Unknown relay route ${method} ${pathname}.`, {
+          new AnyError("not_found", `Unknown relay route ${method} ${pathname}.`, {
             hint: "Use GET /health or POST /v1/{targets,snapshot,act,batch,wait,screenshot,session}."
           })
         )
@@ -345,7 +349,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
       return {
         status: 405,
         payload: toErrorEnvelope(
-          new OmniError("invalid_argument", `Method ${method} is not allowed for ${pathname}; use POST.`)
+          new AnyError("invalid_argument", `Method ${method} is not allowed for ${pathname}; use POST.`)
         )
       };
     }
@@ -402,7 +406,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
             return {
               status: 200,
               payload: envelopeError(
-                new OmniError("unsupported_capability", "Relay router does not support POST /v1/batch."),
+                new AnyError("unsupported_capability", "Relay router does not support POST /v1/batch."),
                 target
               )
             };
@@ -426,7 +430,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
         default:
           return {
             status: 404,
-            payload: toErrorEnvelope(new OmniError("not_found", `Unknown relay route ${method} ${pathname}.`))
+            payload: toErrorEnvelope(new AnyError("not_found", `Unknown relay route ${method} ${pathname}.`))
           };
       }
     } catch (error) {
@@ -455,7 +459,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
         res,
         404,
         toErrorEnvelope(
-          new OmniError("not_found", `Unknown relay route ${method} ${pathname}.`, {
+          new AnyError("not_found", `Unknown relay route ${method} ${pathname}.`, {
             hint: "Use GET /health or POST /v1/{targets,snapshot,act,batch,wait,screenshot,session}."
           })
         )
@@ -468,7 +472,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
         res,
         405,
         toErrorEnvelope(
-          new OmniError("invalid_argument", `Method ${method} is not allowed for ${pathname}; use POST.`)
+          new AnyError("invalid_argument", `Method ${method} is not allowed for ${pathname}; use POST.`)
         )
       );
       return;
@@ -478,7 +482,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
     try {
       body = asObjectBody(await readJsonBody(req, maxBodyBytes));
     } catch (error) {
-      const status = error instanceof OmniError && /exceeds/.test(error.message) ? 413 : 400;
+      const status = error instanceof AnyError && /exceeds/.test(error.message) ? 413 : 400;
       sendJson(res, status, envelopeError(error));
       return;
     }

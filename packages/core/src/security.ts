@@ -1,7 +1,7 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import type { ActRequest } from "./driver.js";
-import { OmniError } from "./errors.js";
+import { AnyError } from "./errors.js";
 
 /** Default-safe policy for high-risk browser primitives (`eval` and `upload`). */
 export interface ActSecurityPolicy {
@@ -78,25 +78,25 @@ export function assertActSecurity(
 ): void {
   if (policy === undefined) return;
   if (req.kind === "eval" && policy.allowEval === false) {
-    throw new OmniError(
+    throw new AnyError(
       "permission_denied",
       "In-page JS evaluation (eval) is disabled by default.",
       {
         retryable: false,
         sideEffectDelivered: "no",
-        hint: "Start relay/mcp with --allow-eval or set OMNI_USE_ALLOW_EVAL=1."
+        hint: "Start relay/mcp with --allow-eval or set ANY_USE_ALLOW_EVAL=1."
       }
     );
   }
   if (req.kind === "upload" && policy.uploadDirs !== undefined) {
     if (policy.uploadDirs.length === 0) {
-      throw new OmniError(
+      throw new AnyError(
         "permission_denied",
         "File upload requires an explicit allowed directory.",
         {
           retryable: false,
           sideEffectDelivered: "no",
-          hint: "Pass --upload-dir <dir> or set OMNI_USE_UPLOAD_DIRS."
+          hint: "Pass --upload-dir <dir> or set ANY_USE_UPLOAD_DIRS."
         }
       );
     }
@@ -106,13 +106,13 @@ export function assertActSecurity(
       if (typeof rawPath !== "string") continue;
       const candidate = canonicalPath(rawPath);
       if (!allowedDirs.some((allowed) => isContainedPath(allowed, candidate))) {
-        throw new OmniError(
+        throw new AnyError(
           "permission_denied",
           `Upload path "${rawPath}" is outside the allowed upload directories.`,
           {
             retryable: false,
             sideEffectDelivered: "no",
-            hint: "Add an allowed directory with --upload-dir <dir> or OMNI_USE_UPLOAD_DIRS."
+            hint: "Add an allowed directory with --upload-dir <dir> or ANY_USE_UPLOAD_DIRS."
           }
         );
       }

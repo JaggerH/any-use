@@ -1,13 +1,14 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  OmniError,
+  AnyError,
+  readEnvWithFallback,
   type ActRequest,
   type ActResult,
   type DriverCapabilities,
   type DriverTargetInfo,
-  type OmniDriver,
-  type OmniEnvelope,
+  type AnyDriver,
+  type AnyEnvelope,
   type ParsedTarget,
   type RemoteTargetsProvider,
   type ScreenshotRequest,
@@ -17,47 +18,49 @@ import {
   type Surface,
   type WaitRequest,
   type WaitResult
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   BROWSER_INSTALL_HINT,
   createBrowserDriver,
   type BrowserDriverOptions
-} from "@omni-use/driver-browser";
+} from "@any-use/driver-browser";
 import {
   DESKTOP_INSTALL_HINTS,
   DesktopA11yDriver
-} from "@omni-use/driver-desktop";
+} from "@any-use/driver-desktop";
 import {
   MOBILE_MCP_INSTALL_HINT,
   createAndroidDriver
-} from "@omni-use/driver-android";
+} from "@any-use/driver-android";
 import {
   MOBILE_MCP_INSTALL_HINT as IOS_MOBILE_MCP_INSTALL_HINT,
   createIosDriver
-} from "@omni-use/driver-ios";
+} from "@any-use/driver-ios";
 import {
   RemoteDriverProxy,
   RemoteRelayClient,
-  envelopeToOmniError,
+  envelopeToAnyError,
   type RunningRelayServer
-} from "@omni-use/relay";
+} from "@any-use/relay";
 
-export const OMNI_USE_VERSION = "0.1.0";
+export const ANY_USE_VERSION = "0.1.0";
+/** @deprecated Use `ANY_USE_VERSION`. */
+export const OMNI_USE_VERSION = ANY_USE_VERSION;
 export const REQUIRED_NODE_MAJOR = 20;
 export const MOBILE_MCP_UPSTREAM = "@mobilenext/mobile-mcp";
 
 export interface CliRuntimeIO {
   env: NodeJS.ProcessEnv;
-  /** Home directory used to auto-load ~/.config/omni-use/relays.json (kept injectable for tests). */
+  /** Home directory used to auto-load ~/.config/any-use/relays.json (fallback ~/.config/omni-use/relays.json; kept injectable for tests). */
   homeDir?: string;
   onRelayServer?: (running: RunningRelayServer) => void;
 }
 
 export interface DefaultDrivers {
-  browser: OmniDriver;
-  desktop: OmniDriver;
-  android: OmniDriver;
-  ios: OmniDriver;
+  browser: AnyDriver;
+  desktop: AnyDriver;
+  android: AnyDriver;
+  ios: AnyDriver;
 }
 
 export interface AssemblyOptions {
@@ -76,13 +79,13 @@ export type RelayConfig = Record<string, RelayEndpointConfig>;
 
 const HOST_TOKEN = new RegExp("^[A-Za-z0-9][A-Za-z0-9._-]*$");
 
-function invalidRelay(message: string, hint?: string): OmniError {
-  return new OmniError(
+function invalidRelay(message: string, hint?: string): AnyError {
+  return new AnyError(
     "invalid_argument",
     message,
     hint !== undefined
       ? { hint }
-      : { hint: "Use --relay <host>=<url>[,token=<secret>] or set OMNI_USE_RELAYS to a JSON host map." }
+      : { hint: "Use --relay <host>=<url>[,token=<secret>] or set ANY_USE_RELAYS to a JSON host map." }
   );
 }
 
@@ -142,19 +145,19 @@ export function parseRelayEnv(raw: string | undefined): RelayConfig {
     parsed = JSON.parse(raw) as unknown;
   } catch (error) {
     throw invalidRelay(
-      `OMNI_USE_RELAYS is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-      'Set OMNI_USE_RELAYS to a JSON map such as {"cortana":{"url":"http://cortana:8766","token":"..."}}'
+      `ANY_USE_RELAYS is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      'Set ANY_USE_RELAYS to a JSON map such as {"cortana":{"url":"http://cortana:8766","token":"..."}}'
     );
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw invalidRelay(
-      "OMNI_USE_RELAYS must be a JSON object mapping host names to relay endpoints.",
+      "ANY_USE_RELAYS must be a JSON object mapping host names to relay endpoints.",
       'Example: {"cortana":{"url":"http://cortana:8766","token":"..."}}'
     );
   }
   for (const [host, value] of Object.entries(parsed as Record<string, unknown>)) {
     if (!HOST_TOKEN.test(host)) {
-      throw invalidRelay(`Invalid relay host "${host}" in OMNI_USE_RELAYS`);
+      throw invalidRelay(`Invalid relay host "${host}" in ANY_USE_RELAYS`);
     }
     if (typeof value === "string") {
       config[host] = { url: normalizeRelayUrl(value) };
@@ -162,17 +165,17 @@ export function parseRelayEnv(raw: string | undefined): RelayConfig {
     }
     if (typeof value !== "object" || value === null || Array.isArray(value)) {
       throw invalidRelay(
-        `OMNI_USE_RELAYS["${host}"] must be a URL string or {"url","token"} object.`
+        `ANY_USE_RELAYS["${host}"] must be a URL string or {"url","token"} object.`
       );
     }
     const record = value as Record<string, unknown>;
     const urlValue = record.url ?? record.baseUrl;
     if (typeof urlValue !== "string") {
-      throw invalidRelay(`OMNI_USE_RELAYS["${host}"] requires a string "url".`);
+      throw invalidRelay(`ANY_USE_RELAYS["${host}"] requires a string "url".`);
     }
     const token = record.token;
     if (token !== undefined && typeof token !== "string") {
-      throw invalidRelay(`OMNI_USE_RELAYS["${host}"].token must be a string.`);
+      throw invalidRelay(`ANY_USE_RELAYS["${host}"].token must be a string.`);
     }
     config[host] = {
       url: normalizeRelayUrl(urlValue),
@@ -182,20 +185,28 @@ export function parseRelayEnv(raw: string | undefined): RelayConfig {
   return config;
 }
 
-/** Default per-user relay map path (`~/.config/omni-use/relays.json`). */
+/** Default per-user relay map path (`~/.config/any-use/relays.json`). */
 export function relaysConfigFilePath(homeDir: string): string {
+  return join(homeDir, ".config", "any-use", "relays.json");
+}
+
+/** Transitional legacy per-user relay map path (`~/.config/omni-use/relays.json`). */
+export function legacyRelaysConfigFilePath(homeDir: string): string {
   return join(homeDir, ".config", "omni-use", "relays.json");
 }
 
 /**
- * Load relays from `~/.config/omni-use/relays.json` when present. Missing or
- * malformed files are ignored so a broken config never breaks local commands.
+ * Load relays from `~/.config/any-use/relays.json` when present, falling back
+ * to `~/.config/omni-use/relays.json` if the `any-use` file does not exist.
+ * Missing or malformed files are ignored so a broken config never breaks local commands.
  */
 export function loadRelayConfigFile(homeDir?: string): RelayConfig {
   if (homeDir === undefined || homeDir.trim() === "") return {};
+  const primaryPath = relaysConfigFilePath(homeDir);
+  const filePath = existsSync(primaryPath) ? primaryPath : legacyRelaysConfigFilePath(homeDir);
   let raw: string;
   try {
-    raw = readFileSync(relaysConfigFilePath(homeDir), "utf8");
+    raw = readFileSync(filePath, "utf8");
   } catch {
     return {};
   }
@@ -208,7 +219,7 @@ export function loadRelayConfigFile(homeDir?: string): RelayConfig {
 }
 
 export interface ResolveRelayConfigOptions {
-  /** When set, auto-load `~/.config/omni-use/relays.json` if OMNI_USE_RELAYS is unset. */
+  /** When set, auto-load `~/.config/any-use/relays.json` (fallback `~/.config/omni-use/relays.json`) if ANY_USE_RELAYS / OMNI_USE_RELAYS is unset. */
   homeDir?: string;
 }
 
@@ -217,7 +228,7 @@ export function resolveRelayConfig(
   relayFlags: string[] = [],
   options: ResolveRelayConfigOptions = {}
 ): RelayConfig {
-  const envRaw = env.OMNI_USE_RELAYS;
+  const envRaw = readEnvWithFallback("ANY_USE_RELAYS", "OMNI_USE_RELAYS", env);
   const config =
     envRaw !== undefined && envRaw.trim() !== ""
       ? parseRelayEnv(envRaw)
@@ -257,17 +268,19 @@ export function resolveBrowserDriverOptions(
   io: Pick<CliRuntimeIO, "env">,
   options: AssemblyOptions = {}
 ): BrowserDriverOptions {
-  const envEngine = io.env.OMNI_USE_BROWSER_ENGINE?.trim();
+  const envEngine = readEnvWithFallback("ANY_USE_BROWSER_ENGINE", "OMNI_USE_BROWSER_ENGINE", io.env)?.trim();
   const explicitEngine = options.browserEngine?.trim();
   const engine = explicitEngine !== undefined && explicitEngine !== "" ? explicitEngine : envEngine;
   if (engine === "agent-browser" || engine === "chrome-devtools-mcp") {
     // valid
   } else if (engine !== undefined && engine !== "") {
-    throw new OmniError("invalid_argument", `Invalid browser upstream engine "${engine}".`, {
-      hint: "Set OMNI_USE_BROWSER_ENGINE to agent-browser or chrome-devtools-mcp."
+    throw new AnyError("invalid_argument", `Invalid browser upstream engine "${engine}".`, {
+      hint: "Set ANY_USE_BROWSER_ENGINE to agent-browser or chrome-devtools-mcp."
     });
   }
-  const cdpUrl = options.cdpUrl?.trim() || io.env.OMNI_USE_CDP_URL?.trim();
+  const cdpUrl =
+    options.cdpUrl?.trim() ||
+    readEnvWithFallback("ANY_USE_CDP_URL", "OMNI_USE_CDP_URL", io.env)?.trim();
   return {
     ...(engine === "agent-browser" || engine === "chrome-devtools-mcp" ? { upstream: engine } : {}),
     ...(cdpUrl !== undefined && cdpUrl !== "" ? { cdpUrl } : {})
@@ -290,9 +303,9 @@ export function createDefaultDrivers(
  * Wrap a local driver so `remote:<host>/<innerTarget>` requests are forwarded
  * through the relay client while local targets keep using the thin upstream driver.
  */
-export class RemoteAwareDriver implements OmniDriver {
+export class RemoteAwareDriver implements AnyDriver {
   constructor(
-    private readonly local: OmniDriver,
+    private readonly local: AnyDriver,
     private readonly remote: RemoteDriverProxy
   ) {}
 
@@ -326,7 +339,7 @@ export class RemoteAwareDriver implements OmniDriver {
     const envelope = await this.remote.snapshot(target, forward);
     if (!envelope.ok) throw remoteEnvelopeError(envelope);
     if (envelope.snapshot === undefined) {
-      throw new OmniError("internal_error", "Remote relay snapshot response is missing the snapshot view.");
+      throw new AnyError("internal_error", "Remote relay snapshot response is missing the snapshot view.");
     }
     return {
       ...envelope.snapshot,
@@ -340,7 +353,7 @@ export class RemoteAwareDriver implements OmniDriver {
     const envelope = await this.remote.act(target, req);
     if (!envelope.ok) throw remoteEnvelopeError(envelope);
     if (envelope.data === undefined) {
-      throw new OmniError("internal_error", `Remote relay act "${req.kind}" response has no result data.`);
+      throw new AnyError("internal_error", `Remote relay act "${req.kind}" response has no result data.`);
     }
     return envelope.data;
   }
@@ -350,7 +363,7 @@ export class RemoteAwareDriver implements OmniDriver {
     const envelope = await this.remote.wait(target, req);
     if (!envelope.ok) throw remoteEnvelopeError(envelope);
     if (envelope.data === undefined) {
-      throw new OmniError("internal_error", "Remote relay wait response has no result data.");
+      throw new AnyError("internal_error", "Remote relay wait response has no result data.");
     }
     return envelope.data;
   }
@@ -360,7 +373,7 @@ export class RemoteAwareDriver implements OmniDriver {
     const envelope = await this.remote.screenshot(target, req);
     if (!envelope.ok) throw remoteEnvelopeError(envelope);
     if (envelope.data === undefined) {
-      throw new OmniError("internal_error", "Remote relay screenshot response has no result data.");
+      throw new AnyError("internal_error", "Remote relay screenshot response has no result data.");
     }
     return envelope.data;
   }
@@ -371,17 +384,17 @@ export class RemoteAwareDriver implements OmniDriver {
   }
 }
 
-function remoteEnvelopeError(envelope: OmniEnvelope<unknown>): OmniError {
+function remoteEnvelopeError(envelope: AnyEnvelope<unknown>): AnyError {
   if (!envelope.ok) {
-    const error = envelopeToOmniError(envelope);
+    const error = envelopeToAnyError(envelope);
     if (error !== null) return error;
-    return new OmniError("internal_error", envelope.error.message);
+    return new AnyError("internal_error", envelope.error.message);
   }
-  return new OmniError("internal_error", "Unexpected remote relay failure.");
+  return new AnyError("internal_error", "Unexpected remote relay failure.");
 }
 
 export interface DefaultRouterLike {
-  registerDriver(driver: OmniDriver): unknown;
+  registerDriver(driver: AnyDriver): unknown;
   setRemoteTargetsProvider?(provider: RemoteTargetsProvider | undefined): unknown;
 }
 
@@ -483,7 +496,7 @@ export interface DoctorOptions {
   };
 }
 
-async function safeCapabilities(driver: OmniDriver): Promise<{ caps?: DriverCapabilities; error?: unknown }> {
+async function safeCapabilities(driver: AnyDriver): Promise<{ caps?: DriverCapabilities; error?: unknown }> {
   try {
     return { caps: await driver.capabilities() };
   } catch (error) {
@@ -569,7 +582,7 @@ function prepareSurfaceReport(
 export async function buildDoctorReport(
   io: Pick<CliRuntimeIO, "env" | "homeDir">,
   options: DoctorOptions = {}
-): Promise<OmniEnvelope<DoctorReportData>> {
+): Promise<AnyEnvelope<DoctorReportData>> {
   const drivers = options.drivers ?? createDefaultDrivers(io, options.assembly ?? {});
   const relayConfig = resolveAssemblyRelays(io, options.assembly ?? {});
   const relays: Record<string, DoctorRelayReport> = {};
@@ -597,14 +610,14 @@ export async function buildDoctorReport(
           client.close();
         }
       } catch (error) {
-        const omni = error instanceof OmniError ? error : new OmniError("internal_error", errorMessage(error));
+        const anyErr = error instanceof AnyError ? error : new AnyError("internal_error", errorMessage(error));
         relays[host] = {
           host,
           url: endpoint.url,
           ok: false,
           status: "Offline",
-          code: omni.code,
-          error: omni.message
+          code: anyErr.code,
+          error: anyErr.message
         };
       }
     })
@@ -637,7 +650,7 @@ export async function buildDoctorReport(
   return {
     ok: true,
     data: {
-      version: options.version ?? OMNI_USE_VERSION,
+      version: options.version ?? ANY_USE_VERSION,
       node,
       surfaces,
       relays,

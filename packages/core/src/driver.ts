@@ -1,4 +1,4 @@
-import type { OmniErrorPayload, SideEffectDelivered } from "./errors.js";
+import type { AnyErrorPayload, SideEffectDelivered } from "./errors.js";
 import type { SessionLease } from "./session.js";
 import type { Surface, ParsedTarget } from "./target.js";
 import type { SnapshotBuildResult, SnapshotOptions } from "./tree.js";
@@ -163,7 +163,7 @@ export interface BatchStepResult {
   ok: boolean;
   data?: unknown;
   snapshot?: SnapshotBuildResult;
-  error?: OmniErrorPayload;
+  error?: AnyErrorPayload;
   durationMs: number;
 }
 
@@ -176,7 +176,7 @@ export interface BatchResult {
 }
 
 /** A platform driver adapts one surface to the six atomic verbs. */
-export interface OmniDriver {
+export interface AnyDriver {
   readonly surface: Surface;
   readonly name?: string;
   capabilities(): DriverCapabilities | Promise<DriverCapabilities>;
@@ -200,3 +200,6 @@ export interface OmniDriver {
   onTargetChange?(listener: (target?: string) => void): () => void;
   close?(): Promise<void>;
 }
+
+/** @deprecated Use `AnyDriver`. */
+export type OmniDriver = AnyDriver;

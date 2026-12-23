@@ -178,25 +178,25 @@ importers:
 
   packages/cli:
     dependencies:
-      '@omni-use/core':
+      '@any-use/core':
         specifier: workspace:*
         version: link:../core
-      '@omni-use/driver-android':
+      '@any-use/driver-android':
         specifier: workspace:*
         version: link:../driver-android
-      '@omni-use/driver-browser':
+      '@any-use/driver-browser':
         specifier: workspace:*
         version: link:../driver-browser
-      '@omni-use/driver-desktop':
+      '@any-use/driver-desktop':
         specifier: workspace:*
         version: link:../driver-desktop
-      '@omni-use/driver-ios':
+      '@any-use/driver-ios':
         specifier: workspace:*
         version: link:../driver-ios
-      '@omni-use/mcp':
+      '@any-use/mcp':
         specifier: workspace:*
         version: link:../mcp
-      '@omni-use/relay':
+      '@any-use/relay':
         specifier: workspace:*
         version: link:../relay
 
@@ -204,24 +204,24 @@ importers:
 
   packages/driver-android:
     dependencies:
+      '@any-use/core':
+        specifier: workspace:*
+        version: link:../core
       '@mobilenext/mobile-mcp':
         specifier: ^1.0.23
         version: 1.0.23(playwright@1.66.1)
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(zod@4.6.7)
-      '@omni-use/core':
-        specifier: workspace:*
-        version: link:../core
 
   packages/driver-browser:
     dependencies:
+      '@any-use/core':
+        specifier: workspace:*
+        version: link:../core
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(zod@4.6.7)
-      '@omni-use/core':
-        specifier: workspace:*
-        version: link:../core
       agent-browser:
         specifier: ^0.45.1
         version: 0.45.1
@@ -231,12 +231,12 @@ importers:
 
   packages/driver-desktop:
     dependencies:
+      '@any-use/core':
+        specifier: workspace:*
+        version: link:../core
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(zod@4.6.7)
-      '@omni-use/core':
-        specifier: workspace:*
-        version: link:../core
     optionalDependencies:
       agent-desktop:
         specifier: ^1.4.1
@@ -244,31 +244,31 @@ importers:
 
   packages/driver-ios:
     dependencies:
+      '@any-use/core':
+        specifier: workspace:*
+        version: link:../core
       '@mobilenext/mobile-mcp':
         specifier: ^1.0.23
         version: 1.0.23(playwright@1.66.1)
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(zod@4.6.7)
-      '@omni-use/core':
-        specifier: workspace:*
-        version: link:../core
 
   packages/mcp:
     dependencies:
+      '@any-use/core':
+        specifier: workspace:*
+        version: link:../core
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.3
         version: 1.32.3(zod@3.25.76)
-      '@omni-use/core':
-        specifier: workspace:*
-        version: link:../core
       zod:
         specifier: ^3.25.0
         version: 3.25.76
 
   packages/relay:
     dependencies:
-      '@omni-use/core':
+      '@any-use/core':
         specifier: workspace:*
         version: link:../core
 

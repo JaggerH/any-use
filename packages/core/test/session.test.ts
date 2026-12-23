@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { FileLeaseStore, MemoryLeaseStore, OmniError, SessionLeaseManager } from "@omni-use/core";
+import { FileLeaseStore, MemoryLeaseStore, AnyError, SessionLeaseManager } from "@any-use/core";
 
 describe("SessionLeaseManager", () => {
   it("acquires, lists, reports status and releases leases", () => {
@@ -45,25 +45,25 @@ describe("SessionLeaseManager", () => {
     manager.acquire("browser:chrome:1");
     expect(manager.release({ target: "browser:chrome:1" }).target).toBe("browser:chrome:1");
 
-    expect(() => manager.release({})).toThrowError(OmniError);
+    expect(() => manager.release({})).toThrowError(AnyError);
     try {
       manager.release({});
     } catch (error) {
-      expect((error as OmniError).code).toBe("invalid_argument");
+      expect((error as AnyError).code).toBe("invalid_argument");
     }
 
     try {
       manager.release({ sessionId: "s_missing" });
       expect.unreachable("expected not_found");
     } catch (error) {
-      expect((error as OmniError).code).toBe("not_found");
+      expect((error as AnyError).code).toBe("not_found");
     }
 
     try {
       manager.release({ target: "browser:chrome:1" });
       expect.unreachable("expected not_found");
     } catch (error) {
-      expect((error as OmniError).code).toBe("not_found");
+      expect((error as AnyError).code).toBe("not_found");
     }
   });
 
@@ -77,8 +77,8 @@ describe("SessionLeaseManager", () => {
       manager.acquire("browser:chrome:1", { sessionId: "s_other", owner: "agent-b" });
       expect.unreachable("expected session_conflict");
     } catch (error) {
-      expect(error).toBeInstanceOf(OmniError);
-      const omni = error as OmniError;
+      expect(error).toBeInstanceOf(AnyError);
+      const omni = error as AnyError;
       expect(omni.code).toBe("session_conflict");
       expect(omni.retryable).toBe(true);
       expect(omni.sideEffectDelivered).toBe("no");
@@ -96,7 +96,7 @@ describe("SessionLeaseManager", () => {
       manager.acquire("desktop:app/Notes", { sessionId: "s_owner" });
       expect.unreachable("expected session_conflict for second target");
     } catch (error) {
-      expect((error as OmniError).code).toBe("session_conflict");
+      expect((error as AnyError).code).toBe("session_conflict");
     }
   });
 
@@ -107,7 +107,7 @@ describe("SessionLeaseManager", () => {
 
     now = 10_999;
     expect(manager.list()).toHaveLength(1);
-    expect(() => manager.acquire("browser:chrome:1", { sessionId: "s_two" })).toThrowError(OmniError);
+    expect(() => manager.acquire("browser:chrome:1", { sessionId: "s_two" })).toThrowError(AnyError);
 
     now = 11_000;
     expect(manager.list()).toEqual([]);
@@ -128,18 +128,18 @@ describe("SessionLeaseManager", () => {
         manager.checkAccess("browser:chrome:1", sessionId);
         expect.unreachable("expected session_conflict");
       } catch (error) {
-        expect((error as OmniError).code).toBe("session_conflict");
-        expect((error as OmniError).message).toContain("s_owner");
+        expect((error as AnyError).code).toBe("session_conflict");
+        expect((error as AnyError).message).toContain("s_owner");
       }
     }
   });
 
   it("rejects invalid targets and TTLs", () => {
     const manager = new SessionLeaseManager();
-    expect(() => manager.acquire("browser:firefox")).toThrowError(OmniError);
-    expect(() => manager.acquire("browser:chrome:1", { ttlMs: 0 })).toThrowError(OmniError);
-    expect(() => manager.acquire("browser:chrome:1", { ttlMs: -5 })).toThrowError(OmniError);
-    expect(() => manager.status({})).toThrowError(OmniError);
+    expect(() => manager.acquire("browser:firefox")).toThrowError(AnyError);
+    expect(() => manager.acquire("browser:chrome:1", { ttlMs: 0 })).toThrowError(AnyError);
+    expect(() => manager.acquire("browser:chrome:1", { ttlMs: -5 })).toThrowError(AnyError);
+    expect(() => manager.status({})).toThrowError(AnyError);
   });
 
   it("persists leases through FileLeaseStore across manager instances", () => {

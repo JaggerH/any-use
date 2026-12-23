@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   HandlePinTable,
-  OmniError,
+  AnyError,
   buildSnapshot,
   parseTarget,
   type A11yNode
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   BrowserDriver,
   type McpToolCaller,
@@ -175,7 +175,7 @@ describe("optimistic handle pinning and stale_ref recovery", () => {
       if (name === "click") {
         clicks.push(args);
         if (args.uid === "1_2") {
-          throw new OmniError("stale_ref", "stale ref", { sideEffectDelivered: "no" });
+          throw new AnyError("stale_ref", "stale ref", { sideEffectDelivered: "no" });
         }
         return ok("Clicked");
       }
@@ -223,7 +223,7 @@ describe("optimistic handle pinning and stale_ref recovery", () => {
         }
         if (name === "click") {
           clickCalls += 1;
-          throw new OmniError("stale_ref", "stale ref", {
+          throw new AnyError("stale_ref", "stale ref", {
             sideEffectDelivered: scenario === "maybe" ? "maybe" : "no"
           });
         }

@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createMockRouter, type OmniEnvelope, type SnapshotView } from "@omni-use/core";
-import { createOmniMcpServer, type OmniMcpToolResult } from "@omni-use/mcp";
+import { createMockRouter, type AnyEnvelope, type SnapshotView } from "@any-use/core";
+import { createAnyMcpServer, type AnyMcpToolResult } from "@any-use/mcp";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -13,12 +13,12 @@ afterEach(async () => {
 
 async function connect(): Promise<Client> {
   const uploadDir = tmpdir();
-  const server = createOmniMcpServer(createMockRouter({ asyncDelayMs: 1 }), {
+  const server = createAnyMcpServer(createMockRouter({ asyncDelayMs: 1 }), {
     security: { allowEval: true, uploadDirs: [uploadDir] }
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
-  const client = new Client({ name: "omni-use-primitives-test", version: "0.1.0" });
+  const client = new Client({ name: "any-use-primitives-test", version: "0.1.0" });
   await client.connect(clientTransport);
   closers.push(async () => {
     await client.close();
@@ -35,7 +35,7 @@ interface ParsedToolEnvelope {
 }
 
 function parseToolResult(result: unknown): ParsedToolEnvelope {
-  const typed = result as OmniMcpToolResult;
+  const typed = result as AnyMcpToolResult;
   const text = typed.content[0]?.text ?? "{}";
   return JSON.parse(text) as ParsedToolEnvelope;
 }
@@ -47,12 +47,12 @@ function refByName(snapshot: SnapshotView | undefined, role: string, name: strin
   return entry[0];
 }
 
-describe("omni_act browser primitive parameters (MCP)", () => {
-  it("exposes expression/paths/selector on omni_act while keeping six tools", async () => {
+describe("any_act browser primitive parameters (MCP)", () => {
+  it("exposes expression/paths/selector on any_act while keeping six tools", async () => {
     const client = await connect();
     const listed = await client.listTools();
     expect(listed.tools).toHaveLength(6);
-    const act = listed.tools.find((tool) => tool.name === "omni_act");
+    const act = listed.tools.find((tool) => tool.name === "any_act");
     const properties = (act?.inputSchema as { properties?: Record<string, { type?: string }> }).properties;
     expect(properties?.expression?.type).toBe("string");
     expect(properties?.selector?.type).toBe("string");
@@ -65,7 +65,7 @@ describe("omni_act browser primitive parameters (MCP)", () => {
 
     const opened = parseToolResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target, kind: "tab-open", url: "https://example.com/mcp" }
       })
     );
@@ -79,7 +79,7 @@ describe("omni_act browser primitive parameters (MCP)", () => {
 
     const evaluated = parseToolResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target, kind: "eval", expression: "document.title" }
       })
     );
@@ -87,13 +87,13 @@ describe("omni_act browser primitive parameters (MCP)", () => {
     expect(evaluated.data?.data).toMatchObject({ tool: "eval", value: "Mock Shop — Checkout" });
 
     const snap = parseToolResult(
-      await client.callTool({ name: "omni_snapshot", arguments: { target, fullTree: true } })
+      await client.callTool({ name: "any_snapshot", arguments: { target, fullTree: true } })
     );
     const acceptRef = refByName(snap.snapshot, "button", "Accept cookies");
 
     const uploaded = parseToolResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: {
           target,
           kind: "upload",
@@ -111,7 +111,7 @@ describe("omni_act browser primitive parameters (MCP)", () => {
 
     const uploadedBySelector = parseToolResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: {
           target,
           kind: "upload",
@@ -128,7 +128,7 @@ describe("omni_act browser primitive parameters (MCP)", () => {
 
     const closed = parseToolResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "browser:chrome:3", kind: "tab-close" }
       })
     );

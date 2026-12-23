@@ -6,7 +6,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
   closeStdioClient,
   buildSnapshot,
-  OmniError,
+  AnyError,
   type A11yNode,
   type ActRequest,
   type ActResult,
@@ -18,7 +18,7 @@ import {
   type SnapshotRequestOptions,
   type WaitRequest,
   type WaitResult
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   assertNoChallenge,
   findField,
@@ -70,7 +70,7 @@ class McpToolTimeoutError extends Error {
 
 function isTimeoutFailure(error: unknown): boolean {
   if (error instanceof McpToolTimeoutError) return true;
-  if (error instanceof OmniError && error.code === "wait_timeout") return true;
+  if (error instanceof AnyError && error.code === "wait_timeout") return true;
   if (isRecord(error) && error.code === -32001) return true;
   if (error instanceof Error) {
     const code = (error as { code?: unknown }).code;
@@ -91,7 +91,7 @@ export async function createChromeDevtoolsMcpCaller(
       ...(options.prefixArgs ?? []),
       ...(options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"])
     ],
-    // Pipe child stderr so upstream startup logs never bleed onto omni-use
+    // Pipe child stderr so upstream startup logs never bleed onto any-use
     // stdout/stderr; keep a small tail for startup failure diagnostics.
     stderr: "pipe"
   });
@@ -99,7 +99,7 @@ export async function createChromeDevtoolsMcpCaller(
   transport.stderr?.on("data", (chunk: unknown) => {
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
-  const client = new Client({ name: "omni-use-driver-browser", version: "0.1.0" });
+  const client = new Client({ name: "any-use-driver-browser", version: "0.1.0" });
   if (options.onNotification !== undefined) {
     client.fallbackNotificationHandler = async (notification): Promise<void> => {
       try {
@@ -229,14 +229,14 @@ function parseEvaluateScriptResult(result: McpToolResult): unknown {
 
 function requireUploadPaths(req: ActRequest): string[] {
   if (!Array.isArray(req.paths) || req.paths.length === 0) {
-    throw new OmniError("invalid_argument", 'act "upload" requires non-empty "paths"', {
+    throw new AnyError("invalid_argument", 'act "upload" requires non-empty "paths"', {
       hint: "Pass one or more file paths (CLI: repeatable --file <path>)."
     });
   }
   const paths: string[] = [];
   for (const item of req.paths) {
     if (typeof item !== "string" || item.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "upload" requires non-empty string "paths"');
+      throw new AnyError("invalid_argument", 'act "upload" requires non-empty string "paths"');
     }
     paths.push(item);
   }
@@ -466,7 +466,7 @@ export class ChromeDevtoolsMcpUpstream {
         // clean, and never blindly retry the timed-out call in place.
         this.lastSelectedPageId = undefined;
         if (owned) await this.dropOwnedCaller(caller);
-        throw new OmniError(
+        throw new AnyError(
           "wait_timeout",
           `chrome-devtools-mcp tool "${name}" timed out after ${timeoutMs}ms.`,
           {
@@ -480,7 +480,7 @@ export class ChromeDevtoolsMcpUpstream {
       }
       // A semantic MCP tool error is final; only a broken owned stdio
       // connection is rebuilt once lazily before retrying.
-      if (!owned || error instanceof OmniError) throw mapUpstreamError(error);
+      if (!owned || error instanceof AnyError) throw mapUpstreamError(error);
       await this.dropOwnedCaller(caller);
       const rebuilt = await this.ensureCaller();
       try {
@@ -488,7 +488,7 @@ export class ChromeDevtoolsMcpUpstream {
       } catch (retryError) {
         if (isTimeoutFailure(retryError)) {
           await this.dropOwnedCaller(rebuilt);
-          throw new OmniError(
+          throw new AnyError(
             "wait_timeout",
             `chrome-devtools-mcp tool "${name}" timed out after ${timeoutMs}ms.`,
             {
@@ -578,7 +578,7 @@ export class ChromeDevtoolsMcpUpstream {
         pageId = this.pageIdByTab.get(target.tabId);
       }
       if (pageId === undefined) {
-        throw new OmniError("not_found", `Unknown browser page "${target.tabId}".`, {
+        throw new AnyError("not_found", `Unknown browser page "${target.tabId}".`, {
           hint: "Call targets to list pages from chrome-devtools-mcp."
         });
       }
@@ -588,7 +588,7 @@ export class ChromeDevtoolsMcpUpstream {
     if (pages !== undefined) {
       const selected = pages.find((page) => page.selected) ?? pages[0];
       if (selected === undefined) {
-        throw new OmniError("not_found", "chrome-devtools-mcp reported no open pages.", {
+        throw new AnyError("not_found", "chrome-devtools-mcp reported no open pages.", {
           hint: "Open a page in Chrome, then call targets."
         });
       }
@@ -598,7 +598,7 @@ export class ChromeDevtoolsMcpUpstream {
     const refreshed = await this.listPages();
     const selected = refreshed.find((page) => page.selected) ?? refreshed[0];
     if (selected === undefined) {
-      throw new OmniError("not_found", "chrome-devtools-mcp reported no open pages.", {
+      throw new AnyError("not_found", "chrome-devtools-mcp reported no open pages.", {
         hint: "Open a page in Chrome, then call targets."
       });
     }
@@ -694,7 +694,7 @@ export class ChromeDevtoolsMcpUpstream {
       created = chosen;
     }
     if (pageId === undefined) {
-      throw new OmniError("internal_error", "chrome-devtools-mcp new_page returned no pageId.");
+      throw new AnyError("internal_error", "chrome-devtools-mcp new_page returned no pageId.");
     }
     assertNoChallenge(mcpText(result));
     const tabId = String(pageId);
@@ -719,7 +719,7 @@ export class ChromeDevtoolsMcpUpstream {
   private async closeTab(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
     const tabId = target.tabId;
     if (tabId === undefined || tabId.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:1', {
+      throw new AnyError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:1', {
         hint: "Pass the tab id returned by tab-open or listed by targets."
       });
     }
@@ -752,7 +752,7 @@ export class ChromeDevtoolsMcpUpstream {
   ): Promise<ActResult> {
     const expression = req.expression ?? req.text;
     if (typeof expression !== "string" || expression.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+      throw new AnyError("invalid_argument", 'act "eval" requires "expression"', {
         hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
       });
     }
@@ -781,7 +781,7 @@ export class ChromeDevtoolsMcpUpstream {
   ): Promise<ActResult> {
     const uid = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
     if (uid === undefined) {
-      throw new OmniError("invalid_argument", 'act "upload" requires --ref from the latest snapshot.', {
+      throw new AnyError("invalid_argument", 'act "upload" requires --ref from the latest snapshot.', {
         hint:
           req.selector !== undefined
             ? "chrome-devtools-mcp upload targets snapshot uids; pass the @eN ref of the file input (CSS --selector is only supported by agent-browser)."
@@ -811,7 +811,7 @@ export class ChromeDevtoolsMcpUpstream {
     const uploadPaths = req.kind === "upload" ? requireUploadPaths(req) : [];
     const expression = req.expression ?? req.text;
     if (req.kind === "eval" && (typeof expression !== "string" || expression.trim() === "")) {
-      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+      throw new AnyError("invalid_argument", 'act "eval" requires "expression"', {
         hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
       });
     }
@@ -825,7 +825,7 @@ export class ChromeDevtoolsMcpUpstream {
       upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
     const requireUid = (): string => {
       if (uid === undefined) {
-        throw new OmniError(
+        throw new AnyError(
           "invalid_argument",
           `act "${req.kind}" requires --ref from the latest snapshot.`,
           { hint: "Run snapshot first and pass one of its @eN refs." }
@@ -844,14 +844,14 @@ export class ChromeDevtoolsMcpUpstream {
         // chrome-devtools-mcp v1.17.0 `click` only accepts uid/dblClick/
         // includeSnapshot — there is no `button` argument. Fail clearly
         // instead of sending invalid arguments or a brittle JS workaround.
-        throw new OmniError(
+        throw new AnyError(
           "unsupported_capability",
           "chrome-devtools-mcp click has no right-click/button argument.",
           {
             retryable: false,
             sideEffectDelivered: "no",
             hint:
-              "Set OMNI_USE_BROWSER_ENGINE=agent-browser to use `agent-browser click <ref> --button right`."
+              "Set ANY_USE_BROWSER_ENGINE=agent-browser to use `agent-browser click <ref> --button right`."
           }
         );
       case "fill":
@@ -863,7 +863,7 @@ export class ChromeDevtoolsMcpUpstream {
       case "key": {
         const key = req.key ?? req.text;
         if (key === undefined) {
-          throw new OmniError("invalid_argument", `act "${req.kind}" requires --key.`);
+          throw new AnyError("invalid_argument", `act "${req.kind}" requires --key.`);
         }
         tool = "press_key";
         args = { pageId, key, includeSnapshot: true };
@@ -871,7 +871,7 @@ export class ChromeDevtoolsMcpUpstream {
       }
       case "scroll":
         if (req.direction === "left" || req.direction === "right") {
-          throw new OmniError(
+          throw new AnyError(
             "unsupported_capability",
             "chrome-devtools-mcp has no horizontal scroll tool.",
             {
@@ -887,7 +887,7 @@ export class ChromeDevtoolsMcpUpstream {
       case "goto": {
         const url = req.url ?? req.text;
         if (url === undefined) {
-          throw new OmniError("invalid_argument", `act "${req.kind}" requires --url.`);
+          throw new AnyError("invalid_argument", `act "${req.kind}" requires --url.`);
         }
         tool = "navigate_page";
         args = { pageId, type: "url", url };
@@ -896,7 +896,7 @@ export class ChromeDevtoolsMcpUpstream {
       case "open": {
         const url = req.url ?? req.text;
         if (url === undefined) {
-          throw new OmniError("invalid_argument", 'act "open" requires --url.');
+          throw new AnyError("invalid_argument", 'act "open" requires --url.');
         }
         tool = "new_page";
         // `new_page` is not a page-scoped tool in v1.17.0; it takes only url
@@ -909,7 +909,7 @@ export class ChromeDevtoolsMcpUpstream {
         args = { pageId, uid: requireUid(), includeSnapshot: true };
         break;
       default:
-        throw new OmniError(
+        throw new AnyError(
           "unsupported_capability",
           `Action kind "${req.kind}" is not mapped to chrome-devtools-mcp.`,
           {
@@ -936,7 +936,7 @@ export class ChromeDevtoolsMcpUpstream {
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
     const conditions = waitConditions(req);
     if (conditions.length === 0) {
-      throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled");
     }
     if (req.text !== undefined && req.gone === undefined && req.enabled === undefined) {
       const pageId = await this.pageIdFor(target);
@@ -1002,7 +1002,7 @@ export class ChromeDevtoolsMcpUpstream {
       if (text !== "") base64 = readSavedScreenshotBase64(text);
     }
     if (base64 === undefined) {
-      throw new OmniError(
+      throw new AnyError(
         "internal_error",
         "chrome-devtools-mcp take_screenshot returned no image data."
       );

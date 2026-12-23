@@ -4,12 +4,12 @@ import { isAbsolute, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
-  OMNI_ERROR_CODES, OmniError, buildSnapshot, closeStdioClient, resolveBundledNodeBin,
+  ANY_ERROR_CODES, AnyError, buildSnapshot, closeStdioClient, readEnvWithFallback, resolveBundledNodeBin,
   type A11yNode, type A11yRect, type ActRequest, type ActResult, type DesktopTarget,
-  type DriverCapabilities, type DriverTargetInfo, type OmniErrorCode, type OmniErrorOptions,
+  type DriverCapabilities, type DriverTargetInfo, type AnyErrorCode, type AnyErrorOptions,
   type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered,
   type SnapshotRequestOptions
-} from "@omni-use/core";
+} from "@any-use/core";
 
 /** Result of one upstream CLI command (probes resolve with non-zero exit metadata). */
 export interface ExecCommandResult { stdout: string; stderr: string; exitCode: number; }
@@ -59,7 +59,7 @@ export const UNSUPPORTED_ENGINE_HINT =
   "Install an official desktop engine (e.g. agent-desktop, open-computer-use, or orca computer).";
 /** One-click install guidance surfaced by capabilities() when no upstream engine is installed. */
 export const DESKTOP_INSTALL_HINTS: readonly string[] = [
-  "Vercel agent-desktop is bundled inside omni-use; no separate global install is required (optional PATH override/fallback: `npm install -g agent-desktop`).",
+  "Vercel agent-desktop is bundled inside any-use; no separate global install is required (optional PATH override/fallback: `npm install -g agent-desktop`).",
   "Orca computer-use: install Orca so `orca computer --help` succeeds (used when the bundled engine is unavailable).",
   "open-computer-use: install with `npm i -g open-computer-use` so `open-computer-use --version` (or `ocu --version`) succeeds, then serve stdio MCP via `open-computer-use mcp` / `ocu mcp`."
 ];
@@ -74,24 +74,24 @@ export const NATIVE_PERMISSION_HINTS: Record<DesktopPlatform, string> = {
 export function normalizeDesktopPlatform(platform: NodeJS.Platform | string): DesktopPlatform {
   return platform === "darwin" || platform === "win32" || platform === "linux" ? platform : "unsupported";
 }
-export function unsupportedDesktopEngineError(): OmniError {
-  return new OmniError("unsupported_capability", "No official desktop engine is installed or available.", {
+export function unsupportedDesktopEngineError(): AnyError {
+  return new AnyError("unsupported_capability", "No official desktop engine is installed or available.", {
     retryable: false, sideEffectDelivered: "no", hint: UNSUPPORTED_ENGINE_HINT
   });
 }
-export function permissionDeniedError(platform: DesktopPlatform, missing: Array<"accessibility" | "screenRecording">): OmniError {
+export function permissionDeniedError(platform: DesktopPlatform, missing: Array<"accessibility" | "screenRecording">): AnyError {
   const what = missing.length > 0 ? missing.join(" and ") : "accessibility";
-  return new OmniError("permission_denied", `Desktop ${what} permission is missing or was denied.`, {
+  return new AnyError("permission_denied", `Desktop ${what} permission is missing or was denied.`, {
     retryable: false, sideEffectDelivered: "no", hint: NATIVE_PERMISSION_HINTS[platform]
   });
 }
-export function backgroundUnavailableError(): OmniError {
-  return new OmniError("background_unavailable", "This desktop action only supports foreground coordinates/input and cannot run in the background.", {
+export function backgroundUnavailableError(): AnyError {
+  return new AnyError("background_unavailable", "This desktop action only supports foreground coordinates/input and cannot run in the background.", {
     retryable: true, sideEffectDelivered: "no", hint: FOREGROUND_APPROVAL_HINT
   });
 }
-export function windowNotFocusedError(message = "The target window could not be brought to the foreground."): OmniError {
-  return new OmniError("window_not_focused", message, {
+export function windowNotFocusedError(message = "The target window could not be brought to the foreground."): AnyError {
+  return new AnyError("window_not_focused", message, {
     retryable: false, sideEffectDelivered: "no", hint: WINDOW_NOT_FOCUSED_HINT
   });
 }
@@ -126,11 +126,11 @@ export function classifyActFocusTier(kind: string, hasRef: boolean, hasCoords = 
 }
 
 export function isBackgroundUnavailableNoSideEffect(error: unknown): boolean {
-  return error instanceof OmniError && error.code === "background_unavailable" && error.sideEffectDelivered === "no";
+  return error instanceof AnyError && error.code === "background_unavailable" && error.sideEffectDelivered === "no";
 }
 
 export function isWindowNotFocusedNoSideEffect(error: unknown): boolean {
-  return error instanceof OmniError && error.code === "window_not_focused" && error.sideEffectDelivered === "no";
+  return error instanceof AnyError && error.code === "window_not_focused" && error.sideEffectDelivered === "no";
 }
 
 export function parseActCoordinates(req: ActRequest): { x: number; y: number } | undefined {
@@ -143,7 +143,7 @@ export function parseActCoordinates(req: ActRequest): { x: number; y: number } |
     req.x < 0 ||
     req.y < 0
   ) {
-    throw new OmniError("invalid_argument", 'Coordinates require finite non-negative numeric "x" and "y".');
+    throw new AnyError("invalid_argument", 'Coordinates require finite non-negative numeric "x" and "y".');
   }
   return { x: req.x, y: req.y };
 }
@@ -214,7 +214,7 @@ export const defaultExecCommand: ExecCommandFn = (command, args, options = {}) =
 });
 
 // ---------------------------------------------------------------------------
-// Thin normalization: upstream CLI JSON -> A11yNode / ActResult / OmniError
+// Thin normalization: upstream CLI JSON -> A11yNode / ActResult / AnyError
 // ---------------------------------------------------------------------------
 
 const isRec = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -236,8 +236,8 @@ function firstId(...values: unknown[]): string | undefined {
   }
   return undefined;
 }
-const isOmniCode = (v: unknown): v is OmniErrorCode =>
-  typeof v === "string" && (OMNI_ERROR_CODES as readonly string[]).includes(v);
+const isAnyCode = (v: unknown): v is AnyErrorCode =>
+  typeof v === "string" && (ANY_ERROR_CODES as readonly string[]).includes(v);
 const sideEffectOf = (v: unknown): SideEffectDelivered | undefined =>
   v === "no" || v === "maybe" || v === "yes" ? v : undefined;
 
@@ -255,7 +255,7 @@ export function parseJsonLoose(text: string): unknown {
   return undefined;
 }
 
-function errorFromText(text: string, platform: DesktopPlatform, context: string, fallback: OmniErrorCode = "internal_error"): OmniError {
+function errorFromText(text: string, platform: DesktopPlatform, context: string, fallback: AnyErrorCode = "internal_error"): AnyError {
   const trimmed = text.trim();
   const lower = trimmed.toLowerCase();
   const msg = trimmed !== "" ? `${context}: ${trimmed.slice(0, 500)}` : `${context}: command failed`;
@@ -267,26 +267,26 @@ function errorFromText(text: string, platform: DesktopPlatform, context: string,
     return backgroundUnavailableError();
   }
   if (/timed out|timeout|wait_timeout/.test(lower)) {
-    return new OmniError("wait_timeout", msg, { retryable: true, sideEffectDelivered: "no", hint: "Take a fresh snapshot to inspect the current state, or increase timeoutMs." });
+    return new AnyError("wait_timeout", msg, { retryable: true, sideEffectDelivered: "no", hint: "Take a fresh snapshot to inspect the current state, or increase timeoutMs." });
   }
   if (/stale[_ ]?ref|element.*no longer|unknown ref/.test(lower)) {
-    return new OmniError("stale_ref", msg, { retryable: true, sideEffectDelivered: "no", hint: "Take a fresh snapshot and use its current @eN refs." });
+    return new AnyError("stale_ref", msg, { retryable: true, sideEffectDelivered: "no", hint: "Take a fresh snapshot and use its current @eN refs." });
   }
   if (/not found|no such app|unknown app|window not found|no window|no such element/.test(lower)) {
-    return new OmniError("not_found", msg, { retryable: false, sideEffectDelivered: "no", hint: "Re-list targets to confirm the app/window is running." });
+    return new AnyError("not_found", msg, { retryable: false, sideEffectDelivered: "no", hint: "Re-list targets to confirm the app/window is running." });
   }
-  return new OmniError(fallback, msg, { sideEffectDelivered: fallback === "internal_error" ? "maybe" : "no" });
+  return new AnyError(fallback, msg, { sideEffectDelivered: fallback === "internal_error" ? "maybe" : "no" });
 }
 
-function errorFromPayload(payload: Record<string, unknown>, platform: DesktopPlatform, context: string): OmniError {
+function errorFromPayload(payload: Record<string, unknown>, platform: DesktopPlatform, context: string): AnyError {
   const raw = payload.error;
   if (!isRec(raw)) return errorFromText(firstStr(raw, payload.message) ?? "", platform, context);
-  const code = isOmniCode(raw.code) ? raw.code : undefined;
+  const code = isAnyCode(raw.code) ? raw.code : undefined;
   const rawMessage = firstStr(raw.message, raw.detail, payload.message);
   if (code === "window_not_focused" || isWindowNotFocusedText(firstStr(raw.code), rawMessage)) {
     return windowNotFocusedError(rawMessage ?? `${context} failed`);
   }
-  const options: OmniErrorOptions = {};
+  const options: AnyErrorOptions = {};
   if (typeof raw.retryable === "boolean") options.retryable = raw.retryable;
   const sideEffect = sideEffectOf(raw.sideEffectDelivered);
   if (sideEffect !== undefined) options.sideEffectDelivered = sideEffect;
@@ -294,7 +294,7 @@ function errorFromPayload(payload: Record<string, unknown>, platform: DesktopPla
   if (code === "permission_denied") options.hint = hint ?? NATIVE_PERMISSION_HINTS[platform];
   else if (code === "background_unavailable") options.hint = hint ?? FOREGROUND_APPROVAL_HINT;
   else if (hint !== undefined) options.hint = hint;
-  if (code !== undefined) return new OmniError(code, firstStr(raw.message, raw.detail, payload.message) ?? `${context} failed`, options);
+  if (code !== undefined) return new AnyError(code, firstStr(raw.message, raw.detail, payload.message) ?? `${context} failed`, options);
   return errorFromText(firstStr(raw.message, raw.detail) ?? "", platform, context);
 }
 
@@ -768,12 +768,12 @@ async function normalizeScreenshotPayload(
     try {
       fileContent = await readScreenshotFile(pathInfo.path);
     } catch (error) {
-      throw new OmniError("internal_error", `${context}: failed to read screenshot file ${pathInfo.path}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new AnyError("internal_error", `${context}: failed to read screenshot file ${pathInfo.path}: ${error instanceof Error ? error.message : String(error)}`);
     }
     data = typeof fileContent === "string" ? fileContent.trim() : Buffer.from(fileContent).toString("base64");
     pathMeta = pathInfo.meta;
     if (data === "") {
-      throw new OmniError("internal_error", `${context}: screenshot file ${pathInfo.path} was empty`);
+      throw new AnyError("internal_error", `${context}: screenshot file ${pathInfo.path} was empty`);
     }
   } else if (!consider(payload) && isRec(payload)) {
     for (const key of ["result", "screenshot", "image", "data"]) {
@@ -786,7 +786,7 @@ async function normalizeScreenshotPayload(
       }
     }
   }
-  if (data === undefined) throw new OmniError("internal_error", `${context}: upstream CLI returned no screenshot data`);
+  if (data === undefined) throw new AnyError("internal_error", `${context}: upstream CLI returned no screenshot data`);
   const records = screenshotPayloadRecords(payload);
   const metaSources = [pathMeta, inlineMeta, ...records].filter(isRec);
   const metaField = (...names: string[]): unknown => {
@@ -910,7 +910,7 @@ function backendErrorCleanup(
   error: unknown,
   target?: DesktopTarget
 ): void {
-  if (!(error instanceof OmniError)) return;
+  if (!(error instanceof AnyError)) return;
   if (error.code === "permission_denied") cache.clear();
   if (
     target !== undefined &&
@@ -1003,7 +1003,7 @@ const WIN_FOREGROUND_SCRIPT = [
   "$sig = @'",
   "using System;",
   "using System.Runtime.InteropServices;",
-  "public static class OmniWinFg {",
+  "public static class AnyWinFg {",
   '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
   '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
   '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
@@ -1017,28 +1017,28 @@ const WIN_FOREGROUND_SCRIPT = [
   "'@",
   "Add-Type -TypeDefinition $sig",
   "$target = [IntPtr]::Zero",
-  "if ($env:OMNI_FG_HWND) { $target = [IntPtr]::new([long]$env:OMNI_FG_HWND) }",
-  "elseif ($env:OMNI_FG_PROCESS) {",
-  "  $p = Get-Process -Name $env:OMNI_FG_PROCESS -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1",
+  "if ($env:ANY_FG_HWND) { $target = [IntPtr]::new([long]$env:ANY_FG_HWND) }",
+  "elseif ($env:ANY_FG_PROCESS) {",
+  "  $p = Get-Process -Name $env:ANY_FG_PROCESS -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1",
   "  if ($p) { $target = $p.MainWindowHandle }",
   "}",
   "if ($target -eq [IntPtr]::Zero) { exit 2 }",
-  "$fg = [OmniWinFg]::GetForegroundWindow()",
-  "$curTid = [OmniWinFg]::GetCurrentThreadId()",
+  "$fg = [AnyWinFg]::GetForegroundWindow()",
+  "$curTid = [AnyWinFg]::GetCurrentThreadId()",
   "[uint32]$fgPid = 0; [uint32]$targetPid = 0",
-  "$fgTid = if ($fg -ne [IntPtr]::Zero) { [OmniWinFg]::GetWindowThreadProcessId($fg, [ref]$fgPid) } else { [uint32]0 }",
-  "$targetTid = [OmniWinFg]::GetWindowThreadProcessId($target, [ref]$targetPid)",
+  "$fgTid = if ($fg -ne [IntPtr]::Zero) { [AnyWinFg]::GetWindowThreadProcessId($fg, [ref]$fgPid) } else { [uint32]0 }",
+  "$targetTid = [AnyWinFg]::GetWindowThreadProcessId($target, [ref]$targetPid)",
   "$attachedFg = $false; $attachedTarget = $false",
   "try {",
-  "  if ($fgTid -ne 0 -and $fgTid -ne $curTid) { $attachedFg = [OmniWinFg]::AttachThreadInput($curTid, $fgTid, $true) }",
-  "  if ($targetTid -ne 0 -and $targetTid -ne $curTid) { $attachedTarget = [OmniWinFg]::AttachThreadInput($curTid, $targetTid, $true) }",
-  "  if ([OmniWinFg]::IsIconic($target)) { [void][OmniWinFg]::ShowWindow($target, 9) }",
-  "  [void][OmniWinFg]::BringWindowToTop($target)",
-  "  [void][OmniWinFg]::SetForegroundWindow($target)",
-  "  [OmniWinFg]::SwitchToThisWindow($target, $true)",
+  "  if ($fgTid -ne 0 -and $fgTid -ne $curTid) { $attachedFg = [AnyWinFg]::AttachThreadInput($curTid, $fgTid, $true) }",
+  "  if ($targetTid -ne 0 -and $targetTid -ne $curTid) { $attachedTarget = [AnyWinFg]::AttachThreadInput($curTid, $targetTid, $true) }",
+  "  if ([AnyWinFg]::IsIconic($target)) { [void][AnyWinFg]::ShowWindow($target, 9) }",
+  "  [void][AnyWinFg]::BringWindowToTop($target)",
+  "  [void][AnyWinFg]::SetForegroundWindow($target)",
+  "  [AnyWinFg]::SwitchToThisWindow($target, $true)",
   "} finally {",
-  "  if ($attachedFg) { [void][OmniWinFg]::AttachThreadInput($curTid, $fgTid, $false) }",
-  "  if ($attachedTarget) { [void][OmniWinFg]::AttachThreadInput($curTid, $targetTid, $false) }",
+  "  if ($attachedFg) { [void][AnyWinFg]::AttachThreadInput($curTid, $fgTid, $false) }",
+  "  if ($attachedTarget) { [void][AnyWinFg]::AttachThreadInput($curTid, $targetTid, $false) }",
   "}"
 ].join("\n");
 
@@ -1092,11 +1092,11 @@ export class WinForegroundAcquirer {
     if (target.kind === "window") {
       const hwnd = parseWinHwnd(target.id);
       if (hwnd === undefined) return;
-      env = { OMNI_FG_HWND: hwnd };
+      env = { ANY_FG_HWND: hwnd };
     } else {
       const processName = normalizeWindowsProcessName(target.id);
       if (processName === undefined) return;
-      env = { OMNI_FG_PROCESS: processName };
+      env = { ANY_FG_PROCESS: processName };
     }
     await safeExec(this.exec, "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WIN_FOREGROUND_SCRIPT], {
       timeoutMs: Math.min(this.timeoutMs, 5_000),
@@ -1263,7 +1263,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
         app = this.windowAppMap.get(target.id);
       }
       if (app === undefined) {
-        throw new OmniError("not_found", `${this.kind} could not resolve the app for desktop:window/${target.id}`, {
+        throw new AnyError("not_found", `${this.kind} could not resolve the app for desktop:window/${target.id}`, {
           retryable: false,
           sideEffectDelivered: "no",
           hint: "Run targets (list-apps / list-windows) to confirm the window still exists."
@@ -1295,7 +1295,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     if (mapped !== undefined) return mapped;
     const cliMatch = /^cli-index-(\d+)$/.exec(rootRef);
     if (cliMatch !== null) return Number(cliMatch[1]);
-    throw new OmniError("stale_ref", `Snapshot root ${rootRef} is not present in the latest snapshot for ${key}.`, {
+    throw new AnyError("stale_ref", `Snapshot root ${rootRef} is not present in the latest snapshot for ${key}.`, {
       retryable: true,
       sideEffectDelivered: "no",
       hint: "Take a fresh snapshot and pass one of its returned @eN refs as rootRef."
@@ -1334,7 +1334,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     const result = await this.invoke(args);
     if (result.exitCode !== 0) throw errorFromText(result.stderr || result.stdout, this.platform, `${this.kind} get-app-state ${target.id}`);
     const payload = parseJsonLoose(result.stdout);
-    if (payload === undefined) throw new OmniError("internal_error", `${this.kind} get-app-state ${target.id} returned no JSON`);
+    if (payload === undefined) throw new AnyError("internal_error", `${this.kind} get-app-state ${target.id} returned no JSON`);
     const indexMap = new Map<string, number>();
     const nodes = normalizeA11yNodes(payload, (key, index) => indexMap.set(key, index));
     this.indexByTarget.set(`${target.kind}/${target.id}`, indexMap);
@@ -1389,31 +1389,31 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
       case "click":
       case "right-click":
         if (!hasRef && !hasCoords) {
-          throw new OmniError("invalid_argument", `"${kind}" requires "ref" (e.g. @e1 from snapshot) or window coordinates "x"/"y"`);
+          throw new AnyError("invalid_argument", `"${kind}" requires "ref" (e.g. @e1 from snapshot) or window coordinates "x"/"y"`);
         }
         break;
       case "type":
         if (req.text === undefined || req.text.length === 0) {
-          throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
+          throw new AnyError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
         }
         break;
       case "fill":
-        if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
-        if (!hasRef) throw new OmniError("invalid_argument", '"fill" requires "ref" (e.g. @e1 from snapshot)');
+        if (req.text === undefined) throw new AnyError("invalid_argument", '"fill" requires "text"');
+        if (!hasRef) throw new AnyError("invalid_argument", '"fill" requires "ref" (e.g. @e1 from snapshot)');
         break;
       case "press":
       case "key":
         keyName = (req.key ?? req.text ?? "").trim();
-        if (keyName === "") throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
+        if (keyName === "") throw new AnyError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
         break;
       case "scroll": {
         direction = req.direction ?? "down";
         if (!["up", "down", "left", "right"].includes(direction)) {
-          throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+          throw new AnyError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
         }
         const amount = req.amount ?? 300;
         if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-          throw new OmniError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
+          throw new AnyError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
         }
         pages = Math.max(1, Math.ceil(amount / 300));
         break;
@@ -1423,16 +1423,16 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
       case "open": {
         const appName = firstStr(req.text, target.kind === "app" ? target.id : undefined);
         if (appName === undefined) {
-          throw new OmniError("invalid_argument", 'open on desktop requires a desktop:app/<name> target or "text"');
+          throw new AnyError("invalid_argument", 'open on desktop requires a desktop:app/<name> target or "text"');
         }
         if (req.url !== undefined && req.url.trim() !== "") {
-          throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
+          throw new AnyError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
         }
         openAppName = appName;
         break;
       }
       default:
-        throw new OmniError("invalid_argument", `Unsupported desktop action kind "${String(kind)}"`, {
+        throw new AnyError("invalid_argument", `Unsupported desktop action kind "${String(kind)}"`, {
           hint: `Supported actions: ${EXTERNAL_CLI_ACTIONS.join(", ")}`
         });
     }
@@ -1468,7 +1468,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
         case "open":
           return this.launchAppArgs(openAppName, restore);
         default:
-          throw new OmniError("invalid_argument", `Unsupported desktop action kind "${String(kind)}"`);
+          throw new AnyError("invalid_argument", `Unsupported desktop action kind "${String(kind)}"`);
       }
     };
     const contextLabel = `${this.kind} ${kind} ${target.id}`;
@@ -1664,7 +1664,7 @@ function mapAgentDesktopErrorPayload(
   payload: Record<string, unknown>,
   platform: DesktopPlatform,
   context: string
-): OmniError {
+): AnyError {
   const rawCode = (firstStr(payload.code) ?? "").toUpperCase();
   const message = firstStr(payload.message, payload.detail) ?? `${context} failed`;
   const suggestion = firstStr(payload.suggestion, payload.hint);
@@ -1684,7 +1684,7 @@ function mapAgentDesktopErrorPayload(
           ? false
           : undefined;
 
-  const baseOptions = (defaults: OmniErrorOptions): OmniErrorOptions => ({
+  const baseOptions = (defaults: AnyErrorOptions): AnyErrorOptions => ({
     ...defaults,
     ...(retryable !== undefined ? { retryable } : {}),
     ...(sideEffect !== undefined ? { sideEffectDelivered: sideEffect } : {})
@@ -1693,7 +1693,7 @@ function mapAgentDesktopErrorPayload(
   switch (rawCode) {
     case "STALE_REF":
     case "SNAPSHOT_NOT_FOUND":
-      return new OmniError(
+      return new AnyError(
         "stale_ref",
         message,
         baseOptions({
@@ -1703,10 +1703,10 @@ function mapAgentDesktopErrorPayload(
         })
       );
     case "AMBIGUOUS_TARGET":
-      // Omni's 16-code taxonomy has no separate ambiguous_target code; an
+      // any-use's 16-code taxonomy has no separate ambiguous_target code; an
       // ambiguous selector is a caller argument problem that needs a more
       // specific target (window-id) or a fresh snapshot.
-      return new OmniError(
+      return new AnyError(
         "invalid_argument",
         message,
         baseOptions({
@@ -1724,7 +1724,7 @@ function mapAgentDesktopErrorPayload(
     case "POLICY_DENIED": {
       const policyText = `${message} ${suggestion ?? ""}`.toLowerCase();
       if (/headed|foreground|physical|focus/.test(policyText)) {
-        return new OmniError(
+        return new AnyError(
           "background_unavailable",
           message,
           baseOptions({
@@ -1734,7 +1734,7 @@ function mapAgentDesktopErrorPayload(
           })
         );
       }
-      return new OmniError(
+      return new AnyError(
         "permission_denied",
         message,
         baseOptions({
@@ -1745,7 +1745,7 @@ function mapAgentDesktopErrorPayload(
       );
     }
     case "TEXT_DROPPED":
-      return new OmniError("internal_error", message, {
+      return new AnyError("internal_error", message, {
         ...baseOptions({
           retryable: false,
           sideEffectDelivered: "maybe"
@@ -1758,7 +1758,7 @@ function mapAgentDesktopErrorPayload(
     case "APP_NOT_FOUND":
     case "WINDOW_NOT_FOUND":
     case "ELEMENT_NOT_FOUND":
-      return new OmniError(
+      return new AnyError(
         "not_found",
         message,
         baseOptions({
@@ -1768,7 +1768,7 @@ function mapAgentDesktopErrorPayload(
         })
       );
     case "TIMEOUT":
-      return new OmniError(
+      return new AnyError(
         "wait_timeout",
         message,
         baseOptions({
@@ -1778,7 +1778,7 @@ function mapAgentDesktopErrorPayload(
         })
       );
     case "INVALID_ARGS":
-      return new OmniError(
+      return new AnyError(
         "invalid_argument",
         message,
         baseOptions({
@@ -1789,7 +1789,7 @@ function mapAgentDesktopErrorPayload(
       );
     case "ACTION_NOT_SUPPORTED":
     case "PLATFORM_NOT_SUPPORTED":
-      return new OmniError(
+      return new AnyError(
         "unsupported_capability",
         message,
         baseOptions({
@@ -1799,7 +1799,7 @@ function mapAgentDesktopErrorPayload(
         })
       );
     case "APP_UNRESPONSIVE":
-      return new OmniError(
+      return new AnyError(
         "target_offline",
         message,
         baseOptions({
@@ -1812,7 +1812,7 @@ function mapAgentDesktopErrorPayload(
     case "TREE_TOO_LARGE":
     case "INTERNAL":
     default:
-      return new OmniError(
+      return new AnyError(
         "internal_error",
         message,
         baseOptions({
@@ -1828,7 +1828,7 @@ function parseAgentDesktopEnvelope(
   result: ExecCommandResult,
   platform: DesktopPlatform,
   context: string,
-  fallbackCode: OmniErrorCode = "internal_error"
+  fallbackCode: AnyErrorCode = "internal_error"
 ): { data: unknown; envelope: Record<string, unknown> } {
   const parsedStdout = parseJsonLoose(result.stdout);
   const parsed = isRec(parsedStdout)
@@ -1853,7 +1853,7 @@ function parseAgentDesktopEnvelope(
     );
   }
   if (envelope === undefined) {
-    throw new OmniError("internal_error", `${context}: agent-desktop returned no JSON envelope`, {
+    throw new AnyError("internal_error", `${context}: agent-desktop returned no JSON envelope`, {
       sideEffectDelivered: "maybe"
     });
   }
@@ -1934,14 +1934,14 @@ function agentDesktopRefFor(
   const key = context?.key ?? context?.node?.key;
   const candidate = key ?? req.ref;
   if (candidate === undefined || candidate.trim() === "") {
-    throw new OmniError(
+    throw new AnyError(
       "invalid_argument",
       `"${kind}" requires "ref" (e.g. @s8f3k2p9:e8 from snapshot)`
     );
   }
   const trimmed = candidate.trim();
   if (/^@e\d+$/.test(trimmed)) {
-    throw new OmniError(
+    throw new AnyError(
       "invalid_argument",
       `agent-desktop rejects bare ref "${trimmed}"; it requires a qualified ref from snapshot.`,
       {
@@ -1950,7 +1950,7 @@ function agentDesktopRefFor(
     );
   }
   if (!/^@[^:\s]+:e\d+$/i.test(trimmed)) {
-    throw new OmniError(
+    throw new AnyError(
       "invalid_argument",
       `Invalid agent-desktop ref "${trimmed}".`,
       { hint: "Qualified refs look like @s8f3k2p9:e8 and come from agent-desktop snapshot." }
@@ -2048,7 +2048,7 @@ export async function createAgentDesktopMcpCaller(
   transport.stderr?.on("data", (chunk: unknown) => {
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
-  const client = new Client({ name: "omni-use-driver-desktop", version: "0.1.0" });
+  const client = new Client({ name: "any-use-driver-desktop", version: "0.1.0" });
   if (options.onNotification !== undefined) {
     client.fallbackNotificationHandler = async (notification): Promise<void> => {
       try {
@@ -2094,7 +2094,7 @@ function agentDesktopMcpEnvelope(result: AgentDesktopMcpToolResult): Record<stri
 const THIN_CHROMIUM_TREE_PATTERN = /Chromium tree is still thin|--force-electron-a11y/i;
 
 function isThinChromiumTreeError(error: unknown): boolean {
-  if (error instanceof OmniError) {
+  if (error instanceof AnyError) {
     return THIN_CHROMIUM_TREE_PATTERN.test(`${error.message} ${error.hint ?? ""}`);
   }
   return error instanceof Error && THIN_CHROMIUM_TREE_PATTERN.test(error.message);
@@ -2159,7 +2159,13 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     this.injectedMcpCaller = options.mcpCaller !== undefined;
     this.mcpCaller = options.mcpCaller;
     this.mcpEnabled = options.enableMcp ?? (this.injectedMcpCaller || options.exec === undefined);
-    if (this.baseEnv.OMNI_USE_AGENT_DESKTOP_MCP === "0" || process.env.OMNI_USE_AGENT_DESKTOP_MCP === "0") {
+    const mcpEnv = readEnvWithFallback(
+      "ANY_USE_AGENT_DESKTOP_MCP",
+      "OMNI_USE_AGENT_DESKTOP_MCP",
+      this.baseEnv,
+      true
+    );
+    if (mcpEnv === "0") {
       this.mcpEnabled = false;
     }
   }
@@ -2347,7 +2353,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
           ? (data.windows as unknown[])
           : [];
     } catch (error) {
-      if (error instanceof OmniError && error.code === "permission_denied") throw error;
+      if (error instanceof AnyError && error.code === "permission_denied") throw error;
       return this.targetsFromApps();
     }
     if (windows.length === 0) return this.targetsFromApps();
@@ -2425,7 +2431,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
       app = this.windowAppMap.get(target.id);
     }
     if (app === undefined) {
-      throw new OmniError(
+      throw new AnyError(
         "not_found",
         `${this.kind} could not resolve the app for desktop:window/${target.id}`,
         {
@@ -2528,7 +2534,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
         }
         case "type": {
           if (req.text === undefined) {
-            throw new OmniError("invalid_argument", '"type" requires "text" (use "fill" to clear a field)');
+            throw new AnyError("invalid_argument", '"type" requires "text" (use "fill" to clear a field)');
           }
           const refId = ref("type");
           // Real agent-desktop `type <ref> --stdin` keeps text out of process
@@ -2539,7 +2545,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
           break;
         }
         case "fill": {
-          if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
+          if (req.text === undefined) throw new AnyError("invalid_argument", '"fill" requires "text"');
           const refId = ref("fill");
           args = ["set-value", refId, req.text];
           mcp = { tool: "desktop_set_value", args: { ref_id: refId, value: req.text } };
@@ -2564,11 +2570,11 @@ export class AgentDesktopCliBackend implements DesktopBackend {
         case "key": {
           const rawKey = (req.key ?? req.text ?? "").trim();
           if (rawKey === "") {
-            throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
+            throw new AnyError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`);
           }
           const combo = normalizeAgentDesktopCombo(rawKey);
           if (combo === "") {
-            throw new OmniError("invalid_argument", `${kind} requires a non-empty key combo`);
+            throw new AnyError("invalid_argument", `${kind} requires a non-empty key combo`);
           }
           const scope = target.kind === "app" ? ["--app", target.id] : ["--window-id", target.id];
           args = ["press", combo, ...scope];
@@ -2581,11 +2587,11 @@ export class AgentDesktopCliBackend implements DesktopBackend {
         case "scroll": {
           const direction = req.direction ?? "down";
           if (!["up", "down", "left", "right"].includes(direction)) {
-            throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+            throw new AnyError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
           }
           const amount = req.amount ?? 300;
           if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-            throw new OmniError(
+            throw new AnyError(
               "invalid_argument",
               `Scroll amount must be a positive number, got ${String(amount)}`
             );
@@ -2606,20 +2612,20 @@ export class AgentDesktopCliBackend implements DesktopBackend {
         case "open": {
           const appName = firstStr(req.text, target.kind === "app" ? target.id : undefined);
           if (appName === undefined) {
-            throw new OmniError(
+            throw new AnyError(
               "invalid_argument",
               'open on desktop requires a desktop:app/<name> target or "text"'
             );
           }
           if (req.url !== undefined && req.url.trim() !== "") {
-            throw new OmniError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
+            throw new AnyError("invalid_argument", 'open on desktop launches an app; "url" is not supported');
           }
           args = ["launch", appName];
           mcp = { tool: "desktop_launch", args: { app: appName } };
           break;
         }
         default:
-          throw new OmniError(
+          throw new AnyError(
             "invalid_argument",
             `Unsupported desktop action kind "${String(kind)}"`,
             { hint: `Supported actions: ${EXTERNAL_CLI_ACTIONS.join(", ")}` }
@@ -2686,7 +2692,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
         } catch (retryError) {
           const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
           if (
-            (retryError instanceof OmniError && retryError.code === "window_not_focused") ||
+            (retryError instanceof AnyError && retryError.code === "window_not_focused") ||
             isWindowNotFocusedText(retryMessage)
           ) {
             throw windowNotFocusedError(retryMessage);
@@ -2789,7 +2795,7 @@ export async function createOpenComputerUseMcpCaller(
   } = {
     command: options.command ?? "open-computer-use",
     args: options.args ?? ["mcp"],
-    // Pipe child stderr so upstream startup logs never bleed onto omni-use
+    // Pipe child stderr so upstream startup logs never bleed onto any-use
     // stdout/stderr; keep a small tail for startup failure diagnostics.
     stderr: "pipe"
   };
@@ -2805,7 +2811,7 @@ export async function createOpenComputerUseMcpCaller(
   transport.stderr?.on("data", (chunk: unknown) => {
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
-  const client = new Client({ name: "omni-use-driver-desktop", version: "0.1.0" });
+  const client = new Client({ name: "any-use-driver-desktop", version: "0.1.0" });
   if (options.onNotification !== undefined) {
     client.fallbackNotificationHandler = async (notification): Promise<void> => {
       try {
@@ -3356,7 +3362,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
 
   private async ensureAvailable(): Promise<void> {
     if (!(await this.available())) {
-      throw new OmniError(
+      throw new AnyError(
         "unsupported_capability",
         "Official open-computer-use MCP server is not available.",
         {
@@ -3405,7 +3411,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       return result;
     } catch (error) {
       const owned = this.ownedCaller !== undefined && caller === this.ownedCaller;
-      if (!owned || error instanceof OmniError) throw this.mapError(error);
+      if (!owned || error instanceof AnyError) throw this.mapError(error);
       // The stdio child exited; lazily rebuild the persistent client once.
       await this.dropOwnedCaller();
       const rebuilt = await this.ensureCaller();
@@ -3421,8 +3427,8 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
     }
   }
 
-  private mapError(input: unknown): OmniError {
-    if (input instanceof OmniError) return input;
+  private mapError(input: unknown): AnyError {
+    if (input instanceof AnyError) return input;
     let message = "open-computer-use error";
     if (typeof input === "string") {
       message = input;
@@ -3437,16 +3443,16 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       return windowNotFocusedError(message);
     }
     if (/background_unavailable|background unavailable|requires foreground|needs foreground|foreground required|restore-window required|requires --headed|requires headed/.test(lower)) {
-      return new OmniError("background_unavailable", message, {
+      return new AnyError("background_unavailable", message, {
         retryable: true,
         sideEffectDelivered: "no",
         hint: FOREGROUND_APPROVAL_HINT
       });
     }
     if (/challenge_detected|just a moment|checking your browser|captcha|verify (?:that )?you are (?:a )?human/.test(lower)) {
-      return new OmniError("challenge_detected", message, {
+      return new AnyError("challenge_detected", message, {
         sideEffectDelivered: "no",
-        hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks."
+        hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks."
       });
     }
     if (/permission|not authori[sz]ed|assistive|tcc|denied|not granted|screen recording/.test(lower)) {
@@ -3455,30 +3461,30 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       ]);
     }
     if (/no app state|unknown element_index|invalidated|prior element indexes|stale/.test(lower)) {
-      return new OmniError("stale_ref", message, {
+      return new AnyError("stale_ref", message, {
         retryable: true,
         sideEffectDelivered: "no",
         hint: "Call get_app_state again and use freshly returned element indexes."
       });
     }
     if (/timed?\s*out|timeout/.test(lower)) {
-      return new OmniError("wait_timeout", message, {
+      return new AnyError("wait_timeout", message, {
         retryable: true,
         sideEffectDelivered: "no",
         hint: "Call get_app_state to inspect the current UI state, or retry with a longer timeout."
       });
     }
     if (/unsupported|not supported/.test(lower)) {
-      return new OmniError("unsupported_capability", message, { sideEffectDelivered: "no" });
+      return new AnyError("unsupported_capability", message, { sideEffectDelivered: "no" });
     }
     if (/not found|no such app|does not exist|not running|missing required argument|invalid/.test(lower)) {
-      return new OmniError(
+      return new AnyError(
         /not found|no such app|does not exist|not running/.test(lower) ? "not_found" : "invalid_argument",
         message,
         { sideEffectDelivered: "no" }
       );
     }
-    return new OmniError("internal_error", message, { sideEffectDelivered: "maybe" });
+    return new AnyError("internal_error", message, { sideEffectDelivered: "maybe" });
   }
 
   async permissions(): Promise<DesktopPermissions> {
@@ -3540,7 +3546,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       app = this.windowAppMap.get(target.id);
     }
     if (app === undefined) {
-      throw new OmniError(
+      throw new AnyError(
         "not_found",
         `open-computer-use could not resolve the app for desktop:window/${target.id}`,
         {
@@ -3594,9 +3600,9 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
     );
     const text = ocuResultText(result);
     if (/challenge_detected|verify (?:that )?you are (?:a )?human|captcha/i.test(text)) {
-      throw new OmniError("challenge_detected", text, {
+      throw new AnyError("challenge_detected", text, {
         sideEffectDelivered: "no",
-        hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks."
+        hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks."
       });
     }
     const parsed = parseOcuSnapshotText(text);
@@ -3657,7 +3663,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       switch (kind) {
         case "click":
           if (!hasRef && center === undefined) {
-            throw new OmniError(
+            throw new AnyError(
               "invalid_argument",
               '"click" requires "ref" (e.g. @e1 from snapshot)',
               { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
@@ -3666,7 +3672,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
           return true;
         case "right-click":
           if (!hasRef) {
-            throw new OmniError(
+            throw new AnyError(
               "invalid_argument",
               '"right-click" requires "ref" (e.g. @e1 from snapshot)',
               { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
@@ -3674,12 +3680,12 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
           }
           return true;
         case "type":
-          if (req.text === undefined) throw new OmniError("invalid_argument", '"type" requires "text"');
+          if (req.text === undefined) throw new AnyError("invalid_argument", '"type" requires "text"');
           return true;
         case "fill":
-          if (req.text === undefined) throw new OmniError("invalid_argument", '"fill" requires "text"');
+          if (req.text === undefined) throw new AnyError("invalid_argument", '"fill" requires "text"');
           if (!hasRef) {
-            throw new OmniError(
+            throw new AnyError(
               "invalid_argument",
               '"fill" requires "ref" (e.g. @e1 from snapshot)',
               { hint: "Run snapshot (get_app_state) first and pass one of its @eN refs." }
@@ -3689,17 +3695,17 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
         case "press":
         case "key":
           if ((req.key ?? req.text ?? "").trim() === "") {
-            throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Return, Tab, Escape)`);
+            throw new AnyError("invalid_argument", `${kind} requires "key" (e.g. Return, Tab, Escape)`);
           }
           return true;
         case "scroll": {
           const direction = req.direction ?? "down";
           if (!["up", "down", "left", "right"].includes(direction)) {
-            throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
+            throw new AnyError("invalid_argument", `Invalid scroll direction "${String(direction)}"`);
           }
           const amount = req.amount ?? 300;
           if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-            throw new OmniError(
+            throw new AnyError(
               "invalid_argument",
               `Scroll amount must be a positive number, got ${String(amount)}`
             );
@@ -3710,7 +3716,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
         case "open":
           return true;
         default:
-          throw new OmniError(
+          throw new AnyError(
             "unsupported_capability",
             `Action kind "${String(kind)}" is not mapped to open-computer-use.`,
             {
@@ -3775,7 +3781,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
         break;
       }
       case "focus":
-        throw new OmniError(
+        throw new AnyError(
           "unsupported_capability",
           "open-computer-use has no element focus tool.",
           {
@@ -3785,7 +3791,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
           }
         );
       case "open":
-        throw new OmniError(
+        throw new AnyError(
           "unsupported_capability",
           "open-computer-use does not expose a launch/open tool over MCP.",
           {
@@ -3795,7 +3801,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
           }
         );
       default:
-        throw new OmniError(
+        throw new AnyError(
           "unsupported_capability",
           `Action kind "${String(kind)}" is not mapped to open-computer-use.`,
           {
@@ -3810,9 +3816,9 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       const result = await this.rawTool(tool, args);
       const text = ocuResultText(result);
       if (/challenge_detected|verify (?:that )?you are (?:a )?human|captcha/i.test(text)) {
-        throw new OmniError("challenge_detected", text, {
+        throw new AnyError("challenge_detected", text, {
           sideEffectDelivered: "no",
-          hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks."
+          hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks."
         });
       }
       const json = ocuResultJson(result);
@@ -3862,7 +3868,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
     );
     const image = ocuResultImage(result);
     if (image === undefined) {
-      throw new OmniError("internal_error", "open-computer-use get_app_state returned no screenshot data.");
+      throw new AnyError("internal_error", "open-computer-use get_app_state returned no screenshot data.");
     }
     let base64 = image.data.trim();
     const comma = base64.startsWith("data:") ? base64.indexOf(",") : -1;
@@ -3914,12 +3920,13 @@ export interface ResolvedAgentDesktopBin {
   prefixArgs: string[];
   bundled: boolean;
 }
-const AGENT_DESKTOP_BIN_ENV = "OMNI_USE_AGENT_DESKTOP_BIN";
+const AGENT_DESKTOP_BIN_ENV = "ANY_USE_AGENT_DESKTOP_BIN";
+const LEGACY_AGENT_DESKTOP_BIN_ENV = "OMNI_USE_AGENT_DESKTOP_BIN";
 /** Resolve the bundled `agent-desktop` entrypoint (or explicit env override). */
 export function resolveAgentDesktopBin(
   options: Pick<DesktopBackendDetectOptions, "env" | "exec"> = {}
 ): ResolvedAgentDesktopBin | undefined {
-  const raw = options.env?.[AGENT_DESKTOP_BIN_ENV] ?? process.env[AGENT_DESKTOP_BIN_ENV];
+  const raw = readEnvWithFallback(AGENT_DESKTOP_BIN_ENV, LEGACY_AGENT_DESKTOP_BIN_ENV, options.env, true);
   if (typeof raw === "string" && raw.trim() !== "") {
     const bin = raw.trim();
     if (/\.(?:[cm]?js)$/i.test(bin)) {

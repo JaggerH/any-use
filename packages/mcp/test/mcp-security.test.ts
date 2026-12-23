@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createMockRouter, type ActSecurityPolicy } from "@omni-use/core";
-import { createOmniMcpServer, type OmniMcpToolResult } from "@omni-use/mcp";
+import { createMockRouter, type ActSecurityPolicy } from "@any-use/core";
+import { createAnyMcpServer, type AnyMcpToolResult } from "@any-use/mcp";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -13,13 +13,13 @@ afterEach(async () => {
 });
 
 async function connect(security?: ActSecurityPolicy): Promise<Client> {
-  const server = createOmniMcpServer(
+  const server = createAnyMcpServer(
     createMockRouter({ asyncDelayMs: 1 }),
     security !== undefined ? { security } : {}
   );
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
-  const client = new Client({ name: "omni-use-mcp-security-test", version: "0.1.0" });
+  const client = new Client({ name: "any-use-mcp-security-test", version: "0.1.0" });
   await client.connect(clientTransport);
   closers.push(async () => {
     await client.close();
@@ -35,7 +35,7 @@ interface ToolEnvelope {
 }
 
 function parseResult(result: unknown): { envelope: ToolEnvelope; isError: boolean } {
-  const typed = result as OmniMcpToolResult;
+  const typed = result as AnyMcpToolResult;
   return {
     envelope: JSON.parse(typed.content[0]?.text ?? "{}") as ToolEnvelope,
     isError: typed.isError === true
@@ -43,13 +43,13 @@ function parseResult(result: unknown): { envelope: ToolEnvelope; isError: boolea
 }
 
 describe("MCP default-safe eval/upload security", () => {
-  it("denies eval and upload when createOmniMcpServer has no security option", async () => {
+  it("denies eval and upload when createAnyMcpServer has no security option", async () => {
     const client = await connect();
     const target = "browser:chrome:1";
 
     const evalResult = parseResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target, kind: "eval", expression: "document.title" }
       })
     );
@@ -59,12 +59,12 @@ describe("MCP default-safe eval/upload security", () => {
       code: "permission_denied",
       message: "In-page JS evaluation (eval) is disabled by default.",
       sideEffectDelivered: "no",
-      hint: "Start relay/mcp with --allow-eval or set OMNI_USE_ALLOW_EVAL=1."
+      hint: "Start relay/mcp with --allow-eval or set ANY_USE_ALLOW_EVAL=1."
     });
 
     const uploadResult = parseResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: {
           target,
           kind: "upload",
@@ -79,7 +79,7 @@ describe("MCP default-safe eval/upload security", () => {
       code: "permission_denied",
       message: "File upload requires an explicit allowed directory.",
       sideEffectDelivered: "no",
-      hint: "Pass --upload-dir <dir> or set OMNI_USE_UPLOAD_DIRS."
+      hint: "Pass --upload-dir <dir> or set ANY_USE_UPLOAD_DIRS."
     });
   });
 
@@ -114,7 +114,7 @@ describe("MCP default-safe eval/upload security", () => {
 
     const evalResult = parseResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target, kind: "eval", expression: "document.title" }
       })
     );
@@ -127,7 +127,7 @@ describe("MCP default-safe eval/upload security", () => {
 
     const uploadResult = parseResult(
       await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target, kind: "upload", selector: "#file-input", paths: [insideFile] }
       })
     );
@@ -144,7 +144,7 @@ describe("MCP default-safe eval/upload security", () => {
     for (const badPath of badPaths) {
       const denied = parseResult(
         await client.callTool({
-          name: "omni_act",
+          name: "any_act",
           arguments: { target, kind: "upload", selector: "#file-input", paths: [badPath] }
         })
       );

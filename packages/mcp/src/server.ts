@@ -10,23 +10,28 @@ import {
   resolveServerActSecurity,
   toErrorEnvelope,
   type ActSecurityPolicy,
-  type OmniEnvelope,
-  type OmniRouter
-} from "@omni-use/core";
+  type AnyEnvelope,
+  type AnyRouter
+} from "@any-use/core";
 
-/** The strictly limited set of six MCP tools exposed by omni-use. */
-export const OMNI_MCP_TOOL_NAMES = [
-  "omni_targets",
-  "omni_snapshot",
-  "omni_act",
-  "omni_wait",
-  "omni_screenshot",
-  "omni_session"
+/** The strictly limited set of six MCP tools exposed by any-use. */
+export const ANY_MCP_TOOL_NAMES = [
+  "any_targets",
+  "any_snapshot",
+  "any_act",
+  "any_wait",
+  "any_screenshot",
+  "any_session"
 ] as const;
 
-export type OmniMcpToolName = (typeof OMNI_MCP_TOOL_NAMES)[number];
+/** @deprecated Use `ANY_MCP_TOOL_NAMES`. */
+export const OMNI_MCP_TOOL_NAMES = ANY_MCP_TOOL_NAMES;
 
-export const MCP_SERVER_NAME = "omni-use";
+export type AnyMcpToolName = (typeof ANY_MCP_TOOL_NAMES)[number];
+/** @deprecated Use `AnyMcpToolName`. */
+export type OmniMcpToolName = AnyMcpToolName;
+
+export const MCP_SERVER_NAME = "any-use";
 export const MCP_SERVER_VERSION = "0.1.0";
 export const DEFAULT_HTTP_HOST = "127.0.0.1";
 export const DEFAULT_HTTP_PORT = 8765;
@@ -34,27 +39,36 @@ export const DEFAULT_HTTP_PATH = "/mcp";
 export const HTTP_KEEP_ALIVE_TIMEOUT_MS = 120_000;
 export const HTTP_HEADERS_TIMEOUT_MS = 125_000;
 
-export interface CreateOmniMcpServerOptions {
+export interface CreateAnyMcpServerOptions {
   name?: string;
   version?: string;
   /** Default-safe policy for `eval`/`upload`; omitted means deny both. */
   security?: ActSecurityPolicy;
 }
 
-export interface OmniMcpTextContent {
+/** @deprecated Use `CreateAnyMcpServerOptions`. */
+export type CreateOmniMcpServerOptions = CreateAnyMcpServerOptions;
+
+export interface AnyMcpTextContent {
   type: "text";
   text: string;
 }
 
-export interface OmniMcpToolResult {
+/** @deprecated Use `AnyMcpTextContent`. */
+export type OmniMcpTextContent = AnyMcpTextContent;
+
+export interface AnyMcpToolResult {
   [key: string]: unknown;
-  content: OmniMcpTextContent[];
+  content: AnyMcpTextContent[];
   isError?: boolean;
 }
 
-/** Serialize an OmniEnvelope as MCP tool content (and flag failures with isError). */
-export function envelopeToToolResult(envelope: OmniEnvelope<unknown>): OmniMcpToolResult {
-  const result: OmniMcpToolResult = {
+/** @deprecated Use `AnyMcpToolResult`. */
+export type OmniMcpToolResult = AnyMcpToolResult;
+
+/** Serialize an AnyEnvelope as MCP tool content (and flag failures with isError). */
+export function envelopeToToolResult(envelope: AnyEnvelope<unknown>): AnyMcpToolResult {
+  const result: AnyMcpToolResult = {
     content: [{ type: "text", text: JSON.stringify(envelope) }]
   };
   if (!envelope.ok) result.isError = true;
@@ -62,10 +76,10 @@ export function envelopeToToolResult(envelope: OmniEnvelope<unknown>): OmniMcpTo
 }
 
 /**
- * Create the omni-use MCP server with exactly six tools:
- * omni_targets, omni_snapshot, omni_act, omni_wait, omni_screenshot, omni_session.
+ * Create the any-use MCP server with exactly six tools:
+ * any_targets, any_snapshot, any_act, any_wait, any_screenshot, any_session.
  */
-export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpServerOptions = {}): McpServer {
+export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServerOptions = {}): McpServer {
   const server = new McpServer({
     name: options.name ?? MCP_SERVER_NAME,
     version: options.version ?? MCP_SERVER_VERSION
@@ -73,7 +87,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
   const actSecurity = resolveServerActSecurity(options.security);
 
   server.registerTool(
-    "omni_targets",
+    "any_targets",
     {
       title: "List controllable targets",
       description:
@@ -101,7 +115,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
   );
 
   server.registerTool(
-    "omni_snapshot",
+    "any_snapshot",
     {
       title: "Snapshot an accessibility tree",
       description:
@@ -134,17 +148,17 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
   );
 
   server.registerTool(
-    "omni_act",
+    "any_act",
     {
       title: "Act on a target",
       description:
         "Perform one atomic action on a target using refs from the latest snapshot: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval or upload. Returns a structured envelope with sideEffectDelivered so failures are never ambiguous.",
       inputSchema: {
-        target: z.string().describe("Target URI from omni_targets"),
+        target: z.string().describe("Target URI from any_targets"),
         kind: z
           .string()
           .describe("Action kind: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload"),
-        ref: z.string().optional().describe("@eN ref from the latest omni_snapshot"),
+        ref: z.string().optional().describe("@eN ref from the latest any_snapshot"),
         text: z.string().optional().describe("Text to type/fill"),
         url: z.string().optional().describe("URL for navigate/goto/open"),
         key: z.string().optional().describe("Key name for press (Enter, Tab, Escape, ...)"),
@@ -187,7 +201,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
   );
 
   server.registerTool(
-    "omni_wait",
+    "any_wait",
     {
       title: "Wait for a condition",
       description:
@@ -214,7 +228,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
   );
 
   server.registerTool(
-    "omni_screenshot",
+    "any_screenshot",
     {
       title: "Screenshot a target",
       description: "Capture a screenshot of a target and return base64 image data with MIME type and dimensions.",
@@ -236,7 +250,7 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
   );
 
   server.registerTool(
-    "omni_session",
+    "any_session",
     {
       title: "Manage target session leases",
       description:
@@ -266,22 +280,28 @@ export function createOmniMcpServer(router: OmniRouter, options: CreateOmniMcpSe
   return server;
 }
 
+/** @deprecated Use `createAnyMcpServer`. */
+export const createOmniMcpServer = createAnyMcpServer;
+
 /** Serve the 6-tool MCP server over stdio (default transport for CLI/agents). */
 export async function startStdioServer(
-  router: OmniRouter,
-  options: CreateOmniMcpServerOptions = {}
+  router: AnyRouter,
+  options: CreateAnyMcpServerOptions = {}
 ): Promise<McpServer> {
-  const server = createOmniMcpServer(router, options);
+  const server = createAnyMcpServer(router, options);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   return server;
 }
 
-export interface OmniHttpHandlerOptions {
+export interface AnyHttpHandlerOptions {
   path?: string;
   /** Default-safe policy for `eval`/`upload`; omitted means deny both. */
   security?: ActSecurityPolicy;
 }
+
+/** @deprecated Use `AnyHttpHandlerOptions`. */
+export type OmniHttpHandlerOptions = AnyHttpHandlerOptions;
 
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -313,9 +333,9 @@ function sendJson(res: ServerResponse, status: number, payload: unknown, headers
  * Create a Streamable HTTP request handler for the MCP server. Each initialized
  * MCP session gets its own McpServer + StreamableHTTPServerTransport.
  */
-export function createOmniHttpRequestHandler(
-  router: OmniRouter,
-  options: OmniHttpHandlerOptions = {}
+export function createAnyHttpRequestHandler(
+  router: AnyRouter,
+  options: AnyHttpHandlerOptions = {}
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const expectedPath = options.path ?? DEFAULT_HTTP_PATH;
   const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: McpServer }>();
@@ -383,7 +403,7 @@ export function createOmniHttpRequestHandler(
       return;
     }
 
-    const server = createOmniMcpServer(router, options.security !== undefined ? { security: options.security } : {});
+    const server = createAnyMcpServer(router, options.security !== undefined ? { security: options.security } : {});
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableJsonResponse: true,
@@ -413,7 +433,10 @@ export function createOmniHttpRequestHandler(
   };
 }
 
-export interface HttpServerOptions extends OmniHttpHandlerOptions {
+/** @deprecated Use `createAnyHttpRequestHandler`. */
+export const createOmniHttpRequestHandler = createAnyHttpRequestHandler;
+
+export interface HttpServerOptions extends AnyHttpHandlerOptions {
   host?: string;
   port?: number;
 }
@@ -431,8 +454,8 @@ export interface RunningHttpServer {
  * keepAliveTimeout (120s) and headersTimeout (125s) are set explicitly to avoid
  * 5s idle-connection EOFs from Go net/http clients (e.g. `orca bot tools add`).
  */
-export function createOmniHttpServer(router: OmniRouter, options: HttpServerOptions = {}): http.Server {
-  const handler = createOmniHttpRequestHandler(router, options);
+export function createAnyHttpServer(router: AnyRouter, options: HttpServerOptions = {}): http.Server {
+  const handler = createAnyHttpRequestHandler(router, options);
   const server = http.createServer((req, res) => {
     void handler(req, res).catch((error: unknown) => {
       sendJson(res, 500, {
@@ -447,11 +470,14 @@ export function createOmniHttpServer(router: OmniRouter, options: HttpServerOpti
   return server;
 }
 
+/** @deprecated Use `createAnyHttpServer`. */
+export const createOmniHttpServer = createAnyHttpServer;
+
 /** Start the MCP Streamable HTTP server and resolve with its bound address. */
-export async function startHttpServer(router: OmniRouter, options: HttpServerOptions = {}): Promise<RunningHttpServer> {
+export async function startHttpServer(router: AnyRouter, options: HttpServerOptions = {}): Promise<RunningHttpServer> {
   const host = options.host ?? DEFAULT_HTTP_HOST;
   const port = options.port ?? DEFAULT_HTTP_PORT;
-  const server = createOmniHttpServer(router, options);
+  const server = createAnyHttpServer(router, options);
   await new Promise<void>((resolve, reject) => {
     const onError = (error: Error) => {
       server.off("listening", onListening);

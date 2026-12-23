@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createMockRouter, type OmniEnvelope } from "@omni-use/core";
+import { createMockRouter, type AnyEnvelope } from "@any-use/core";
 import {
   RemoteRelayClient,
   startRelayServer,
@@ -7,7 +7,7 @@ import {
 } from "../src/index.js";
 
 const TOKEN = "keep-alive-test-token";
-const EMPTY_ENV: NodeJS.ProcessEnv = { OMNI_USE_RELAY_TOKEN: "" };
+const EMPTY_ENV: NodeJS.ProcessEnv = { ANY_USE_RELAY_TOKEN: "" };
 const closers: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -123,12 +123,12 @@ describe("relay persistent WebSocket duplex channel /v1/ws", () => {
     expect(health.status).toBe(200);
     expect(health.payload).toMatchObject({ ok: true });
     const targets = await channel.request("/v1/targets", { surface: "desktop" });
-    expect((targets.payload as OmniEnvelope<unknown>).ok).toBe(true);
+    expect((targets.payload as AnyEnvelope<unknown>).ok).toBe(true);
     const snap = await channel.request("/v1/snapshot", {
       target: "desktop:app/Notes",
       fullTree: true
     });
-    expect((snap.payload as OmniEnvelope<unknown>).ok).toBe(true);
+    expect((snap.payload as AnyEnvelope<unknown>).ok).toBe(true);
     expect(channel.isOpen).toBe(true);
     expect(running.server.relayWebSocket?.connectionCount()).toBe(1);
 
@@ -183,7 +183,7 @@ describe("relay persistent WebSocket duplex channel /v1/ws", () => {
     expect(channel.isOpen).toBe(true);
     const after = await channel.request("/health", {});
     expect(after.status).toBe(200);
-    expect((after.payload as OmniEnvelope<unknown>).ok).toBe(true);
+    expect((after.payload as AnyEnvelope<unknown>).ok).toBe(true);
     expect(channel.connections).toBeGreaterThanOrEqual(2);
     channel.close();
   });

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import {
   buildSnapshot,
-  OmniError,
+  AnyError,
   type ActRequest,
   type ActResult,
   type A11yNode,
@@ -13,7 +13,7 @@ import {
   type SnapshotRequestOptions,
   type WaitRequest,
   type WaitResult
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   assertNoChallenge,
   findField,
@@ -259,7 +259,7 @@ export class AgentBrowserUpstream {
       }
     }
     if (tabId === undefined) {
-      throw new OmniError("internal_error", "agent-browser tab new returned no tab id.");
+      throw new AnyError("internal_error", "agent-browser tab new returned no tab id.");
     }
     this.explicitPageMeta(env);
     // `tab new` may activate the new tab; force the next command to re-sync.
@@ -275,7 +275,7 @@ export class AgentBrowserUpstream {
   private async closeTab(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
     const rawTabId = target.tabId;
     if (rawTabId === undefined || rawTabId.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:t2', {
+      throw new AnyError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:t2', {
         hint: "Pass the tab id returned by tab-open or listed by targets."
       });
     }
@@ -294,7 +294,7 @@ export class AgentBrowserUpstream {
   private async evalScript(target: BrowserTarget, req: ActRequest): Promise<ActResult> {
     const expression = req.expression ?? req.text;
     if (typeof expression !== "string" || expression.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+      throw new AnyError("invalid_argument", 'act "eval" requires "expression"', {
         hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
       });
     }
@@ -327,20 +327,20 @@ export class AgentBrowserUpstream {
     state?: { previousText?: string }
   ): Promise<BrowserActResult> {
     if (!Array.isArray(req.paths) || req.paths.length === 0) {
-      throw new OmniError("invalid_argument", 'act "upload" requires non-empty "paths"', {
+      throw new AnyError("invalid_argument", 'act "upload" requires non-empty "paths"', {
         hint: "Pass one or more file paths (CLI: repeatable --file <path>)."
       });
     }
     const paths: string[] = [];
     for (const item of req.paths) {
       if (typeof item !== "string" || item.trim() === "") {
-        throw new OmniError("invalid_argument", 'act "upload" requires non-empty string "paths"');
+        throw new AnyError("invalid_argument", 'act "upload" requires non-empty string "paths"');
       }
       paths.push(item);
     }
     const uploadTarget = upstreamRef ?? req.selector;
     if (uploadTarget === undefined || uploadTarget.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "upload" requires --ref or --selector', {
+      throw new AnyError("invalid_argument", 'act "upload" requires --ref or --selector', {
         hint: "Pass the @eN ref of a file input or a CSS selector."
       });
     }
@@ -368,7 +368,7 @@ export class AgentBrowserUpstream {
     const ref = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
     const requireRef = (): string => {
       if (ref === undefined) {
-        throw new OmniError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot.`, {
+        throw new AnyError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot.`, {
           hint: "Run snapshot first and pass one of its @eN refs."
         });
       }
@@ -391,7 +391,7 @@ export class AgentBrowserUpstream {
       case "press":
       case "key": {
         const key = req.key ?? req.text;
-        if (key === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --key.`);
+        if (key === undefined) throw new AnyError("invalid_argument", `act "${req.kind}" requires --key.`);
         args = ["press", key];
         break;
       }
@@ -402,7 +402,7 @@ export class AgentBrowserUpstream {
       case "goto":
       case "open": {
         const url = req.url ?? req.text;
-        if (url === undefined) throw new OmniError("invalid_argument", `act "${req.kind}" requires --url.`);
+        if (url === undefined) throw new AnyError("invalid_argument", `act "${req.kind}" requires --url.`);
         args = ["open", url];
         break;
       }
@@ -421,7 +421,7 @@ export class AgentBrowserUpstream {
       case "upload":
         return this.uploadFiles(target, req, upstreamRef, state);
       default:
-        throw new OmniError("unsupported_capability", `Action kind "${req.kind}" is not mapped to agent-browser.`, {
+        throw new AnyError("unsupported_capability", `Action kind "${req.kind}" is not mapped to agent-browser.`, {
           hint: "Use click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval or upload."
         });
     }
@@ -443,7 +443,7 @@ export class AgentBrowserUpstream {
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
     const conditions = waitConditions(req);
-    if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+    if (conditions.length === 0) throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled");
     if (req.text !== undefined && req.gone === undefined && req.enabled === undefined) {
       const start = clock.now();
       const args = ["wait", "--text", req.text];
@@ -458,7 +458,7 @@ export class AgentBrowserUpstream {
   async screenshot(target: BrowserTarget, req: ScreenshotRequest): Promise<ScreenshotResult> {
     const format = normalizeFormat(req.format);
     if (format === "webp") {
-      throw new OmniError("unsupported_capability", "agent-browser screenshot supports png and jpeg only.", {
+      throw new AnyError("unsupported_capability", "agent-browser screenshot supports png and jpeg only.", {
         hint: "Pass --format png or --format jpeg."
       });
     }
@@ -474,7 +474,7 @@ export class AgentBrowserUpstream {
       const path = str(findField(payload, ["path", "file"]));
       if (path !== undefined) base64 = readFileSync(path).toString("base64");
     }
-    if (base64 === undefined) throw new OmniError("internal_error", "agent-browser screenshot returned no image data.");
+    if (base64 === undefined) throw new AnyError("internal_error", "agent-browser screenshot returned no image data.");
     base64 = stripDataUrl(base64);
     const detected = imageDimensions(base64);
     return {

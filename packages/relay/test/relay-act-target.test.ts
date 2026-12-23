@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createMockRouter } from "@omni-use/core";
+import { createMockRouter } from "@any-use/core";
 import {
   RemoteDriverProxy,
   RemoteRelayClient,

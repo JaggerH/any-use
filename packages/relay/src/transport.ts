@@ -1,6 +1,6 @@
 import http from "node:http";
 import https from "node:https";
-import { OmniError } from "@omni-use/core";
+import { AnyError } from "@any-use/core";
 
 export interface KeepAlivePoolOptions {
   keepAliveMsecs?: number;
@@ -302,7 +302,7 @@ export class RelayWebSocketChannel {
     for (const [id, pending] of this.pending) {
       if (pending.timer !== undefined) clearTimeout(pending.timer);
       pending.reject(
-        new OmniError("target_offline", "Relay WebSocket channel closed before the response arrived.", {
+        new AnyError("target_offline", "Relay WebSocket channel closed before the response arrived.", {
           retryable: true,
           sideEffectDelivered: pending.sideEffectDelivered,
           hint: "Check the relay connection and retry."
@@ -365,7 +365,7 @@ export class RelayWebSocketChannel {
         typeof message.error === "object" && message.error !== null && typeof (message.error as Record<string, unknown>).message === "string"
           ? (message.error as { message: string }).message
           : "Relay WebSocket request failed.";
-      pending.reject(new OmniError("internal_error", messageText));
+      pending.reject(new AnyError("internal_error", messageText));
       return;
     }
     pending.resolve({ status, ok: status >= 200 && status < 300, payload: message.payload });
@@ -379,7 +379,7 @@ export class RelayWebSocketChannel {
     try {
       await this.connect();
     } catch (error) {
-      throw new OmniError("target_offline", `Relay WebSocket is unreachable at ${this.opts.url}: ${error instanceof Error ? error.message : String(error)}`, {
+      throw new AnyError("target_offline", `Relay WebSocket is unreachable at ${this.opts.url}: ${error instanceof Error ? error.message : String(error)}`, {
         retryable: true,
         sideEffectDelivered: "no",
         hint: "Check that the relay server is running and reachable, then retry.",
@@ -388,7 +388,7 @@ export class RelayWebSocketChannel {
     }
     const ws = this.ws;
     if (ws === null || ws.readyState !== 1) {
-      throw new OmniError("target_offline", `Relay WebSocket at ${this.opts.url} is not open.`, {
+      throw new AnyError("target_offline", `Relay WebSocket at ${this.opts.url} is not open.`, {
         retryable: true,
         sideEffectDelivered: "no"
       });
@@ -417,7 +417,7 @@ export class RelayWebSocketChannel {
       const onAbort = (): void => {
         if (this.pending.delete(id)) {
           settleReject(
-            new OmniError("target_offline", "Relay WebSocket request aborted.", {
+            new AnyError("target_offline", "Relay WebSocket request aborted.", {
               retryable: true,
               sideEffectDelivered
             })
@@ -428,7 +428,7 @@ export class RelayWebSocketChannel {
         timer = setTimeout(() => {
           if (this.pending.delete(id)) {
             settleReject(
-              new OmniError("target_offline", `Relay WebSocket request timed out after ${timeoutMs}ms.`, {
+              new AnyError("target_offline", `Relay WebSocket request timed out after ${timeoutMs}ms.`, {
                 retryable: true,
                 sideEffectDelivered
               })
@@ -450,7 +450,7 @@ export class RelayWebSocketChannel {
       } catch (error) {
         this.pending.delete(id);
         settleReject(
-          new OmniError("target_offline", `Relay WebSocket send failed: ${error instanceof Error ? error.message : String(error)}`, {
+          new AnyError("target_offline", `Relay WebSocket send failed: ${error instanceof Error ? error.message : String(error)}`, {
             retryable: true,
             sideEffectDelivered
           })

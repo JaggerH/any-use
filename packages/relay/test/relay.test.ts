@@ -1,24 +1,24 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  OmniError,
+  AnyError,
   createMockRouter,
-  type OmniEnvelope,
-  type OmniSuccessEnvelope,
+  type AnyEnvelope,
+  type AnySuccessEnvelope,
   type SnapshotView
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   RELAY_HEADERS_TIMEOUT_MS,
   RELAY_KEEP_ALIVE_TIMEOUT_MS,
   RemoteDriverProxy,
   RemoteRelayClient,
   createRelayServer,
-  envelopeToOmniError,
+  envelopeToAnyError,
   startRelayServer,
   type RunningRelayServer,
 } from "../src/index.js";
 
 const TOKEN = "relay-super-secret-token";
-const EMPTY_ENV: NodeJS.ProcessEnv = { OMNI_USE_RELAY_TOKEN: "" };
+const EMPTY_ENV: NodeJS.ProcessEnv = { ANY_USE_RELAY_TOKEN: "" };
 
 const closers: Array<() => Promise<void>> = [];
 
@@ -42,7 +42,7 @@ async function startLocal(
   return running;
 }
 
-function expectOk<T>(envelope: OmniEnvelope<T>): OmniSuccessEnvelope<T> {
+function expectOk<T>(envelope: AnyEnvelope<T>): AnySuccessEnvelope<T> {
   if (!envelope.ok) {
     throw new Error(`expected ok envelope, got ${envelope.error.code}: ${envelope.error.message}`);
   }
@@ -57,25 +57,25 @@ function refFor(snapshot: SnapshotView | undefined, name: string): string {
   throw new Error(`no ref for "${name}" in ${JSON.stringify(snapshot.refs)}`);
 }
 
-async function expectRejectsOmni(promise: Promise<unknown>, code: string): Promise<OmniError> {
+async function expectRejectsOmni(promise: Promise<unknown>, code: string): Promise<AnyError> {
   try {
     await promise;
   } catch (error) {
-    expect(error).toBeInstanceOf(OmniError);
-    expect((error as OmniError).code).toBe(code);
-    return error as OmniError;
+    expect(error).toBeInstanceOf(AnyError);
+    expect((error as AnyError).code).toBe(code);
+    return error as AnyError;
   }
   throw new Error(`expected rejection with ${code}`);
 }
 
-function expectThrowsPolicy(fn: () => unknown): OmniError {
+function expectThrowsPolicy(fn: () => unknown): AnyError {
   try {
     fn();
   } catch (error) {
-    expect(error).toBeInstanceOf(OmniError);
-    return error as OmniError;
+    expect(error).toBeInstanceOf(AnyError);
+    return error as AnyError;
   }
-  throw new Error("expected OmniError to be thrown");
+  throw new Error("expected AnyError to be thrown");
 }
 
 async function fetchJson(
@@ -99,7 +99,7 @@ describe("createRelayServer configuration and keep-alive", () => {
     const missing = expectThrowsPolicy(() => createRelayServer(router, { env: EMPTY_ENV }));
     expect(missing.code).toBe("permission_denied");
     expect(missing.sideEffectDelivered).toBe("no");
-    expect(missing.hint).toContain("OMNI_USE_RELAY_TOKEN");
+    expect(missing.hint).toContain("ANY_USE_RELAY_TOKEN");
 
     const lanHost = expectThrowsPolicy(() =>
       createRelayServer(router, {
@@ -152,7 +152,7 @@ describe("relay HTTP endpoints, auth and health", () => {
     expect(health.text).not.toContain("token");
   });
 
-  it("rejects missing/wrong bearer tokens with 401 OmniEnvelope and allows the right token", async () => {
+  it("rejects missing/wrong bearer tokens with 401 AnyEnvelope and allows the right token", async () => {
     const running = await startLocal({ token: TOKEN });
     const url = `${running.url}/v1/targets`;
 
@@ -170,7 +170,7 @@ describe("relay HTTP endpoints, auth and health", () => {
       });
       expect(denied.status).toBe(401);
       expect(denied.text).not.toContain(TOKEN);
-      const envelope = denied.body as OmniEnvelope<unknown>;
+      const envelope = denied.body as AnyEnvelope<unknown>;
       expect(envelope.ok).toBe(false);
       if (!envelope.ok) {
         expect(envelope.error.code).toBe("permission_denied");
@@ -186,7 +186,7 @@ describe("relay HTTP endpoints, auth and health", () => {
       body: "{}"
     });
     expect(allowed.status).toBe(200);
-    const envelope = allowed.body as OmniEnvelope<{ targets: Array<{ target: string }> }>;
+    const envelope = allowed.body as AnyEnvelope<{ targets: Array<{ target: string }> }>;
     expect(envelope.ok).toBe(true);
     if (envelope.ok) {
       expect(envelope.data?.targets.map((target) => target.target)).toContain("desktop:app/Notes");
@@ -211,14 +211,14 @@ describe("relay HTTP endpoints, auth and health", () => {
       body: "{}"
     });
     expect(targets.status).toBe(200);
-    expect((targets.body as OmniEnvelope<unknown>).ok).toBe(true);
+    expect((targets.body as AnyEnvelope<unknown>).ok).toBe(true);
 
     const client = new RemoteRelayClient({ baseUrl: running.url });
     const viaClient = expectOk(await client.targets("local"));
     expect(viaClient.data?.targets.length).toBeGreaterThan(0);
   });
 
-  it("returns OmniEnvelope errors for malformed bodies, unknown routes and wrong methods", async () => {
+  it("returns AnyEnvelope errors for malformed bodies, unknown routes and wrong methods", async () => {
     const running = await startLocal({ token: TOKEN });
     const auth = { Authorization: `Bearer ${TOKEN}` };
 
@@ -228,7 +228,7 @@ describe("relay HTTP endpoints, auth and health", () => {
       body: "{not json"
     });
     expect(invalidJson.status).toBe(400);
-    const invalidEnvelope = invalidJson.body as OmniEnvelope<unknown>;
+    const invalidEnvelope = invalidJson.body as AnyEnvelope<unknown>;
     expect(invalidEnvelope.ok).toBe(false);
     if (!invalidEnvelope.ok) expect(invalidEnvelope.error.code).toBe("invalid_argument");
 
@@ -238,7 +238,7 @@ describe("relay HTTP endpoints, auth and health", () => {
       body: "{}"
     });
     expect(unknown.status).toBe(404);
-    const unknownEnvelope = unknown.body as OmniEnvelope<unknown>;
+    const unknownEnvelope = unknown.body as AnyEnvelope<unknown>;
     expect(unknownEnvelope.ok).toBe(false);
     if (!unknownEnvelope.ok) expect(unknownEnvelope.error.code).toBe("not_found");
 
@@ -247,7 +247,7 @@ describe("relay HTTP endpoints, auth and health", () => {
       headers: auth
     });
     expect(wrongMethod.status).toBe(405);
-    const methodEnvelope = wrongMethod.body as OmniEnvelope<unknown>;
+    const methodEnvelope = wrongMethod.body as AnyEnvelope<unknown>;
     expect(methodEnvelope.ok).toBe(false);
     if (!methodEnvelope.ok) expect(methodEnvelope.error.code).toBe("invalid_argument");
   });
@@ -414,7 +414,7 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     if (!noHostTargets.ok) expect(noHostTargets.error.code).toBe("invalid_argument");
   });
 
-  it("losslessly passes remote OmniError codes, retryable, sideEffectDelivered and hint", async () => {
+  it("losslessly passes remote AnyError codes, retryable, sideEffectDelivered and hint", async () => {
     const router = createMockRouter();
     const running = await startRelayServer(router, {
       token: TOKEN,
@@ -436,8 +436,8 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
       expect(remoteStale.error.retryable).toBe(true);
       expect(remoteStale.error.sideEffectDelivered).toBe("no");
       expect(remoteStale.error.hint).toBeTruthy();
-      const rebuilt = envelopeToOmniError(remoteStale);
-      expect(rebuilt).toBeInstanceOf(OmniError);
+      const rebuilt = envelopeToAnyError(remoteStale);
+      expect(rebuilt).toBeInstanceOf(AnyError);
       expect(rebuilt?.code).toBe("stale_ref");
       expect(rebuilt?.retryable).toBe(true);
       expect(rebuilt?.sideEffectDelivered).toBe("no");
@@ -538,7 +538,7 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
         throw new Error("unused");
       },
       act: async () => {
-        throw new OmniError("window_not_focused", "The target window could not be focused.", {
+        throw new AnyError("window_not_focused", "The target window could not be focused.", {
           retryable: false,
           sideEffectDelivered: "no",
           hint: "Bring the target window to the foreground (click it on the taskbar) and retry once."
@@ -571,8 +571,8 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
         sideEffectDelivered: "no",
         hint: "Bring the target window to the foreground (click it on the taskbar) and retry once."
       });
-      const rebuilt = envelopeToOmniError(remote);
-      expect(rebuilt).toBeInstanceOf(OmniError);
+      const rebuilt = envelopeToAnyError(remote);
+      expect(rebuilt).toBeInstanceOf(AnyError);
       expect(rebuilt?.code).toBe("window_not_focused");
       expect(rebuilt?.retryable).toBe(false);
       expect(rebuilt?.sideEffectDelivered).toBe("no");
@@ -580,7 +580,7 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     }
   });
 
-  it("reports target_offline as OmniError from the client and as an envelope from the proxy", async () => {
+  it("reports target_offline as AnyError from the client and as an envelope from the proxy", async () => {
     const temporary = await startRelayServer(createMockRouter(), {
       token: TOKEN,
       host: "127.0.0.1",

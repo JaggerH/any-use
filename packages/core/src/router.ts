@@ -1,9 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { SnapshotView, OmniEnvelope } from "./envelope.js";
+import type { SnapshotView, AnyEnvelope } from "./envelope.js";
 import { toErrorEnvelope } from "./errors.js";
-import { OmniError } from "./errors.js";
-import type { OmniErrorCode } from "./errors.js";
+import { AnyError } from "./errors.js";
+import type { AnyErrorCode } from "./errors.js";
 import { assertActSecurity, type ActSecurityPolicy } from "./security.js";
 import { ACT_KINDS } from "./driver.js";
 import type {
@@ -15,7 +15,7 @@ import type {
   BatchStepResult,
   DriverCapabilities,
   DriverTargetInfo,
-  OmniDriver,
+  AnyDriver,
   ScreenshotRequest,
   ScreenshotResult,
   SnapshotRequestOptions,
@@ -32,7 +32,7 @@ export interface TargetInfo extends DriverTargetInfo {
 }
 
 export interface TargetsUnavailableInfo {
-  code: OmniErrorCode;
+  code: AnyErrorCode;
   message: string;
   hint?: string;
 }
@@ -65,9 +65,9 @@ export interface RemoteTargetsProvider {
   targets(
     host: string,
     options: { surface?: Surface; includeCapabilities?: boolean }
-  ): Promise<OmniEnvelope<TargetsData>>;
+  ): Promise<AnyEnvelope<TargetsData>>;
   /** Forward a whole deterministic batch to a relay host in one HTTP round-trip. */
-  batch?(target: string, req: BatchRequest): Promise<OmniEnvelope<BatchResult>>;
+  batch?(target: string, req: BatchRequest): Promise<AnyEnvelope<BatchResult>>;
   /** Optional cleanup for pooled connections/clients owned by the provider. */
   close?(): void | Promise<void>;
 }
@@ -150,7 +150,7 @@ export class FileSnapshotCacheStore implements SnapshotCacheStore {
   }
 }
 
-export interface OmniRouterOptions {
+export interface AnyRouterOptions {
   leaseManager?: SessionLeaseManager;
   now?: () => number;
   snapshotCacheStore?: SnapshotCacheStore;
@@ -182,7 +182,7 @@ function snapshotBuildFromView(view: SnapshotView): SnapshotBuildResult {
 
 function stepSnapshot(
   step: BatchStep,
-  envelope: OmniEnvelope<unknown>
+  envelope: AnyEnvelope<unknown>
 ): SnapshotBuildResult | undefined {
   if (!envelope.ok) return undefined;
   if (step.op === "snapshot") {
@@ -207,10 +207,10 @@ function snapshotCacheKey(canonical: string, opts: SnapshotRequestOptions): stri
 
 /**
  * Routes the six atomic verbs to registered surface drivers, enforces session
- * leases and normalizes every outcome into an OmniEnvelope.
+ * leases and normalizes every outcome into an AnyEnvelope.
  */
-export class OmniRouter {
-  private readonly drivers = new Map<Surface, OmniDriver>();
+export class AnyRouter {
+  private readonly drivers = new Map<Surface, AnyDriver>();
   private readonly snapshotCacheStore: SnapshotCacheStore;
   private readonly snapshotCache: SnapshotCache;
   private driverUnsubscribers = new Map<Surface, () => void>();
@@ -219,7 +219,7 @@ export class OmniRouter {
   private remoteTargetsProvider?: RemoteTargetsProvider;
   readonly sessions: SessionLeaseManager;
 
-  constructor(options: OmniRouterOptions = {}) {
+  constructor(options: AnyRouterOptions = {}) {
     this.now = options.now ?? (() => Date.now());
     this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now });
     this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore();
@@ -236,7 +236,7 @@ export class OmniRouter {
     this.security = options.security;
   }
 
-  registerDriver(driver: OmniDriver): this {
+  registerDriver(driver: AnyDriver): this {
     const previous = this.driverUnsubscribers.get(driver.surface);
     if (previous !== undefined) {
       try { previous(); } catch { /* best-effort */ }
@@ -282,7 +282,7 @@ export class OmniRouter {
     this.snapshotCache.invalidateAll();
   }
 
-  getDriver(surface: Surface): OmniDriver | undefined {
+  getDriver(surface: Surface): AnyDriver | undefined {
     return this.drivers.get(surface);
   }
 
@@ -318,10 +318,10 @@ export class OmniRouter {
     return this.snapshotCache.stats();
   }
 
-  private requireDriver(surface: Surface): OmniDriver {
+  private requireDriver(surface: Surface): AnyDriver {
     const driver = this.drivers.get(surface);
     if (!driver) {
-      throw new OmniError(
+      throw new AnyError(
         "unsupported_capability",
         `No driver is registered for surface "${surface}".`,
         { hint: "Run with --mock for the offline MockDriver, or install a build that ships the platform driver." }
@@ -330,10 +330,10 @@ export class OmniRouter {
     return driver;
   }
 
-  private async ensureCapability(driver: OmniDriver, capability: keyof DriverCapabilities): Promise<void> {
+  private async ensureCapability(driver: AnyDriver, capability: keyof DriverCapabilities): Promise<void> {
     const caps = await driver.capabilities();
     if (!caps[capability]) {
-      throw new OmniError(
+      throw new AnyError(
         "unsupported_capability",
         `Driver for surface "${driver.surface}" does not support "${String(capability)}".`,
         { hint: "Check targets --capabilities to see what the active driver supports." }
@@ -361,7 +361,7 @@ export class OmniRouter {
       const collect = async (): Promise<void> => {
         const driver = this.drivers.get(surface);
         if (!driver) {
-          throw new OmniError(
+          throw new AnyError(
             "unsupported_capability",
             `No driver is registered for surface "${surface}".`,
             { hint: "Run with --mock for the offline MockDriver, or omit --surface to list available surfaces." }
@@ -398,15 +398,15 @@ export class OmniRouter {
   private async remoteTargetsForHost(
     host: string,
     options: TargetsOptions
-  ): Promise<OmniEnvelope<TargetsData>> {
+  ): Promise<AnyEnvelope<TargetsData>> {
     const provider = this.remoteTargetsProvider;
     const hosts = provider?.hosts() ?? [];
     if (!provider || !hosts.includes(host)) {
-      throw new OmniError("invalid_argument", `Unknown relay host "${host}".`, {
+      throw new AnyError("invalid_argument", `Unknown relay host "${host}".`, {
         hint:
           hosts.length > 0
             ? `Configured relay hosts: ${hosts.join(", ")}`
-            : "Configure relays with --relay <host>=<url>, OMNI_USE_RELAYS, or ~/.config/omni-use/relays.json."
+            : "Configure relays with --relay <host>=<url>, ANY_USE_RELAYS, or ~/.config/any-use/relays.json."
       });
     }
     const envelope = await provider.targets(host, {
@@ -427,7 +427,7 @@ export class OmniRouter {
     };
   }
 
-  private async allHostsTargets(options: TargetsOptions): Promise<OmniEnvelope<TargetsData>> {
+  private async allHostsTargets(options: TargetsOptions): Promise<AnyEnvelope<TargetsData>> {
     const local = await this.collectLocalTargets(options, true);
     const targets: TargetInfo[] = [...local.targets];
     const capabilities: Partial<Record<Surface, DriverCapabilities>> = { ...local.capabilities };
@@ -487,10 +487,10 @@ export class OmniRouter {
     return { ok: true, data };
   }
 
-  async targets(options: TargetsOptions = {}): Promise<OmniEnvelope<TargetsData>> {
+  async targets(options: TargetsOptions = {}): Promise<AnyEnvelope<TargetsData>> {
     try {
       if (options.surface !== undefined && !SURFACES.includes(options.surface)) {
-        throw new OmniError(
+        throw new AnyError(
           "invalid_argument",
           `Unknown surface "${String(options.surface)}".`,
           { hint: `Use one of: ${SURFACES.join(", ")}` }
@@ -516,7 +516,7 @@ export class OmniRouter {
   async snapshot(
     targetRaw: string,
     options: SnapshotRequestOptions & { sessionId?: string } = {}
-  ): Promise<OmniEnvelope<SnapshotEnvelopeData>> {
+  ): Promise<AnyEnvelope<SnapshotEnvelopeData>> {
     let parsed: ParsedTarget | undefined;
     try {
       parsed = parseTarget(targetRaw);
@@ -589,7 +589,7 @@ export class OmniRouter {
   async act(
     targetRaw: string,
     req: ActRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<ActResult>> {
+  ): Promise<AnyEnvelope<ActResult>> {
     let parsed: ParsedTarget | undefined;
     let dispatched = false;
     try {
@@ -599,7 +599,7 @@ export class OmniRouter {
       const driver = this.requireDriver(parsed.surface);
       await this.ensureCapability(driver, "act");
       if (!req || typeof req.kind !== "string" || req.kind.trim() === "") {
-        throw new OmniError("invalid_argument", 'act requires a non-empty "kind"', {
+        throw new AnyError("invalid_argument", 'act requires a non-empty "kind"', {
           hint: `Supported kinds: ${ACT_KINDS.join(", ")}`
         });
       }
@@ -660,7 +660,7 @@ export class OmniRouter {
   async wait(
     targetRaw: string,
     req: WaitRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<WaitResult>> {
+  ): Promise<AnyEnvelope<WaitResult>> {
     let parsed: ParsedTarget | undefined;
     let dispatched = false;
     try {
@@ -670,8 +670,8 @@ export class OmniRouter {
       const driver = this.requireDriver(parsed.surface);
       await this.ensureCapability(driver, "wait");
       if (!req || (req.text === undefined && req.gone === undefined && req.enabled === undefined)) {
-        throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
-          hint: 'Example: omni-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
+        throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
+          hint: 'Example: any-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
         });
       }
       dispatched = true;
@@ -692,7 +692,7 @@ export class OmniRouter {
    * policy, security gates and capability checks remain identical. Remote
    * targets are forwarded whole to the relay host in one HTTP request.
    */
-  async batch(targetRaw: string, req: BatchRequest): Promise<OmniEnvelope<BatchResult>> {
+  async batch(targetRaw: string, req: BatchRequest): Promise<AnyEnvelope<BatchResult>> {
     let parsed: ParsedTarget | undefined;
     try {
       parsed = parseTarget(targetRaw);
@@ -720,7 +720,7 @@ export class OmniRouter {
         const requestSessionId =
           req.sessionId ??
           (typeof requestRecord.sessionId === "string" ? requestRecord.sessionId : undefined);
-        let envelope: OmniEnvelope<unknown>;
+        let envelope: AnyEnvelope<unknown>;
         if (step.op === "act") {
           const actReq = { ...(step.request as ActRequest) } as ActRequest & { sessionId?: string };
           if (requestSessionId !== undefined) actReq.sessionId = requestSessionId;
@@ -780,38 +780,38 @@ export class OmniRouter {
 
   private validateBatchRequest(req: BatchRequest): void {
     if (!isRecord(req)) {
-      throw new OmniError("invalid_argument", "batch requires a JSON object request.");
+      throw new AnyError("invalid_argument", "batch requires a JSON object request.");
     }
     if (!Array.isArray(req.steps)) {
-      throw new OmniError("invalid_argument", 'batch requires a "steps" array.', {
+      throw new AnyError("invalid_argument", 'batch requires a "steps" array.', {
         hint: 'Example: {"steps":[{"op":"act","request":{"kind":"click","ref":"@e1"}}]}'
       });
     }
     if (req.steps.length === 0) {
-      throw new OmniError("invalid_argument", "batch requires at least one step.");
+      throw new AnyError("invalid_argument", "batch requires at least one step.");
     }
     if (req.steps.length > MAX_BATCH_STEPS) {
-      throw new OmniError(
+      throw new AnyError(
         "invalid_argument",
         `batch supports at most ${MAX_BATCH_STEPS} steps, got ${req.steps.length}.`
       );
     }
     if (req.stopOnError !== undefined && typeof req.stopOnError !== "boolean") {
-      throw new OmniError("invalid_argument", 'batch "stopOnError" must be a boolean.');
+      throw new AnyError("invalid_argument", 'batch "stopOnError" must be a boolean.');
     }
     for (let index = 0; index < req.steps.length; index += 1) {
       const step = req.steps[index] as unknown;
       if (!isRecord(step)) {
-        throw new OmniError("invalid_argument", `batch step ${index} must be an object.`);
+        throw new AnyError("invalid_argument", `batch step ${index} must be an object.`);
       }
       if (step.op !== "act" && step.op !== "wait" && step.op !== "snapshot") {
-        throw new OmniError(
+        throw new AnyError(
           "invalid_argument",
           `batch step ${index} has invalid op "${String(step.op)}"; use act, wait or snapshot.`
         );
       }
       if (!isRecord(step.request)) {
-        throw new OmniError("invalid_argument", `batch step ${index} requires a "request" object.`);
+        throw new AnyError("invalid_argument", `batch step ${index} requires a "request" object.`);
       }
     }
   }
@@ -819,7 +819,7 @@ export class OmniRouter {
   async screenshot(
     targetRaw: string,
     req: ScreenshotRequest & { sessionId?: string } = {}
-  ): Promise<OmniEnvelope<ScreenshotResult>> {
+  ): Promise<AnyEnvelope<ScreenshotResult>> {
     let parsed: ParsedTarget | undefined;
     try {
       parsed = parseTarget(targetRaw);
@@ -834,11 +834,11 @@ export class OmniRouter {
     }
   }
 
-  async session(req: SessionRequest): Promise<OmniEnvelope<SessionData>> {
+  async session(req: SessionRequest): Promise<AnyEnvelope<SessionData>> {
     let targetForError: string | undefined;
     try {
       if (!req || typeof req.op !== "string") {
-        throw new OmniError("invalid_argument", 'session requires an "op"', {
+        throw new AnyError("invalid_argument", 'session requires an "op"', {
           hint: "Use one of: acquire, release, list, status"
         });
       }
@@ -849,7 +849,7 @@ export class OmniRouter {
       switch (req.op) {
         case "acquire": {
           if (req.target === undefined) {
-            throw new OmniError("invalid_argument", 'session acquire requires "target"', {
+            throw new AnyError("invalid_argument", 'session acquire requires "target"', {
               hint: "Example: session acquire browser:chrome:1 --owner my-agent"
             });
           }
@@ -863,7 +863,7 @@ export class OmniRouter {
         }
         case "release": {
           if (req.target === undefined && req.sessionId === undefined) {
-            throw new OmniError("invalid_argument", 'session release requires "target" or "sessionId"');
+            throw new AnyError("invalid_argument", 'session release requires "target" or "sessionId"');
           }
           const lease = this.sessions.release({ target: req.target, sessionId: req.sessionId });
           await this.notifySessionRelease(lease);
@@ -875,10 +875,10 @@ export class OmniRouter {
         }
         case "status": {
           if (req.target === undefined && req.sessionId === undefined) {
-            throw new OmniError("invalid_argument", 'session status requires "target" or "sessionId"');
+            throw new AnyError("invalid_argument", 'session status requires "target" or "sessionId"');
           }
           const lease = this.sessions.status({ target: req.target, sessionId: req.sessionId });
-          const envelope: OmniEnvelope<SessionData> = {
+          const envelope: AnyEnvelope<SessionData> = {
             ok: true,
             data: { active: lease !== null, lease }
           };
@@ -886,7 +886,7 @@ export class OmniRouter {
           return envelope;
         }
         default:
-          throw new OmniError("invalid_argument", `Unknown session op "${req.op}"`, {
+          throw new AnyError("invalid_argument", `Unknown session op "${req.op}"`, {
             hint: "Use one of: acquire, release, list, status"
           });
       }
@@ -906,3 +906,10 @@ export class OmniRouter {
     }
   }
 }
+
+/** @deprecated Use `AnyRouterOptions`. */
+export type OmniRouterOptions = AnyRouterOptions;
+/** @deprecated Use `AnyRouter`. */
+export const OmniRouter = AnyRouter;
+/** @deprecated Use `AnyRouter`. */
+export type OmniRouter = AnyRouter;

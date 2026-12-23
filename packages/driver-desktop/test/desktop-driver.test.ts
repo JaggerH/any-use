@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { OmniError, formatTarget, parseTarget, type A11yNode, type DesktopTarget } from "@omni-use/core";
+import { AnyError, formatTarget, parseTarget, type A11yNode, type DesktopTarget } from "@any-use/core";
 import {
   AgentDesktopCliBackend,
   DESKTOP_INSTALL_HINTS,
@@ -68,15 +68,15 @@ function desktopTarget(spec: string): DesktopTarget {
   return target;
 }
 
-async function expectOmniError(promise: Promise<unknown>, code: string): Promise<OmniError> {
+async function expectAnyError(promise: Promise<unknown>, code: string): Promise<AnyError> {
   try {
     await promise;
   } catch (error) {
-    expect(error).toBeInstanceOf(OmniError);
-    expect((error as OmniError).code).toBe(code);
-    return error as OmniError;
+    expect(error).toBeInstanceOf(AnyError);
+    expect((error as AnyError).code).toBe(code);
+    return error as AnyError;
   }
-  throw new Error(`expected OmniError(${code}) but promise resolved`);
+  throw new Error(`expected AnyError(${code}) but promise resolved`);
 }
 
 // ---------------------------------------------------------------------------
@@ -507,7 +507,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     expect(calls.at(-1)?.args).toEqual(["click", "@s8f3k2p9:e1"]);
 
     const callsBeforeRightClick = calls.length;
-    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
     expect(calls.length).toBe(callsBeforeRightClick);
     const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
     expect(rightClicked).toMatchObject({
@@ -539,7 +539,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     expect(calls.at(-1)?.args).toEqual(["set-value", "@s8f3k2p9:e2", "clamped"]);
 
     const callsBeforeFocus = calls.length;
-    await expectOmniError(driver.act(target, { kind: "focus", ref: "@e1" }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "focus", ref: "@e1" }), "background_unavailable");
     expect(calls.length).toBe(callsBeforeFocus);
     const focused = await driver.act(target, { kind: "focus", ref: "@e1", foreground: true });
     expect(focused.kind).toBe("focus");
@@ -547,7 +547,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     expect(calls.at(-1)?.args).toEqual(["--headed", "focus", "@s8f3k2p9:e1"]);
 
     const callsBeforePress = calls.length;
-    await expectOmniError(driver.act(target, { kind: "press", key: "Enter" }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "press", key: "Enter" }), "background_unavailable");
     expect(calls.length).toBe(callsBeforePress);
     const pressed = await driver.act(target, { kind: "press", key: "Enter", foreground: true });
     expect(calls.at(-1)?.args).toEqual(["--headed", "press", "return", "--app", "Notes"]);
@@ -614,7 +614,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       )
     );
     const beforeRejected = calls.length;
-    const rejected = await expectOmniError(
+    const rejected = await expectAnyError(
       driver.act(target, { kind: "click", ref: "@e1" }),
       "background_unavailable"
     );
@@ -641,7 +641,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       )
     );
     const before = calls.length;
-    const error = await expectOmniError(
+    const error = await expectAnyError(
       driver.act(target, { kind: "click", ref: "@e1", foreground: true }),
       "window_not_focused"
     );
@@ -662,7 +662,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
         { delivery: "maybe", retry: "safe" }
       )
     );
-    const rightError = await expectOmniError(
+    const rightError = await expectAnyError(
       driver.act(target, { kind: "right-click", ref: "@e1", foreground: true }),
       "window_not_focused"
     );
@@ -676,14 +676,14 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     await driver.snapshot(windowTarget);
 
     const beforeFocus = calls.length;
-    await expectOmniError(driver.act(windowTarget, { kind: "focus" }), "background_unavailable");
+    await expectAnyError(driver.act(windowTarget, { kind: "focus" }), "background_unavailable");
     expect(calls.length).toBe(beforeFocus);
     const focused = await driver.act(windowTarget, { kind: "focus", foreground: true });
     expect(calls.at(-1)?.args).toEqual(["--headed", "focus-window", "--window-id", "w-1"]);
     expect(focused.delivery).toBe("foreground");
 
     const beforePress = calls.length;
-    await expectOmniError(driver.act(windowTarget, { kind: "press", key: "Escape" }), "background_unavailable");
+    await expectAnyError(driver.act(windowTarget, { kind: "press", key: "Escape" }), "background_unavailable");
     expect(calls.length).toBe(beforePress);
     const pressed = await driver.act(windowTarget, { kind: "press", key: "Escape", foreground: true });
     expect(calls.at(-1)?.args).toEqual(["--headed", "press", "escape", "--window-id", "w-1"]);
@@ -701,7 +701,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     const backend = new AgentDesktopCliBackend({ exec, platform: "linux" });
     const target = parseTarget("desktop:app/Notes");
     if (target.surface !== "desktop") throw new Error("expected desktop target");
-    const error = await expectOmniError(
+    const error = await expectAnyError(
       backend.act(
         target,
         { kind: "click", ref: "@e8" },
@@ -713,13 +713,13 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     expect(error.hint).toContain("@s8f3k2p9:e8");
   });
 
-  it("maps agent-desktop error codes and dispositions to OmniError", async () => {
+  it("maps agent-desktop error codes and dispositions to AnyError", async () => {
     const cases: Array<{
       code: string;
       expected: string;
       extra?: Record<string, unknown>;
       disposition?: Record<string, unknown>;
-      check?: (error: OmniError) => void;
+      check?: (error: AnyError) => void;
     }> = [
       {
         code: "STALE_REF",
@@ -778,7 +778,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
           testCase.extra?.suggestion !== undefined ? { suggestion: testCase.extra.suggestion } : {}
         )
       );
-      const error = await expectOmniError(
+      const error = await expectAnyError(
         driver.act(target, { kind: "click", ref: "@e1" }),
         testCase.expected as never
       );
@@ -795,7 +795,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       backend: new AgentDesktopCliBackend({ exec, platform: "darwin" })
     });
     const target = parseTarget("desktop:app/Notes");
-    const error = await expectOmniError(driver.snapshot(target), "permission_denied");
+    const error = await expectAnyError(driver.snapshot(target), "permission_denied");
     expect(error.sideEffectDelivered).toBe("no");
     expect(error.retryable).toBe(false);
     expect(error.hint).toContain("System Settings");
@@ -807,7 +807,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     const driver2 = new DesktopA11yDriver({
       backend: new AgentDesktopCliBackend({ exec: noScreenExec.exec, platform: "darwin" })
     });
-    const shotError = await expectOmniError(driver2.screenshot(target), "permission_denied");
+    const shotError = await expectAnyError(driver2.screenshot(target), "permission_denied");
     expect(shotError.sideEffectDelivered).toBe("no");
     expect(shotError.hint).toContain("Screen Recording");
   });
@@ -825,22 +825,22 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       scale: 1
     });
     expect(calls.at(-1)?.args).toEqual(["screenshot", "--app", "Notes"]);
-    await expectOmniError(driver.screenshot(target, { format: "gif" as never }), "invalid_argument");
+    await expectAnyError(driver.screenshot(target, { format: "gif" as never }), "invalid_argument");
   });
 
   it("reports stale_ref for unknown refs and supports waits by polling snapshots", async () => {
     const { driver } = setup();
     const target = parseTarget("desktop:app/Notes");
-    const noSnapshot = await expectOmniError(driver.act(target, { kind: "click", ref: "@e1" }), "stale_ref");
+    const noSnapshot = await expectAnyError(driver.act(target, { kind: "click", ref: "@e1" }), "stale_ref");
     expect(noSnapshot.retryable).toBe(true);
     expect(noSnapshot.sideEffectDelivered).toBe("no");
     expect(noSnapshot.hint).toContain("@eN");
 
     const snap = await driver.snapshot(target);
-    await expectOmniError(driver.act(target, { kind: "click", ref: "@e99" }), "stale_ref");
-    await expectOmniError(driver.act(target, { kind: "click" }), "invalid_argument");
-    await expectOmniError(driver.act(target, { kind: "fill", ref: "@e1" }), "invalid_argument");
-    await expectOmniError(driver.act(target, { kind: "navigate", url: "https://example.com" }), "unsupported_capability");
+    await expectAnyError(driver.act(target, { kind: "click", ref: "@e99" }), "stale_ref");
+    await expectAnyError(driver.act(target, { kind: "click" }), "invalid_argument");
+    await expectAnyError(driver.act(target, { kind: "fill", ref: "@e1" }), "invalid_argument");
+    await expectAnyError(driver.act(target, { kind: "navigate", url: "https://example.com" }), "unsupported_capability");
 
     const textWait = await driver.wait(target, { text: "Saved", timeoutMs: 100, pollIntervalMs: 5 });
     expect(textWait.satisfied).toBe(true);
@@ -998,7 +998,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
         helperTargets.push(`${helperTarget.kind}/${helperTarget.id}`);
       }
     });
-    const error = await expectOmniError(
+    const error = await expectAnyError(
       backend.act(target, { kind: "press", key: "Shift+Tab", foreground: true }),
       "window_not_focused"
     );
@@ -1038,11 +1038,11 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
         helperTargets.push(`${helperTarget.kind}/${helperTarget.id}`);
       }
     });
-    await expectOmniError(
+    await expectAnyError(
       backend.act(target, { kind: "click", ref: "@s8f3k2p9:e1", foreground: false }),
       "window_not_focused"
     );
-    await expectOmniError(
+    await expectAnyError(
       backend.act(target, { kind: "click", ref: "@s8f3k2p9:e1" }),
       "window_not_focused"
     );
@@ -1057,7 +1057,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
     let pressAttempts = 0;
     const { exec } = makeExec((command, args, options) => {
       if (command === "powershell.exe") {
-        hwndEnvs.push(options?.env?.OMNI_FG_HWND);
+        hwndEnvs.push(options?.env?.ANY_FG_HWND);
         return { stdout: "", stderr: "", exitCode: 0 };
       }
       if (command !== "agent-desktop") return undefined;
@@ -1246,7 +1246,7 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       return undefined;
     });
     const backend = new AgentDesktopCliBackend({ exec, platform: "win32" });
-    await expectOmniError(backend.snapshot(target), "internal_error");
+    await expectAnyError(backend.snapshot(target), "internal_error");
     expect(snapshotAttempts).toBe(2);
   });
 });
@@ -1481,7 +1481,7 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
     });
 
     const beforeRightClick = calls.length;
-    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
     expect(calls.length).toBe(beforeRightClick);
     const rightClick = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
     expect(rightClick.kind).toBe("right-click");
@@ -1532,7 +1532,7 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
     });
 
     const beforePress = calls.length;
-    await expectOmniError(driver.act(target, { kind: "press", key: "Return" }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "press", key: "Return" }), "background_unavailable");
     expect(calls.length).toBe(beforePress);
     const pressed = await driver.act(target, { kind: "press", key: "Return", foreground: true });
     expect(pressed.delivery).toBe("foreground");
@@ -1571,7 +1571,7 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
       const driver = new DesktopA11yDriver({
         backend: new OpenComputerUseMcpBackend({ caller, platform: "win32" })
       });
-      const error = await expectOmniError(
+      const error = await expectAnyError(
         driver.snapshot(parseTarget("desktop:app/TextEdit")),
         "window_not_focused"
       );
@@ -1625,7 +1625,7 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
     });
   });
 
-  it("maps MCP tool errors and challenge responses to OmniError", async () => {
+  it("maps MCP tool errors and challenge responses to AnyError", async () => {
     const cases: Array<[string, string]> = [
       ["permission denied by tcc", "permission_denied"],
       ["No app state is available for TextEdit. Run get_app_state before action tools.", "stale_ref"],
@@ -1643,7 +1643,7 @@ describe("OpenComputerUseMcpBackend: real open-computer-use stdio MCP contract",
       });
       const backend = new OpenComputerUseMcpBackend({ caller, platform: "darwin" });
       const driver = new DesktopA11yDriver({ backend });
-      await expectOmniError(
+      await expectAnyError(
         driver.snapshot(parseTarget("desktop:app/TextEdit")),
         code as never
       );
@@ -1760,7 +1760,7 @@ describe("desktop engine availability errors", () => {
       ["screenshot", () => driver.screenshot(target)]
     ];
     for (const [name, operation] of operations) {
-      const error = await expectOmniError(operation(), "unsupported_capability");
+      const error = await expectAnyError(operation(), "unsupported_capability");
       expect(name).toBeTruthy();
       expect(error.sideEffectDelivered).toBe("no");
       expect(error.retryable).toBe(false);
@@ -1779,8 +1779,8 @@ describe("DesktopA11yDriver target validation", () => {
       backend: new AgentDesktopCliBackend({ exec, platform: "linux" })
     });
     const browser = parseTarget("browser:chrome:1");
-    await expectOmniError(driver.snapshot(browser), "invalid_argument");
-    await expectOmniError(driver.act(browser, { kind: "click", ref: "@e1" }), "invalid_argument");
+    await expectAnyError(driver.snapshot(browser), "invalid_argument");
+    await expectAnyError(driver.act(browser, { kind: "click", ref: "@e1" }), "invalid_argument");
     expect(formatTarget(parseTarget("desktop:app/Notes"))).toBe("desktop:app/Notes");
     expect(formatTarget(parseTarget("desktop:window/101"))).toBe("desktop:window/101");
   });
@@ -1852,7 +1852,7 @@ describe("orca computer real CLI compatibility", () => {
     ]);
 
     const beforeRightClick = calls.length;
-    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
     expect(calls.length).toBe(beforeRightClick);
     const rightClicked = await driver.act(target, { kind: "right-click", ref: "@e1", foreground: true });
     expect(rightClicked).toMatchObject({
@@ -1962,7 +1962,7 @@ describe("orca computer real CLI compatibility", () => {
     await driver.snapshot(target);
 
     const before = calls.length;
-    const rejected = await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
+    const rejected = await expectAnyError(driver.act(target, { kind: "right-click", ref: "@e1" }), "background_unavailable");
     expect(rejected.sideEffectDelivered).toBe("no");
     expect(calls.length).toBe(before);
 
@@ -2079,7 +2079,7 @@ describe("orca computer real CLI compatibility", () => {
       });
       const target = parseTarget("desktop:app/chrome");
       await driver.snapshot(target);
-      const error = await expectOmniError(
+      const error = await expectAnyError(
         driver.act(target, { kind: "right-click", ref: "@e1", foreground: true }),
         "window_not_focused"
       );
@@ -2120,7 +2120,7 @@ describe("orca computer real CLI compatibility", () => {
         sideEffectDelivered: "maybe"
       }
     });
-    const error = await expectOmniError(
+    const error = await expectAnyError(
       driver.act(target, { kind: "click", ref: "@e1" }),
       "window_not_focused"
     );
@@ -2143,7 +2143,7 @@ describe("orca computer real CLI compatibility", () => {
     const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
-    const error = await expectOmniError(driver.act(target, { kind: "focus" }), "background_unavailable");
+    const error = await expectAnyError(driver.act(target, { kind: "focus" }), "background_unavailable");
     expect(error.retryable).toBe(true);
     expect(error.sideEffectDelivered).toBe("no");
 
@@ -2370,7 +2370,7 @@ describe("orca computer real CLI compatibility", () => {
     });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
-    const error = await expectOmniError(
+    const error = await expectAnyError(
       driver.act(target, { kind: "right-click", ref: "@e1", foreground: true }),
       "window_not_focused"
     );
@@ -2408,9 +2408,9 @@ describe("orca computer real CLI compatibility", () => {
     });
     const target = parseTarget("desktop:app/chrome");
     await driver.snapshot(target);
-    await expectOmniError(driver.act(target, { kind: "click", ref: "@e1", foreground: false }), "window_not_focused");
-    await expectOmniError(driver.act(target, { kind: "click", ref: "@e1" }), "window_not_focused");
-    await expectOmniError(driver.act(target, { kind: "right-click", ref: "@e1", foreground: false }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "click", ref: "@e1", foreground: false }), "window_not_focused");
+    await expectAnyError(driver.act(target, { kind: "click", ref: "@e1" }), "window_not_focused");
+    await expectAnyError(driver.act(target, { kind: "right-click", ref: "@e1", foreground: false }), "background_unavailable");
     expect(clickAttempts).toBe(2);
     expect(helperTargets).toEqual([]);
     expect(calls.filter((call) => call.args[1] === "click")).toHaveLength(2);
@@ -2487,7 +2487,7 @@ describe("orca computer real CLI compatibility", () => {
     expect(psCalls).toHaveLength(1);
     const ps = psCalls[0]!;
     expect(ps.args.slice(0, 3)).toEqual(["-NoProfile", "-NonInteractive", "-Command"]);
-    expect(ps.env?.OMNI_FG_PROCESS).toBe("chrome");
+    expect(ps.env?.ANY_FG_PROCESS).toBe("chrome");
     const script = ps.args[3] ?? "";
     expect(script).not.toContain("chrome");
     expect(script).not.toContain("VK_MENU");
@@ -2596,7 +2596,7 @@ describe("orca computer real CLI compatibility", () => {
     await driver.capabilities();
 
     const beforeRejected = calls.length;
-    const rejectedClick = await expectOmniError(
+    const rejectedClick = await expectAnyError(
       driver.act(target, { kind: "click", x: 100, y: 200 }),
       "background_unavailable"
     );
@@ -2618,7 +2618,7 @@ describe("orca computer real CLI compatibility", () => {
     ]);
 
     const beforeRejectedScroll = calls.length;
-    await expectOmniError(driver.act(target, { kind: "scroll", x: 15, y: 25 }), "background_unavailable");
+    await expectAnyError(driver.act(target, { kind: "scroll", x: 15, y: 25 }), "background_unavailable");
     expect(calls.length).toBe(beforeRejectedScroll);
     const scrolled = await driver.act(target, { kind: "scroll", x: 15, y: 25, foreground: true });
     expect(scrolled.delivery).toBe("foreground");
@@ -2634,11 +2634,11 @@ describe("orca computer real CLI compatibility", () => {
     const target = parseTarget("desktop:app/chrome");
     await driver.capabilities();
     const before = calls.length;
-    await expectOmniError(driver.act(target, { kind: "click" }), "invalid_argument");
-    await expectOmniError(driver.act(target, { kind: "right-click" }), "invalid_argument");
-    await expectOmniError(driver.act(target, { kind: "click", x: 5, foreground: true }), "invalid_argument");
-    await expectOmniError(driver.act(target, { kind: "click", x: -1, y: 2, foreground: true }), "invalid_argument");
-    await expectOmniError(driver.act(target, { kind: "scroll", x: Number.NaN, y: 2, foreground: true }), "invalid_argument");
+    await expectAnyError(driver.act(target, { kind: "click" }), "invalid_argument");
+    await expectAnyError(driver.act(target, { kind: "right-click" }), "invalid_argument");
+    await expectAnyError(driver.act(target, { kind: "click", x: 5, foreground: true }), "invalid_argument");
+    await expectAnyError(driver.act(target, { kind: "click", x: -1, y: 2, foreground: true }), "invalid_argument");
+    await expectAnyError(driver.act(target, { kind: "scroll", x: Number.NaN, y: 2, foreground: true }), "invalid_argument");
     expect(calls.length).toBe(before);
   });
 
@@ -2647,10 +2647,10 @@ describe("orca computer real CLI compatibility", () => {
     const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
 
-    await expectOmniError(driver.snapshot(target, { rootRef: "@e1" }), "stale_ref");
+    await expectAnyError(driver.snapshot(target, { rootRef: "@e1" }), "stale_ref");
     await driver.snapshot(target);
     const beforeStale = calls.length;
-    await expectOmniError(driver.snapshot(target, { rootRef: "@e99" }), "stale_ref");
+    await expectAnyError(driver.snapshot(target, { rootRef: "@e99" }), "stale_ref");
     expect(calls.length).toBe(beforeStale);
 
     const beforeRooted = calls.length;

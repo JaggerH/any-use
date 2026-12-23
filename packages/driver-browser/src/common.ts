@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { GRID_CONTAINER_ROLES, isInteractiveNode, OMNI_ERROR_CODES, OmniError, type A11yNode, type OmniErrorCode, type OmniErrorOptions, type ScreenshotFormat, type SnapshotBuildResult, type WaitRequest, type WaitResult } from "@omni-use/core";
+import { GRID_CONTAINER_ROLES, isInteractiveNode, ANY_ERROR_CODES, AnyError, type A11yNode, type AnyErrorCode, type AnyErrorOptions, type ScreenshotFormat, type SnapshotBuildResult, type WaitRequest, type WaitResult } from "@any-use/core";
 export interface ExecCommandResult { stdout: string; stderr: string; exitCode: number }
 export interface ExecCommandOptions { timeoutMs?: number; env?: NodeJS.ProcessEnv }
 export type ExecCommandFn = (command: string, args: string[], options?: ExecCommandOptions) => Promise<ExecCommandResult>; export const defaultExecCommand: ExecCommandFn = (command, args, options = {}) => new Promise((resolve) => {
@@ -21,8 +21,8 @@ export function findField(obj: unknown, keys: string[]): unknown {
 }
 const CHALLENGE_RE = /(challenge_detected|just a moment|checking your browser|verify (?:that )?you are (?:a )?human|attention required|captcha|hcaptcha|recaptcha|human verification|are you a robot)/i;
 export const isChallengeText = (...parts: unknown[]): boolean => parts.some((part) => typeof part === "string" && CHALLENGE_RE.test(part));
-export const challengeError = (detail = "Human-verification challenge detected."): OmniError => new OmniError("challenge_detected", detail, { hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs or bot checks.", sideEffectDelivered: "no" });
-export const assertNoChallenge = (...parts: unknown[]): void => { if (isChallengeText(...parts)) throw challengeError(); }; const CODE_ALIASES: Record<string, OmniErrorCode> = {
+export const challengeError = (detail = "Human-verification challenge detected."): AnyError => new AnyError("challenge_detected", detail, { hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks.", sideEffectDelivered: "no" });
+export const assertNoChallenge = (...parts: unknown[]): void => { if (isChallengeText(...parts)) throw challengeError(); }; const CODE_ALIASES: Record<string, AnyErrorCode> = {
   stale_element: "stale_ref", stale_ref: "stale_ref", element_not_found: "not_found", no_such_element: "not_found", not_found: "not_found",
   covered: "covered", obscured: "covered", intercepted: "covered", disabled: "disabled", timeout: "wait_timeout", timed_out: "wait_timeout",
   wait_timeout: "wait_timeout", offline: "target_offline", target_closed: "target_offline", disconnected: "target_offline", target_offline: "target_offline",
@@ -34,19 +34,19 @@ export const assertNoChallenge = (...parts: unknown[]): void => { if (isChalleng
   not_editable: "invalid_argument", read_only: "disabled", file_not_found: "not_found",
   not_file_input: "invalid_argument", tab_gone: "target_offline", no_such_tab: "not_found",
   invalid_value: "invalid_argument"
-}; export function mapUpstreamError(input: unknown): OmniError {
-  if (input instanceof OmniError) return input; let message = "Upstream driver error", rawCode = "", side: "no" | "maybe" | "yes" | undefined; if (typeof input === "string") message = input;
+}; export function mapUpstreamError(input: unknown): AnyError {
+  if (input instanceof AnyError) return input; let message = "Upstream driver error", rawCode = "", side: "no" | "maybe" | "yes" | undefined; if (typeof input === "string") message = input;
   else if (input instanceof Error) { message = input.message || input.name; const code = (input as NodeJS.ErrnoException).code; if (typeof code === "string") rawCode = code; }
   else if (isRecord(input)) {
     const err = isRecord(input.error) ? input.error : input; message = str(err.message) ?? str(err.error) ?? JSON.stringify(err); rawCode = str(err.code) ?? str(err.type) ?? str(err.name) ?? "";
     const delivered = str(err.sideEffectDelivered); if (delivered === "no" || delivered === "maybe" || delivered === "yes") side = delivered;
   }
   if (isChallengeText(rawCode, message)) return challengeError(message); const lc = rawCode.toLowerCase();
-  let code: OmniErrorCode | undefined = CODE_ALIASES[lc] ?? ((OMNI_ERROR_CODES as readonly string[]).includes(lc) ? (lc as OmniErrorCode) : undefined); if (code === undefined) {
+  let code: AnyErrorCode | undefined = CODE_ALIASES[lc] ?? ((ANY_ERROR_CODES as readonly string[]).includes(lc) ? (lc as AnyErrorCode) : undefined); if (code === undefined) {
     const t = `${rawCode} ${message}`.toLowerCase();
     code = /timed?\s*out|timeout/.test(t) ? "wait_timeout" : /stale|detached|not attached/.test(t) ? "stale_ref" : /no such element|not found|does not exist|unknown ref/.test(t) ? "not_found" : /intercept|obscur|covered/.test(t) ? "covered" : /disabled/.test(t) ? "disabled" : /permission|denied|unauthori[sz]ed/.test(t) ? "permission_denied" : /unsupported|not supported/.test(t) ? "unsupported_capability" : /offline|closed|disconnected|not reachable/.test(t) ? "target_offline" : /verification failed|verification mismatch/.test(t) ? "verification_failed" : /invalid|missing required|required/.test(t) ? "invalid_argument" : "internal_error";
   }
-  const options: OmniErrorOptions = {}; if (side !== undefined) options.sideEffectDelivered = side; return new OmniError(code, message, options);
+  const options: AnyErrorOptions = {}; if (side !== undefined) options.sideEffectDelivered = side; return new AnyError(code, message, options);
 }
 export const mcpText = (r: McpToolResult): string => (r.content ?? []).filter((item) => typeof item.text === "string").map((item) => item.text as string).join("\n"); export function mcpData(r: McpToolResult): unknown {
   if (r.structuredContent !== undefined && r.structuredContent !== null) return r.structuredContent; const text = mcpText(r).trim(); if (text === "") return undefined; try { return JSON.parse(text) as unknown; } catch { return text; }
@@ -155,7 +155,7 @@ export const defaultSleep = (ms: number): Promise<void> => new Promise((resolve)
   if (req.enabled !== undefined) conditions.push(`enabled="${req.enabled}"`); return conditions;
 }
 export async function waitForSnapshot(getSnapshot: () => Promise<SnapshotBuildResult>, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
-  const conditions = waitConditions(req); if (conditions.length === 0) throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+  const conditions = waitConditions(req); if (conditions.length === 0) throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled");
   const timeoutMs = req.timeoutMs ?? 5000, pollIntervalMs = req.pollIntervalMs ?? 100, start = clock.now(); for (;;) {
     const snapshot = await getSnapshot(), text = snapshot.text.toLowerCase(); let ok = true; const matched: NonNullable<WaitResult["matched"]> = {};
     if (req.text !== undefined) { if (text.includes(req.text.toLowerCase())) matched.text = req.text; else ok = false; }
@@ -165,7 +165,7 @@ export async function waitForSnapshot(getSnapshot: () => Promise<SnapshotBuildRe
       else { const needle = req.enabled.toLowerCase(); const entry = snapshot.state.entries.find((item) => item.ref !== undefined && item.disabled !== true && (item.name ?? "").toLowerCase().includes(needle)); if (entry !== undefined) matched.enabledKey = req.enabled; else ok = false; }
     }
     if (ok) return { satisfied: true, elapsedMs: clock.now() - start, conditions, ...(Object.keys(matched).length > 0 ? { matched } : {}) }; const elapsed = clock.now() - start;
-    if (elapsed >= timeoutMs) throw new OmniError("wait_timeout", `Wait timed out after ${timeoutMs}ms: ${conditions.join(", ")}`, { hint: "Take a fresh snapshot to inspect the current tree." });
+    if (elapsed >= timeoutMs) throw new AnyError("wait_timeout", `Wait timed out after ${timeoutMs}ms: ${conditions.join(", ")}`, { hint: "Take a fresh snapshot to inspect the current tree." });
     await clock.sleep(Math.max(1, Math.min(pollIntervalMs, timeoutMs - elapsed)));
   }
 }

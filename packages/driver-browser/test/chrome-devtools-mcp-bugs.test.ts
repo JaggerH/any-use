@@ -2,7 +2,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { OmniRouter, parseTarget } from "@omni-use/core";
+import { AnyRouter, parseTarget } from "@any-use/core";
 import {
   BrowserDriver,
   ChromeDevtoolsMcpUpstream,
@@ -24,7 +24,7 @@ function textResult(text: string, structuredContent?: unknown): McpToolResult {
 describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and batch->snapshot fast path", () => {
   it("brings the target tab to front before take_screenshot and reads >=2MB temp-file screenshots", async () => {
     const calls: Array<{ name: string; args: Record<string, unknown>; timeoutMs?: number }> = [];
-    const tmpShot = join(os.tmpdir(), `omni-use-test-shot-${Date.now()}-${Math.random().toString(16).slice(2)}.png`);
+    const tmpShot = join(os.tmpdir(), `any-use-test-shot-${Date.now()}-${Math.random().toString(16).slice(2)}.png`);
     writeFileSync(tmpShot, Buffer.from(TINY_PNG_BASE64, "base64"));
 
     let shotCount = 0;
@@ -202,7 +202,7 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
     };
 
     const driver = new BrowserDriver({ browser: "chrome", mcpToolCaller: caller, now: () => now });
-    const router = new OmniRouter({ now: () => now });
+    const router = new AnyRouter({ now: () => now });
     router.registerDriver(driver);
 
     try {

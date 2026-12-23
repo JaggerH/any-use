@@ -5,17 +5,18 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import {
   INTERACTIVE_ROLES,
   closeStdioClient,
-  OMNI_ERROR_CODES,
-  OmniError,
+  ANY_ERROR_CODES,
+  AnyError,
   buildSnapshot,
+  readEnvWithFallback,
   resolveBundledNodeBin,
   type A11yNode,
   type ActRequest,
   type ActResult,
   type DriverCapabilities,
   type DriverTargetInfo,
-  type OmniDriver,
-  type OmniErrorCode,
+  type AnyDriver,
+  type AnyErrorCode,
   type ParsedTarget,
   type ScreenshotFormat,
   type ScreenshotRequest,
@@ -24,11 +25,11 @@ import {
   type SnapshotRequestOptions,
   type WaitRequest,
   type WaitResult
-} from "@omni-use/core";
+} from "@any-use/core";
 
 export const MOBILE_MCP_ARGS = ["-y", "@mobilenext/mobile-mcp@latest"];
 export const MOBILE_MCP_INSTALL_HINT =
-  'Official @mobilenext/mobile-mcp is bundled inside omni-use, so no separate global install is required (optional fallback/override: `npx -y @mobilenext/mobile-mcp@latest`; MCP config command `npx`, args `["-y", "@mobilenext/mobile-mcp@latest"]`). Requires Xcode + an iOS Simulator (or a paired physical iOS device).';
+  'Official @mobilenext/mobile-mcp is bundled inside any-use, so no separate global install is required (optional fallback/override: `npx -y @mobilenext/mobile-mcp@latest`; MCP config command `npx`, args `["-y", "@mobilenext/mobile-mcp@latest"]`). Requires Xcode + an iOS Simulator (or a paired physical iOS device).';
   'Official upstream missing: run `npx -y @mobilenext/mobile-mcp@latest` (one-line MCP config: command `npx`, args `["-y", "@mobilenext/mobile-mcp@latest"]`). Requires Android platform-tools (adb) and an emulator/USB device with USB debugging enabled.';
 
 export interface MobileMcpToolResult {
@@ -70,7 +71,7 @@ export async function createMobileMcpCaller(
     command: options.command ?? "npx",
     args: [...(options.prefixArgs ?? []), ...(options.args ?? MOBILE_MCP_ARGS)],
     // Pipe child stderr so upstream startup logs (e.g. "mobile-mcp ... server
-    // running on stdio") never bleed onto omni-use stdout/stderr; keep a small
+    // running on stdio") never bleed onto any-use stdout/stderr; keep a small
     // tail for startup failure diagnostics.
     stderr: "pipe"
   });
@@ -78,7 +79,7 @@ export async function createMobileMcpCaller(
   transport.stderr?.on("data", (chunk: unknown) => {
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
-  const client = new Client({ name: "omni-use-driver-mobile", version: "0.1.0" });
+  const client = new Client({ name: "any-use-driver-mobile", version: "0.1.0" });
   try {
     await client.connect(transport);
   } catch (error) {
@@ -124,7 +125,7 @@ function mcpData(r: MobileMcpToolResult): unknown {
 
 const CHALLENGE_RE =
   /(challenge_detected|just a moment|checking your browser|verify (?:that )?you are (?:a )?human|attention required|captcha|hcaptcha|recaptcha|human verification|are you a robot)/i;
-const CODE_ALIASES: Record<string, OmniErrorCode> = {
+const CODE_ALIASES: Record<string, AnyErrorCode> = {
   stale_element: "stale_ref",
   stale_ref: "stale_ref",
   element_not_found: "not_found",
@@ -150,13 +151,13 @@ const CODE_ALIASES: Record<string, OmniErrorCode> = {
   verification_failed: "verification_failed",
   session_conflict: "session_conflict"
 };
-const challengeError = (detail = "Human-verification challenge detected."): OmniError =>
-  new OmniError("challenge_detected", detail, {
-    hint: "Stop and ask the user to complete the challenge; omni-use never bypasses CAPTCHAs.",
+const challengeError = (detail = "Human-verification challenge detected."): AnyError =>
+  new AnyError("challenge_detected", detail, {
+    hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs.",
     sideEffectDelivered: "no"
   });
-function mapError(input: unknown): OmniError {
-  if (input instanceof OmniError) return input;
+function mapError(input: unknown): AnyError {
+  if (input instanceof AnyError) return input;
   let message = "mobile-mcp error";
   let raw = "";
   if (typeof input === "string") message = input;
@@ -172,9 +173,9 @@ function mapError(input: unknown): OmniError {
   const hay = `${raw} ${message}`;
   if (CHALLENGE_RE.test(hay)) return challengeError(message);
   const lc = raw.toLowerCase();
-  let code: OmniErrorCode | undefined =
+  let code: AnyErrorCode | undefined =
     CODE_ALIASES[lc] ??
-    ((OMNI_ERROR_CODES as readonly string[]).includes(lc) ? (lc as OmniErrorCode) : undefined);
+    ((ANY_ERROR_CODES as readonly string[]).includes(lc) ? (lc as AnyErrorCode) : undefined);
   if (code === undefined) {
     const t = hay.toLowerCase();
     code = /timed?\s*out|timeout/.test(t)
@@ -195,7 +196,7 @@ function mapError(input: unknown): OmniError {
                     ? "invalid_argument"
                     : "internal_error";
   }
-  return new OmniError(code, message);
+  return new AnyError(code, message);
 }
 
 function rect(raw: unknown): { x: number; y: number; width: number; height: number } | undefined {
@@ -587,7 +588,8 @@ export interface ResolvedMobileMcpBin {
   bundled: boolean;
 }
 
-const MOBILE_MCP_BIN_ENV = "OMNI_USE_MOBILE_MCP_BIN";
+const MOBILE_MCP_BIN_ENV = "ANY_USE_MOBILE_MCP_BIN";
+const LEGACY_MOBILE_MCP_BIN_ENV = "OMNI_USE_MOBILE_MCP_BIN";
 
 /** Resolve the bundled `@mobilenext/mobile-mcp` entrypoint (or explicit override). */
 export function resolveMobileMcpBin(options: MobileDriverOptions = {}): ResolvedMobileMcpBin | null {
@@ -599,7 +601,7 @@ export function resolveMobileMcpBin(options: MobileDriverOptions = {}): Resolved
       bundled: false
     };
   }
-  const raw = options.env?.[MOBILE_MCP_BIN_ENV] ?? process.env[MOBILE_MCP_BIN_ENV];
+  const raw = readEnvWithFallback(MOBILE_MCP_BIN_ENV, LEGACY_MOBILE_MCP_BIN_ENV, options.env, true);
   if (typeof raw === "string" && raw.trim() !== "") {
     const bin = raw.trim();
     if (/\.(?:[cm]?js)$/i.test(bin)) {
@@ -624,7 +626,7 @@ export interface MobileDriverCapabilities extends DriverCapabilities {
 
 const ACTIONS = ["click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus"];
 
-abstract class MobileBase implements OmniDriver {
+abstract class MobileBase implements AnyDriver {
   abstract readonly surface: "android" | "ios";
   readonly name = "mobile-mcp";
   protected readonly opts: MobileDriverOptions;
@@ -677,7 +679,7 @@ abstract class MobileBase implements OmniDriver {
 
   private async requireAvailable(): Promise<void> {
     if (!(await this.available())) {
-      throw new OmniError(
+      throw new AnyError(
         "unsupported_capability",
         `Official @mobilenext/mobile-mcp is not available for ${this.surface}.`,
         { hint: this.hint() }
@@ -719,7 +721,7 @@ abstract class MobileBase implements OmniDriver {
       installed,
       upstream: "@mobilenext/mobile-mcp",
       notes: installed
-        ? "Thin official wrapper around @mobilenext/mobile-mcp (bundled inside omni-use); no self-built ADB/uiautomator/simctl/WDA engine."
+        ? "Thin official wrapper around @mobilenext/mobile-mcp (bundled inside any-use); no self-built ADB/uiautomator/simctl/WDA engine."
         : `Official @mobilenext/mobile-mcp not found. ${this.hint()}`
     };
   }
@@ -727,7 +729,7 @@ abstract class MobileBase implements OmniDriver {
   private deviceId(target: ParsedTarget): string {
     if (this.surface === "android") {
       if (target.surface !== "android") {
-        throw new OmniError(
+        throw new AnyError(
           "invalid_argument",
           `AndroidDriver only supports android targets, got surface "${target.surface}".`
         );
@@ -735,7 +737,7 @@ abstract class MobileBase implements OmniDriver {
       return target.serial;
     }
     if (target.surface !== "ios") {
-      throw new OmniError(
+      throw new AnyError(
         "invalid_argument",
         `IosDriver only supports ios targets, got surface "${target.surface}".`
       );
@@ -792,14 +794,14 @@ abstract class MobileBase implements OmniDriver {
   private resolveRef(target: ParsedTarget, ref: string): A11yNode {
     const node = this.refs.get(this.key(target))?.get(ref);
     if (node === undefined) {
-      throw new OmniError(
+      throw new AnyError(
         "stale_ref",
         `Ref ${ref} is not in the latest snapshot for ${this.key(target)}.`,
         { hint: "Take a fresh snapshot and use a current @eN ref." }
       );
     }
     if (node.disabled === true) {
-      throw new OmniError(
+      throw new AnyError(
         "disabled",
         `Element ${ref} (${node.role}${node.name !== undefined ? ` "${node.name}"` : ""}) is disabled.`
       );
@@ -809,7 +811,7 @@ abstract class MobileBase implements OmniDriver {
 
   private requireRef(target: ParsedTarget, ref: string | undefined, kind: string): A11yNode {
     if (ref === undefined) {
-      throw new OmniError(
+      throw new AnyError(
         "invalid_argument",
         `act "${kind}" requires --ref from the latest snapshot.`,
         { hint: "Run snapshot first and pass one of its @eN refs." }
@@ -820,7 +822,7 @@ abstract class MobileBase implements OmniDriver {
 
   private center(node: A11yNode, ref: string | undefined): { x: number; y: number } {
     if (node.rect === undefined) {
-      throw new OmniError(
+      throw new AnyError(
         "invalid_argument",
         `Element ${ref ?? ""} has no bounds in the latest snapshot.`
       );
@@ -877,7 +879,7 @@ abstract class MobileBase implements OmniDriver {
       case "key": {
         const key = req.key ?? req.text;
         if (key === undefined) {
-          throw new OmniError("invalid_argument", `act "${req.kind}" requires --key.`);
+          throw new AnyError("invalid_argument", `act "${req.kind}" requires --key.`);
         }
         tool = "mobile_press_button";
         args = { device, button: key };
@@ -895,7 +897,7 @@ abstract class MobileBase implements OmniDriver {
       case "goto": {
         const url = req.url ?? req.text;
         if (url === undefined) {
-          throw new OmniError("invalid_argument", `act "${req.kind}" requires --url.`);
+          throw new AnyError("invalid_argument", `act "${req.kind}" requires --url.`);
         }
         tool = "mobile_open_url";
         args = { device, url };
@@ -909,11 +911,11 @@ abstract class MobileBase implements OmniDriver {
           tool = "mobile_launch_app";
           args = { device, packageName: req.text };
         } else {
-          throw new OmniError("invalid_argument", 'act "open" requires --url or --text (app id).');
+          throw new AnyError("invalid_argument", 'act "open" requires --url or --text (app id).');
         }
         break;
       default:
-        throw new OmniError(
+        throw new AnyError(
           "unsupported_capability",
           `Action kind "${req.kind}" is not mapped to mobile-mcp.`,
           {
@@ -940,7 +942,7 @@ abstract class MobileBase implements OmniDriver {
     if (req.gone !== undefined) conditions.push(`gone="${req.gone}"`);
     if (req.enabled !== undefined) conditions.push(`enabled="${req.enabled}"`);
     if (conditions.length === 0) {
-      throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled");
     }
     const timeoutMs = req.timeoutMs ?? 5000;
     const pollIntervalMs = req.pollIntervalMs ?? 100;
@@ -988,7 +990,7 @@ abstract class MobileBase implements OmniDriver {
       }
       const elapsed = now() - start;
       if (elapsed >= timeoutMs) {
-        throw new OmniError(
+        throw new AnyError(
           "wait_timeout",
           `Wait timed out after ${timeoutMs}ms: ${conditions.join(", ")}`,
           { hint: "Take a fresh snapshot to inspect the current screen." }
@@ -1006,7 +1008,7 @@ abstract class MobileBase implements OmniDriver {
     const result = await this.tool("mobile_take_screenshot", { device });
     const image = imageData(result);
     if (image === undefined) {
-      throw new OmniError(
+      throw new AnyError(
         "internal_error",
         "mobile-mcp mobile_take_screenshot returned no image data."
       );

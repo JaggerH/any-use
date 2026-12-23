@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { OmniError, parseTarget, resolveBundledNodeBin } from "@omni-use/core";
+import { AnyError, parseTarget, resolveBundledNodeBin } from "@any-use/core";
 import {
   BrowserDriver,
   resolveAgentBrowserBin,
@@ -84,13 +84,13 @@ describe("bundled upstream engine resolution", () => {
       prefixArgs: [],
       bundled: false
     });
-    expect(resolveAgentBrowserBin({ env: { OMNI_USE_AGENT_BROWSER_BIN: "/opt/agent-browser" } })).toEqual({
+    expect(resolveAgentBrowserBin({ env: { ANY_USE_AGENT_BROWSER_BIN: "/opt/agent-browser" } })).toEqual({
       bin: "/opt/agent-browser",
       prefixArgs: [],
       bundled: false
     });
     expect(
-      resolveChromeDevtoolsMcpBin({ env: { OMNI_USE_CHROME_DEVTOOLS_MCP_BIN: "/opt/cdt.js" } })
+      resolveChromeDevtoolsMcpBin({ env: { ANY_USE_CHROME_DEVTOOLS_MCP_BIN: "/opt/cdt.js" } })
     ).toMatchObject({
       command: process.execPath,
       args: ["--autoConnect"],
@@ -284,7 +284,7 @@ describe("BrowserDriver new primitives: agent-browser upstream", () => {
     }));
     await expect(
       driver.act(parseTarget("browser:chrome:t1"), { kind: "eval", expression: "document.title" })
-    ).rejects.toBeInstanceOf(OmniError);
+    ).rejects.toBeInstanceOf(AnyError);
     await expect(
       driver.act(parseTarget("browser:chrome:t1"), { kind: "eval", expression: "document.title" })
     ).rejects.toMatchObject({ code: "challenge_detected" });

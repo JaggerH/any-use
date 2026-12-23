@@ -2,7 +2,7 @@ import {
   ACT_KINDS,
   HandlePinTable,
   INTERACTIVE_ROLES,
-  OmniError,
+  AnyError,
   buildSnapshot,
   formatTarget,
   parseTarget,
@@ -15,7 +15,7 @@ import {
   type HandlePin,
   type HandlePinInput,
   type HandlePinTableStats,
-  type OmniDriver,
+  type AnyDriver,
   type ParsedTarget,
   type ScreenshotRequest,
   type ScreenshotResult,
@@ -24,7 +24,7 @@ import {
   type SnapshotState,
   type WaitRequest,
   type WaitResult
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   DESKTOP_INSTALL_HINTS,
   UNSUPPORTED_ENGINE_HINT,
@@ -114,7 +114,7 @@ function sleep(ms: number): Promise<void> {
 function normalizeRef(ref: string): string {
   const trimmed = ref.trim();
   if (!REF_PATTERN.test(trimmed)) {
-    throw new OmniError("invalid_argument", `Invalid ref "${ref}"`, {
+    throw new AnyError("invalid_argument", `Invalid ref "${ref}"`, {
       hint: "Refs come from snapshot output and look like @e1, @e2, ..."
     });
   }
@@ -123,7 +123,7 @@ function normalizeRef(ref: string): string {
 
 function requireDesktopTarget(target: ParsedTarget): DesktopTarget {
   if (target.surface !== "desktop") {
-    throw new OmniError("invalid_argument", `Desktop driver cannot handle ${target.surface} target`, {
+    throw new AnyError("invalid_argument", `Desktop driver cannot handle ${target.surface} target`, {
       hint: "Use desktop:app/<name> or desktop:window/<id>."
     });
   }
@@ -197,7 +197,7 @@ function findNodeByKey(nodes: A11yNode[], key: string): A11yNode | undefined {
 }
 
 /**
- * Desktop accessibility driver implementing OmniDriver for
+ * Desktop accessibility driver implementing AnyDriver for
  * `desktop:app/<name>` and `desktop:window/<id>` targets.
  *
  * Background-first: it is a thin wrapper over official upstream desktop
@@ -205,7 +205,7 @@ function findNodeByKey(nodes: A11yNode[], key: string): A11yNode | undefined {
  * genuinely need foreground coordinates/input fail with `background_unavailable`
  * unless the caller explicitly passes `foreground: true`.
  */
-export class DesktopA11yDriver implements OmniDriver {
+export class DesktopA11yDriver implements AnyDriver {
   readonly surface = "desktop" as const;
   readonly name = "desktop-a11y";
   private readonly options: DesktopA11yDriverOptions;
@@ -320,7 +320,7 @@ export class DesktopA11yDriver implements OmniDriver {
       backend: backend.kind,
       installed: true,
       installHints: [...DESKTOP_INSTALL_HINTS],
-      notes: `Official desktop engine (${backend.kind}) on ${backend.platform} (bundled engines ship inside omni-use); background-first with explicit foreground opt-in.`
+      notes: `Official desktop engine (${backend.kind}) on ${backend.platform} (bundled engines ship inside any-use); background-first with explicit foreground opt-in.`
     };
   }
 
@@ -377,7 +377,7 @@ export class DesktopA11yDriver implements OmniDriver {
       const normalized = normalizeRef(opts.rootRef);
       const stored = this.lastSnapshots.get(canonical);
       if (stored === undefined) {
-        throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve root ${normalized}.`, {
+        throw new AnyError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve root ${normalized}.`, {
           retryable: true,
           hint: "Run snapshot first and use one of its returned @eN refs as rootRef."
         });
@@ -386,14 +386,14 @@ export class DesktopA11yDriver implements OmniDriver {
       const node = stored.refNodes.get(normalized);
       const key = entry?.key ?? node?.key;
       if (entry === undefined || node === undefined || key === undefined) {
-        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+        throw new AnyError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
           retryable: true,
           hint: "Take a fresh snapshot and pass one of its current @eN refs as rootRef."
         });
       }
       const match = /^cli-index-(\d+)$/.exec(key);
       if (match === null) {
-        throw new OmniError("stale_ref", `Ref ${normalized} cannot be used as a subtree root for ${canonical}.`, {
+        throw new AnyError("stale_ref", `Ref ${normalized} cannot be used as a subtree root for ${canonical}.`, {
           retryable: true,
           hint: "Use a ref from an Orca snapshot whose element index is cli-index-N."
         });
@@ -431,7 +431,7 @@ export class DesktopA11yDriver implements OmniDriver {
   ): { ref: string; node: A11yNode; key?: string; index?: number } | undefined {
     if (req.ref === undefined || req.ref.trim() === "") {
       if (required) {
-        throw new OmniError("invalid_argument", `"${req.kind}" requires "ref" (e.g. @e1 from snapshot)`, {
+        throw new AnyError("invalid_argument", `"${req.kind}" requires "ref" (e.g. @e1 from snapshot)`, {
           hint: "Run snapshot, then pass the [ref=@eN] of the target element."
         });
       }
@@ -442,7 +442,7 @@ export class DesktopA11yDriver implements OmniDriver {
     const stored = this.lastSnapshots.get(canonical);
     const pinned = this.handles.get(canonical, normalized);
     if (stored === undefined && pinned === null) {
-      throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
+      throw new AnyError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
         retryable: true,
         hint: "Run snapshot first and use the returned @eN refs."
       });
@@ -453,7 +453,7 @@ export class DesktopA11yDriver implements OmniDriver {
     if (pinned === null) {
       const entry = stored?.state.entries.find((item) => item.ref === normalized);
       if (entry === undefined) {
-        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+        throw new AnyError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
           retryable: true,
           hint: "Take a fresh snapshot and use its current @eN refs."
         });
@@ -465,7 +465,7 @@ export class DesktopA11yDriver implements OmniDriver {
       }
     }
     if (node === undefined && pinned === null) {
-      throw new OmniError(
+      throw new AnyError(
         "stale_ref",
         `Element referenced by ${normalized} is no longer present in the current tree for ${canonical}.`,
         {
@@ -526,7 +526,7 @@ export class DesktopA11yDriver implements OmniDriver {
         context: { ref: string; node: A11yNode; key?: string; index?: number } | undefined;
     recovery: NonNullable<ActResult["recovery"]>;
   } | null> {
-    if (!(error instanceof OmniError)) return null;
+    if (!(error instanceof AnyError)) return null;
     if (error.code !== "stale_ref" && error.code !== "not_found") return null;
     if (error.sideEffectDelivered !== "no") return null;
     if (!req.ref || !SAFE_STALE_REF_RECOVERY_KINDS.has(req.kind)) return null;
@@ -600,19 +600,19 @@ export class DesktopA11yDriver implements OmniDriver {
     const backend = await this.requireBackend();
     const kind = req.kind;
     if (typeof kind !== "string" || kind.trim() === "") {
-      throw new OmniError("invalid_argument", 'act requires a non-empty "kind"', {
+      throw new AnyError("invalid_argument", 'act requires a non-empty "kind"', {
         hint: `Supported desktop actions: ${SUPPORTED_DESKTOP_ACTIONS.join(", ")}`
       });
     }
     if (!(SUPPORTED_DESKTOP_ACTIONS as readonly string[]).includes(kind)) {
       if ((ACT_KINDS as readonly string[]).includes(kind)) {
-        throw new OmniError("unsupported_capability", `Desktop driver does not support action kind "${kind}".`, {
+        throw new AnyError("unsupported_capability", `Desktop driver does not support action kind "${kind}".`, {
           retryable: false,
           sideEffectDelivered: "no",
           hint: `Supported desktop actions: ${SUPPORTED_DESKTOP_ACTIONS.join(", ")}`
         });
       }
-      throw new OmniError("invalid_argument", `Unsupported action kind "${kind}"`, {
+      throw new AnyError("invalid_argument", `Unsupported action kind "${kind}"`, {
         hint: `Supported desktop actions: ${SUPPORTED_DESKTOP_ACTIONS.join(", ")}`
       });
     }
@@ -628,19 +628,19 @@ export class DesktopA11yDriver implements OmniDriver {
         break;
       case "type": {
         if (req.text === undefined) {
-          throw new OmniError("invalid_argument", '"type" requires "text"', {
+          throw new AnyError("invalid_argument", '"type" requires "text"', {
             hint: 'Example: act desktop:app/Notes type --ref @e1 --text "hello"'
           });
         }
         if (req.text.length === 0) {
-          throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
+          throw new AnyError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
         }
         resolved = this.resolveTargetRef(desktop, req, true);
         break;
       }
       case "fill": {
         if (req.text === undefined) {
-          throw new OmniError("invalid_argument", '"fill" requires "text"', {
+          throw new AnyError("invalid_argument", '"fill" requires "text"', {
             hint: 'Example: act desktop:app/Notes fill --ref @e1 --text "hello"'
           });
         }
@@ -651,7 +651,7 @@ export class DesktopA11yDriver implements OmniDriver {
       case "key": {
         const keyName = (req.key ?? req.text ?? "").trim();
         if (keyName === "") {
-          throw new OmniError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`, {
+          throw new AnyError("invalid_argument", `${kind} requires "key" (e.g. Enter, Tab, Escape)`, {
             hint: `Example: act desktop:app/Notes ${kind} --key Enter`
           });
         }
@@ -661,13 +661,13 @@ export class DesktopA11yDriver implements OmniDriver {
       case "scroll": {
         const direction = req.direction ?? "down";
         if (direction !== "up" && direction !== "down" && direction !== "left" && direction !== "right") {
-          throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`, {
+          throw new AnyError("invalid_argument", `Invalid scroll direction "${String(direction)}"`, {
             hint: "Use one of: up, down, left, right"
           });
         }
         const amount = req.amount ?? 300;
         if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-          throw new OmniError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
+          throw new AnyError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
         }
         resolved = this.resolveTargetRef(desktop, req, false);
         break;
@@ -755,20 +755,20 @@ export class DesktopA11yDriver implements OmniDriver {
     const hasGone = req.gone !== undefined;
     const hasEnabled = req.enabled !== undefined;
     if (!hasText && !hasGone && !hasEnabled) {
-      throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
+      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
         hint: 'Example: wait desktop:app/Notes --text "Saved" --timeout 3000'
       });
     }
-    if (hasText && req.text === "") throw new OmniError("invalid_argument", 'wait "text" must be non-empty');
-    if (hasGone && req.gone === "") throw new OmniError("invalid_argument", 'wait "gone" must be non-empty');
-    if (hasEnabled && req.enabled === "") throw new OmniError("invalid_argument", 'wait "enabled" must be non-empty');
+    if (hasText && req.text === "") throw new AnyError("invalid_argument", 'wait "text" must be non-empty');
+    if (hasGone && req.gone === "") throw new AnyError("invalid_argument", 'wait "gone" must be non-empty');
+    if (hasEnabled && req.enabled === "") throw new AnyError("invalid_argument", 'wait "enabled" must be non-empty');
     const timeoutMs = req.timeoutMs ?? this.options.defaultWaitTimeoutMs ?? 5000;
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
-      throw new OmniError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
+      throw new AnyError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
     }
     const pollIntervalMs = req.pollIntervalMs ?? this.options.defaultPollIntervalMs ?? 25;
     if (typeof pollIntervalMs !== "number" || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
-      throw new OmniError("invalid_argument", `pollIntervalMs must be a number > 0, got ${String(pollIntervalMs)}`);
+      throw new AnyError("invalid_argument", `pollIntervalMs must be a number > 0, got ${String(pollIntervalMs)}`);
     }
 
     const canonical = formatTarget(desktop);
@@ -782,14 +782,14 @@ export class DesktopA11yDriver implements OmniDriver {
       const normalized = normalizeRef(req.enabled as string);
       const stored = this.lastSnapshots.get(canonical);
       if (stored === undefined) {
-        throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
+        throw new AnyError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
           retryable: true,
           hint: "Run snapshot first."
         });
       }
       const entry = stored.state.entries.find((item) => item.ref === normalized);
       if (entry === undefined) {
-        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+        throw new AnyError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
           retryable: true,
           hint: "Take a fresh snapshot and retry."
         });
@@ -855,7 +855,7 @@ export class DesktopA11yDriver implements OmniDriver {
         return { satisfied: true, elapsedMs: Math.max(0, now - started), conditions, matched };
       }
       if (now >= deadline) {
-        throw new OmniError(
+        throw new AnyError(
           "wait_timeout",
           `Timed out after ${timeoutMs}ms waiting for ${conditions.join(" and ")}.`,
           {
@@ -874,7 +874,7 @@ export class DesktopA11yDriver implements OmniDriver {
     const desktop = requireDesktopTarget(target);
     const format = req.format ?? "png";
     if (format !== "png" && format !== "jpeg" && format !== "webp") {
-      throw new OmniError("invalid_argument", `Unsupported screenshot format "${String(format)}"`, {
+      throw new AnyError("invalid_argument", `Unsupported screenshot format "${String(format)}"`, {
         hint: "Use one of: png, jpeg, webp"
       });
     }

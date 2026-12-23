@@ -1,7 +1,7 @@
 {
-  "name": "@omni-use/driver-ios",
+  "name": "@any-use/driver-ios",
   "version": "0.1.0",
-  "description": "Thin official-upstream iOS driver for omni-use: wraps @mobilenext/mobile-mcp.",
+  "description": "Thin official-upstream iOS driver for any-use: wraps @mobilenext/mobile-mcp.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -21,7 +21,7 @@
   "dependencies": {
     "@mobilenext/mobile-mcp": "^1.0.23",
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@omni-use/core": "workspace:*"
+    "@any-use/core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

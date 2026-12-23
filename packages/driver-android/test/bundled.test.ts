@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveBundledNodeBin } from "@omni-use/core";
+import { resolveBundledNodeBin } from "@any-use/core";
 import { resolveMobileMcpBin } from "../src/index.js";
 
 describe("bundled @mobilenext/mobile-mcp resolution", () => {
@@ -25,7 +25,7 @@ describe("bundled @mobilenext/mobile-mcp resolution", () => {
       prefixArgs: [],
       bundled: false
     });
-    expect(resolveMobileMcpBin({ env: { OMNI_USE_MOBILE_MCP_BIN: "/opt/mobile/index.js" } })).toMatchObject({
+    expect(resolveMobileMcpBin({ env: { ANY_USE_MOBILE_MCP_BIN: "/opt/mobile/index.js" } })).toMatchObject({
       command: process.execPath,
       args: [],
       bundled: false

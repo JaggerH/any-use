@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { RunningRelayServer } from "@omni-use/relay";
+import type { RunningRelayServer } from "@any-use/relay";
 import { runCli, type CliIO } from "../src/index.js";
 
 const cleanups: Array<() => void> = [];
@@ -24,15 +24,20 @@ function createContext(extraEnv: NodeJS.ProcessEnv = {}): {
     env: {
       ...process.env,
       ...extraEnv,
-      OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json"),
-      OMNI_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
-      OMNI_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
+      ANY_USE_SESSIONS_FILE: join(dir, "sessions.json"),
+      ANY_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
+      ANY_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
     },
     homeDir: dir
   };
+  delete io.env.ANY_USE_RELAYS;
+  delete io.env.ANY_USE_CDP_URL;
+  delete io.env.ANY_USE_BROWSER_ENGINE;
   delete io.env.OMNI_USE_RELAYS;
   delete io.env.OMNI_USE_CDP_URL;
   delete io.env.OMNI_USE_BROWSER_ENGINE;
+  if (!("ANY_USE_ALLOW_EVAL" in extraEnv)) delete io.env.ANY_USE_ALLOW_EVAL;
+  if (!("ANY_USE_UPLOAD_DIRS" in extraEnv)) delete io.env.ANY_USE_UPLOAD_DIRS;
   if (!("OMNI_USE_ALLOW_EVAL" in extraEnv)) delete io.env.OMNI_USE_ALLOW_EVAL;
   if (!("OMNI_USE_UPLOAD_DIRS" in extraEnv)) delete io.env.OMNI_USE_UPLOAD_DIRS;
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -165,7 +170,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(outsideUpload.error).toMatchObject({ code: "permission_denied" });
   });
 
-  it("honors OMNI_USE_ALLOW_EVAL and OMNI_USE_UPLOAD_DIRS environment variables", async () => {
+  it("honors ANY_USE_ALLOW_EVAL and ANY_USE_UPLOAD_DIRS environment variables", async () => {
     const root = mkdtempSync(join(os.tmpdir(), "omni-cli-env-upload-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const allowed = join(root, "allowed");
@@ -178,8 +183,8 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
       await server?.close();
     });
     const ctx = createContext({
-      OMNI_USE_ALLOW_EVAL: "1",
-      OMNI_USE_UPLOAD_DIRS: allowed
+      ANY_USE_ALLOW_EVAL: "1",
+      ANY_USE_UPLOAD_DIRS: allowed
     });
     ctx.io.onRelayServer = (running) => {
       server = running;

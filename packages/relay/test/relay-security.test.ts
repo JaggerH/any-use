@@ -2,8 +2,8 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createMockRouter } from "@omni-use/core";
-import { RemoteRelayClient, startRelayServer, type RunningRelayServer } from "@omni-use/relay";
+import { createMockRouter } from "@any-use/core";
+import { RemoteRelayClient, startRelayServer, type RunningRelayServer } from "@any-use/relay";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -36,7 +36,7 @@ describe("relay default-safe eval/upload security", () => {
         code: "permission_denied",
         message: "In-page JS evaluation (eval) is disabled by default.",
         sideEffectDelivered: "no",
-        hint: "Start relay/mcp with --allow-eval or set OMNI_USE_ALLOW_EVAL=1."
+        hint: "Start relay/mcp with --allow-eval or set ANY_USE_ALLOW_EVAL=1."
       });
     }
 
@@ -51,7 +51,7 @@ describe("relay default-safe eval/upload security", () => {
         code: "permission_denied",
         message: "File upload requires an explicit allowed directory.",
         sideEffectDelivered: "no",
-        hint: "Pass --upload-dir <dir> or set OMNI_USE_UPLOAD_DIRS."
+        hint: "Pass --upload-dir <dir> or set ANY_USE_UPLOAD_DIRS."
       });
     }
   });

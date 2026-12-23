@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { OmniRouter, createMockRouter, type OmniEnvelope } from "@omni-use/core";
-import { startRelayServer, type RunningRelayServer } from "@omni-use/relay";
+import { AnyRouter, createMockRouter, type AnyEnvelope } from "@any-use/core";
+import { startRelayServer, type RunningRelayServer } from "@any-use/relay";
 import { registerDefaultDrivers, runCli, type CliIO } from "../src/index.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -39,18 +39,21 @@ function createCliContext(options: { homeDir?: string; env?: NodeJS.ProcessEnv }
     env: {
       ...process.env,
       ...(options.env ?? {}),
-      OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json"),
-      OMNI_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
-      OMNI_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
+      ANY_USE_SESSIONS_FILE: join(dir, "sessions.json"),
+      ANY_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
+      ANY_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
     },
     homeDir
   };
+  delete io.env.ANY_USE_RELAYS;
+  delete io.env.ANY_USE_CDP_URL;
+  delete io.env.ANY_USE_BROWSER_ENGINE;
   delete io.env.OMNI_USE_RELAYS;
   delete io.env.OMNI_USE_CDP_URL;
   delete io.env.OMNI_USE_BROWSER_ENGINE;
-  if (options.env && "OMNI_USE_RELAYS" in options.env) {
-    const relayEnv = options.env.OMNI_USE_RELAYS;
-    if (relayEnv !== undefined) io.env.OMNI_USE_RELAYS = relayEnv;
+  if (options.env && "ANY_USE_RELAYS" in options.env) {
+    const relayEnv = options.env.ANY_USE_RELAYS;
+    if (relayEnv !== undefined) io.env.ANY_USE_RELAYS = relayEnv;
   }
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   return {
@@ -67,7 +70,7 @@ function createCliContext(options: { homeDir?: string; env?: NodeJS.ProcessEnv }
 }
 
 function writeRelaysFile(homeDir: string, relays: Record<string, unknown>): void {
-  const dir = join(homeDir, ".config", "omni-use");
+  const dir = join(homeDir, ".config", "any-use");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "relays.json"), `${JSON.stringify(relays, null, 2)}\n`, "utf8");
 }
@@ -83,8 +86,8 @@ async function startMockRelay(token: string): Promise<RunningRelayServer> {
   return running;
 }
 
-function parseJson<T = Record<string, unknown>>(text: string): OmniEnvelope<T> {
-  return JSON.parse(text) as OmniEnvelope<T>;
+function parseJson<T = Record<string, unknown>>(text: string): AnyEnvelope<T> {
+  return JSON.parse(text) as AnyEnvelope<T>;
 }
 
 describe("CLI router lifecycle", () => {
@@ -109,7 +112,7 @@ describe("CLI router lifecycle", () => {
 });
 
 describe("relays.json auto-load and multi-host targets", () => {
-  it("auto-loads ~/.config/omni-use/relays.json and forwards --host to that relay", async () => {
+  it("auto-loads ~/.config/any-use/relays.json and forwards --host to that relay", async () => {
     const relay = await startMockRelay("s3cret");
     const ctx = createCliContext();
     writeRelaysFile(ctx.io.homeDir, {
@@ -156,10 +159,10 @@ describe("relays.json auto-load and multi-host targets", () => {
     });
   });
 
-  it("prefers OMNI_USE_RELAYS over the relays.json file", async () => {
+  it("prefers ANY_USE_RELAYS over the relays.json file", async () => {
     const relay = await startMockRelay("s3cret");
     const ctx = createCliContext({
-      env: { OMNI_USE_RELAYS: JSON.stringify({ envhost: { url: relay.url, token: "s3cret" } }) }
+      env: { ANY_USE_RELAYS: JSON.stringify({ envhost: { url: relay.url, token: "s3cret" } }) }
     });
     writeRelaysFile(ctx.io.homeDir, {
       cortana: { url: relay.url, token: "s3cret" }
@@ -208,7 +211,7 @@ describe("relays.json auto-load and multi-host targets", () => {
     writeRelaysFile(ctx.io.homeDir, {
       cortana: { url: relay.url, token: "s3cret" }
     });
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     registerDefaultDrivers(router, { env: {}, homeDir: ctx.io.homeDir });
     try {
       const envelope = await router.targets({ host: "cortana", includeCapabilities: true });

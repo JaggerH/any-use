@@ -1,5 +1,5 @@
 import type { SnapshotRefInfo, SnapshotView } from "./envelope.js";
-import { OmniError } from "./errors.js";
+import { AnyError } from "./errors.js";
 
 export interface A11yRect {
   x: number;
@@ -257,7 +257,7 @@ function formatNodeText(rec: AnnotatedNode): string {
 function validatePositiveInt(name: string, value: number | undefined, allowZero: boolean): void {
   if (value === undefined) return;
   if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < (allowZero ? 0 : 1)) {
-    throw new OmniError("invalid_argument", `${name} must be an integer ${allowZero ? ">= 0" : ">= 1"}, got ${String(value)}`);
+    throw new AnyError("invalid_argument", `${name} must be an integer ${allowZero ? ">= 0" : ">= 1"}, got ${String(value)}`);
   }
 }
 
@@ -300,12 +300,12 @@ function countRawSubtree(nodes: A11yNode[] | undefined): number {
  */
 export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): SnapshotBuildResult {
   if (!Array.isArray(nodes)) {
-    throw new OmniError("invalid_argument", "buildSnapshot expects an array of A11yNode roots");
+    throw new AnyError("invalid_argument", "buildSnapshot expects an array of A11yNode roots");
   }
   validatePositiveInt("maxNodes", opts.maxNodes, false);
   validatePositiveInt("maxDepth", opts.maxDepth, false);
   if (opts.query !== undefined && typeof opts.query !== "string") {
-    throw new OmniError("invalid_argument", "query must be a string");
+    throw new AnyError("invalid_argument", "query must be a string");
   }
 
   const usedIds = new Set<string>();
@@ -334,7 +334,7 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     const annotated: AnnotatedNode[] = [];
     for (const node of siblings) {
       if (!node || typeof node.role !== "string" || node.role.length === 0) {
-        throw new OmniError("invalid_argument", "Every A11yNode must have a non-empty role string");
+        throw new AnyError("invalid_argument", "Every A11yNode must have a non-empty role string");
       }
       const roleKey = node.role.toLowerCase();
       const ordinal = roleOrdinals.get(roleKey) ?? 0;

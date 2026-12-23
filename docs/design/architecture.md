@@ -1,14 +1,14 @@
-# omni-use Architecture (M1 Design Record)
+# any-use Architecture (M1 Design Record)
 
 > Status: M1 design baseline. License: **MITNC-1.0 (MIT + NO CLAUDE License, LicenseRef-MITNC-1.0)** — see [`LICENSE`](../../LICENSE).
 
-`omni-use` is a minimal, host-agnostic **agent execution scaffold** for four surfaces — Browser, Desktop, Android and iOS — exposed through **six atomic verbs**:
+`any-use` is a minimal, host-agnostic **agent execution scaffold** for four surfaces — Browser, Desktop, Android and iOS — exposed through **six atomic verbs**:
 
 ```
 targets   snapshot   act   wait   screenshot   session
 ```
 
-It deliberately has **no brain, no inbox, no website recipes, and no self-built Chrome extension**. Agents keep their own reasoning loop; `omni-use` supplies a small, predictable, machine-readable execution layer with one Target URI grammar, one accessibility-tree snapshot model, one JSON envelope, one error taxonomy, and two entrypoints: **CLI + one-page `SKILL.md`** and a **strict 6-tool MCP server** (stdio + Streamable HTTP).
+It deliberately has **no brain, no inbox, no website recipes, and no self-built Chrome extension**. Agents keep their own reasoning loop; `any-use` supplies a small, predictable, machine-readable execution layer with one Target URI grammar, one accessibility-tree snapshot model, one JSON envelope, one error taxonomy, and two entrypoints: **CLI + one-page `SKILL.md`** and a **strict 6-tool MCP server** (stdio + Streamable HTTP).
 
 ---
 
@@ -16,16 +16,16 @@ It deliberately has **no brain, no inbox, no website recipes, and no self-built 
 
 1. **Verbs, not apps.** The protocol never knows about "Gmail" or "checkout flows". It only knows targets, trees, actions, waits, screenshots and leases.
 2. **CLI-first, skill-second, MCP-third.** A single CLI invocation is the smallest possible context footprint for an agent; a one-page `SKILL.md` teaches the loop; MCP is a strict, tiny projection of the same router for MCP-only hosts.
-3. **One envelope, every path.** CLI `--json`, MCP tool results and JS API returns share `OmniEnvelope<T>` and the same 16 error codes.
+3. **One envelope, every path.** CLI `--json`, MCP tool results and JS API returns share `AnyEnvelope<T>` and the same 16 error codes.
 4. **Observation before action.** Refs (`@e1`, `@e2`, …) are only valid for the latest snapshot of a target. Stale refs fail loudly with `stale_ref` and a hint to re-snapshot.
 5. **Declarative waits.** No `sleep` loops; `wait` blocks on tree predicates (`text`, `gone`, `enabled`) with a timeout and a machine-readable `wait_timeout`.
 6. **Safety is in the schema.** `sideEffectDelivered` is attached to every error; `challenge_detected` and `needs_login` are terminal for automation; session leases prevent concurrent agents from trampling the same target.
-7. **Driver parity.** Every surface implements the same `OmniDriver` interface; the `MockDriver` exercises the full contract offline and in CI.
+7. **Driver parity.** Every surface implements the same `AnyDriver` interface; the `MockDriver` exercises the full contract offline and in CI.
 8. **Thin official upstream wrappers.** Platform drivers never re-implement low-level engines (CDP/AX trees, OS accessibility, uiautomator XML, simctl/WDA). They are thin adapters over official or mainstream upstream engines and only normalize I/O, refs, diffs, envelopes and errors.
 
 ### Non-goals (M1)
 
-- No LLM calls, planning, memory, task inbox, or website-specific recipes inside `omni-use`.
+- No LLM calls, planning, memory, task inbox, or website-specific recipes inside `any-use`.
 - No hand-rolled browser/desktop/mobile engines — no custom CDP client, AX tree reimplementation, uiautomator XML parser, simctl driver or WDA client. Drivers are thin wrappers over official/mainstream upstreams (see §2).
 - No Chrome extension, no browser automation framework dependency, no bundled Chromium download.
 - No remote multi-tenant service; `remote:<host>/<target>` is a **protocol-level routing prefix** whose relay transport lands in M3.
@@ -34,7 +34,7 @@ It deliberately has **no brain, no inbox, no website recipes, and no self-built 
 
 ## 2. Thin Official Upstream Wrapper Philosophy
 
-omni-use deliberately **does not hand-roll low-level platform engines**. CDP/AX trees, OS accessibility APIs, Android uiautomator XML and iOS `simctl`/WebDriverAgent move quickly upstream; maintaining a partial reimplementation creates permanent drift and high maintenance cost. Every platform driver is therefore a **thin adapter** that normalizes an official/mainstream upstream engine into the six-verb `OmniDriver` contract (`@eN` refs, incremental `treeDiff`, envelopes and the 16-code error taxonomy).
+any-use deliberately **does not hand-roll low-level platform engines**. CDP/AX trees, OS accessibility APIs, Android uiautomator XML and iOS `simctl`/WebDriverAgent move quickly upstream; maintaining a partial reimplementation creates permanent drift and high maintenance cost. Every platform driver is therefore a **thin adapter** that normalizes an official/mainstream upstream engine into the six-verb `AnyDriver` contract (`@eN` refs, incremental `treeDiff`, envelopes and the 16-code error taxonomy).
 
 | Surface | Official/mainstream upstream(s) | Thin wrapper responsibilities |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ omni-use deliberately **does not hand-roll low-level platform engines**. CDP/AX 
 Rules for every driver package:
 
 - **No self-built engine.** Do not ship a custom CDP client, AX tree adapter, XML dump parser, `simctl` wrapper or WDA session manager. If an upstream tool is missing, report `installed: false` and give copy-paste setup commands instead of falling back to a partial engine.
-- **Map, don't reimplement.** Wrappers only translate upstream JSON/text payloads into `@omni-use/core` types (`DriverTargetInfo`, `SnapshotBuildResult`, `ActResult`, `WaitResult`, `ScreenshotResult`, `OmniError`). Snapshot trees are rendered through the core `buildSnapshot` so `@eN` refs, query filtering and incremental `treeDiff` stay uniform.
+- **Map, don't reimplement.** Wrappers only translate upstream JSON/text payloads into `@any-use/core` types (`DriverTargetInfo`, `SnapshotBuildResult`, `ActResult`, `WaitResult`, `ScreenshotResult`, `AnyError`). Snapshot trees are rendered through the core `buildSnapshot` so `@eN` refs, query filtering and incremental `treeDiff` stay uniform.
 - **Injectable I/O for offline tests.** Command and MCP boundaries are injectable (`ExecCommandFn` defaulting to `execFile`, `McpToolCaller` usable with MCP `InMemoryTransport`). All tests are pure mocks/fake local subprocesses or in-memory MCP servers — zero real browsers, phones or network.
 - **Honest capability probing.** `capabilities()` auto-detects local `agent-browser` and `chrome-devtools-mcp` (or `@mobilenext/mobile-mcp` for mobile), reporting `installed: true/false`, the selected upstream, permissions and official install commands (`npm i -g agent-browser`, `npx -y chrome-devtools-mcp@latest --autoConnect`, `npx -y @mobilenext/mobile-mcp@latest`). Browser notes also point at `chrome://inspect/#remote-debugging`.
 - **No challenge bypass.** Upstream `challenge_detected` / human-verification pages are passed through as non-retryable `challenge_detected` errors with `sideEffectDelivered: "no"`.
@@ -55,7 +55,7 @@ Rules for every driver package:
 
 ## 3. Target URI Specification
 
-Every verb operates on a **Target URI** string. Parsing is strict and deterministic; malformed input always yields `OmniError('invalid_argument')`.
+Every verb operates on a **Target URI** string. Parsing is strict and deterministic; malformed input always yields `AnyError('invalid_argument')`.
 
 ### Grammar
 
@@ -136,7 +136,7 @@ Capture image bytes for visual verification.
 
 - Request: `{ target, fullPage?, format?: "png" | "jpeg" | "webp", sessionId? }`.
 - Success data: `{ data: base64, mimeType, format, width, height }`.
-- CLI saves to `--out <file>` or `./omni-use-screenshot.<format>` and includes `savedTo` in `--json` output.
+- CLI saves to `--out <file>` or `./any-use-screenshot.<format>` and includes `savedTo` in `--json` output.
 
 ### `session`
 Coordinate multi-agent access through leases.
@@ -145,12 +145,12 @@ Coordinate multi-agent access through leases.
 - `acquire`: reserves the canonical target for a `sessionId` (generated `s_<hex>` if omitted) with a TTL (default 300 000 ms). Conflicting acquire or operations without the owning `sessionId` fail with `session_conflict`.
 - `release`: frees by `sessionId` (and optional matching `target`) or by `target`.
 - `list` / `status`: introspect active (non-expired) leases.
-- `SessionLeaseManager` supports in-memory and JSON-file stores; the CLI uses a file store (`~/.omni-use/sessions.json`, override `OMNI_USE_SESSIONS_FILE`) so leases span processes.
+- `SessionLeaseManager` supports in-memory and JSON-file stores; the CLI uses a file store (`~/.any-use/sessions.json`, override `ANY_USE_SESSIONS_FILE`) so leases span processes.
 
 ### Driver interface (`packages/core/src/driver.ts`)
 
 ```ts
-interface OmniDriver {
+interface AnyDriver {
   readonly surface: "browser" | "desktop" | "android" | "ios";
   readonly name?: string;
   capabilities(): DriverCapabilities | Promise<DriverCapabilities>;
@@ -163,7 +163,7 @@ interface OmniDriver {
 }
 ```
 
-`OmniRouter` registers at most one driver per surface, routes by `ParsedTarget.surface`, enforces leases and capabilities, caches snapshot state, and converts **every** thrown error into a failure envelope.
+`AnyRouter` registers at most one driver per surface, routes by `ParsedTarget.surface`, enforces leases and capabilities, caches snapshot state, and converts **every** thrown error into a failure envelope.
 
 ---
 
@@ -172,12 +172,12 @@ interface OmniDriver {
 All machine-readable paths emit:
 
 ```ts
-type OmniEnvelope<T> =
+type AnyEnvelope<T> =
   | { ok: true; target?: string; data?: T; snapshot?: SnapshotView }
-  | { ok: false; target?: string; error: OmniErrorPayload };
+  | { ok: false; target?: string; error: AnyErrorPayload };
 
-interface OmniErrorPayload {
-  code: OmniErrorCode;
+interface AnyErrorPayload {
+  code: AnyErrorCode;
   message: string;
   retryable: boolean;
   sideEffectDelivered: "no" | "maybe" | "yes";
@@ -280,13 +280,13 @@ Rendering format (two spaces per depth level):
 3. **Changed attributes** — emit only `~ <indent><line>` lines for entries whose rendered text or depth changed.
 4. **Removed nodes** — emit `- <indent><previous line>` lines for entries absent from the current tree (a removal range). Removals that change surviving parent links/reorderings trigger the full-tree fallback above.
 
-Ref renumbering after removal appears as `~` lines because the ref suffix is part of the rendered line. The router strips internal `SnapshotState` from envelopes and persists it via a `SnapshotCacheStore` (`MemorySnapshotCacheStore` for long-lived processes; `FileSnapshotCacheStore` in the CLI at `~/.omni-use/snapshot-cache.json`, override `OMNI_USE_SNAPSHOT_CACHE_FILE`) so `treeDiff` works across CLI invocations.
+Ref renumbering after removal appears as `~` lines because the ref suffix is part of the rendered line. The router strips internal `SnapshotState` from envelopes and persists it via a `SnapshotCacheStore` (`MemorySnapshotCacheStore` for long-lived processes; `FileSnapshotCacheStore` in the CLI at `~/.any-use/snapshot-cache.json`, override `ANY_USE_SNAPSHOT_CACHE_FILE`) so `treeDiff` works across CLI invocations.
 
 ---
 
 ## 7. Structured Error Code Table
 
-`OmniError` extends `Error` with `{ code, message, retryable, sideEffectDelivered, hint? }`. Defaults:
+`AnyError` extends `Error` with `{ code, message, retryable, sideEffectDelivered, hint? }`. Defaults:
 
 | Code | Meaning | `retryable` | `sideEffectDelivered` | Typical agent action |
 | --- | --- | --- | --- | --- |
@@ -321,12 +321,12 @@ Unknown thrown values are normalized to `internal_error` with `sideEffectDeliver
 
 ### A. CLI + one-page `SKILL.md` (primary)
 
-- The CLI (`omni-use`) wraps `OmniRouter` and uses no heavy framework.
+- The CLI (`any-use`) wraps `AnyRouter` and uses no heavy framework.
 - JSON mode (`--json`) emits envelopes; human mode renders trees, target lists and concise status lines.
-- `omni-use skills print` prints the bundled `SKILL.md`; `omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]` installs it to `~/.claude/skills/omni-use`, `~/.codex/skills/omni-use`, `~/.orca/skills/omni-use` or `./.omni-use/skills/omni-use` (or an explicit directory).
+- `any-use skills print` prints the bundled `SKILL.md`; `any-use skills install [--agent claude|codex|orca|generic] [--dir <path>]` installs it to `~/.claude/skills/any-use`, `~/.codex/skills/any-use`, `~/.orca/skills/any-use` or `./.any-use/skills/any-use` (or an explicit directory).
 - `SKILL.md` is the single source of agent behavior: the `targets → snapshot → act → wait` loop, target grammar, CLI/MCP cheat sheet, diff semantics, error handling, no-`sleep`, no-bypass, destructive-action confirmation, lease guidance.
-- `omni-use mcp` starts the MCP server from the same package; the CLI build copies the repo-root `SKILL.md` into `packages/cli/dist/SKILL.md` so it is always readable from the published package.
-- `--mock` swaps in the offline `MockDriver` with persisted state (`~/.omni-use/mock-state.json`, override `OMNI_USE_MOCK_STATE_FILE`) so multi-command mock loops behave like a real target.
+- `any-use mcp` starts the MCP server from the same package; the CLI build copies the repo-root `SKILL.md` into `packages/cli/dist/SKILL.md` so it is always readable from the published package.
+- `--mock` swaps in the offline `MockDriver` with persisted state (`~/.any-use/mock-state.json`, override `ANY_USE_MOCK_STATE_FILE`) so multi-command mock loops behave like a real target.
 
 ### B. Strict 6-Tool MCP Server
 
@@ -334,17 +334,17 @@ Exactly six tools, no resources/prompts/extra convenience tools:
 
 | Tool | Parameters | Maps to |
 | --- | --- | --- |
-| `omni_targets` | `surface?`, `includeCapabilities?` | `router.targets` |
-| `omni_snapshot` | `target`, `interactive?`, `query?`, `maxNodes?`, `fullTree?`, `sessionId?` | `router.snapshot` |
-| `omni_act` | `target`, `kind`, `ref?`, `text?`, `url?`, `key?`, `direction?`, `amount?`, `foreground?`, `sessionId?` | `router.act` |
-| `omni_wait` | `target`, `text?`, `gone?`, `enabled?`, `timeoutMs?`, `sessionId?` | `router.wait` |
-| `omni_screenshot` | `target`, `fullPage?`, `format?`, `sessionId?` | `router.screenshot` |
-| `omni_session` | `op`, `target?`, `sessionId?`, `owner?`, `ttlMs?` | `router.session` |
+| `any_targets` | `surface?`, `includeCapabilities?` | `router.targets` |
+| `any_snapshot` | `target`, `interactive?`, `query?`, `maxNodes?`, `fullTree?`, `sessionId?` | `router.snapshot` |
+| `any_act` | `target`, `kind`, `ref?`, `text?`, `url?`, `key?`, `direction?`, `amount?`, `foreground?`, `sessionId?` | `router.act` |
+| `any_wait` | `target`, `text?`, `gone?`, `enabled?`, `timeoutMs?`, `sessionId?` | `router.wait` |
+| `any_screenshot` | `target`, `fullPage?`, `format?`, `sessionId?` | `router.screenshot` |
+| `any_session` | `op`, `target?`, `sessionId?`, `owner?`, `ttlMs?` | `router.session` |
 
 **Why only six?** Tool schemas dominate agent context. Every capability is expressible through the six verbs; richer tools (recipes, batch scripts, app-specific flows) are intentionally excluded. The server uses `@modelcontextprotocol/sdk` and supports:
 
-- **stdio** (default): `omni-use mcp`, `npx -y omni-use mcp` — works with `orca bot tools add`, Claude Code, Codex, Claude Desktop.
-- **Streamable HTTP**: `omni-use mcp --transport http --host 127.0.0.1 --port 8765`, endpoint `POST /mcp`. Default bind is loopback only. Each initialized MCP session gets its own `McpServer` + `StreamableHTTPServerTransport`; unknown session ids get `404`, non-POST without a session gets `400`.
+- **stdio** (default): `any-use mcp`, `npx -y any-use mcp` — works with `orca bot tools add`, Claude Code, Codex, Claude Desktop.
+- **Streamable HTTP**: `any-use mcp --transport http --host 127.0.0.1 --port 8765`, endpoint `POST /mcp`. Default bind is loopback only. Each initialized MCP session gets its own `McpServer` + `StreamableHTTPServerTransport`; unknown session ids get `404`, non-POST without a session gets `400`.
 - **Go `net/http` idle EOF mitigation**: Node's default `http.Server.keepAliveTimeout` is 5 s, which coincides with Go clients that reuse idle keep-alive connections and surface "EOF" on the next request (e.g. `orca bot tools add` probes). The HTTP server explicitly sets:
   - `server.keepAliveTimeout = 120_000`
   - `server.headersTimeout = 125_000`
@@ -354,13 +354,13 @@ Envelope serialization: tool handlers return `{ content: [{ type: "text", text: 
 
 ---
 
-## 9. Decoupling Boundary: omni-use ↔ Orca ↔ StreamLine
+## 9. Decoupling Boundary: any-use ↔ Orca ↔ StreamLine
 
 Three layers, strictly one-directional dependencies:
 
 ```
 ┌───────────────────────────────────────────────────────────────┐
-│ Layer C — Hosts & integrations (never imported by omni-use)   │
+│ Layer C — Hosts & integrations (never imported by any-use)   │
 │  Orca workspace/orchestration · StreamLine UI/bot · IDEs      │
 │  Own scheduling, memory, chat, inbox, approvals, rendering    │
 └───────────────▲───────────────────────────────▲───────────────┘
@@ -370,17 +370,17 @@ Three layers, strictly one-directional dependencies:
 │  CLI + SKILL.md · stdio MCP · Streamable HTTP MCP             │
 │  Envelope rendering · exit codes · session cache persistence  │
 └───────────────────────────────▲───────────────────────────────┘
-                                │ OmniRouter API (no host types)
+                                │ AnyRouter API (no host types)
 ┌───────────────────────────────┴───────────────────────────────┐
 │ Layer A — Protocol kernel + drivers (packages/core)           │
 │  Target URI · Envelope · Errors · Tree/treeDiff · Session     │
-│  Router · OmniDriver · MockDriver · thin upstream driver wrappers    │
+│  Router · AnyDriver · MockDriver · thin upstream driver wrappers    │
 └───────────────────────────────────────────────────────────────┘
 ```
 
-- **Layer A (`@omni-use/core`)** has zero knowledge of Orca, StreamLine, MCP, or CLI UX. It depends only on Node built-ins.
-- **Layer B (`@omni-use/mcp`, `omni-use` CLI)** adapts HTTP/stdio/argv to the router. It knows nothing about Orca's orchestration internals or StreamLine's UI.
-- **Layer C (Orca, StreamLine)** consumes only Target URIs, envelopes, error codes, CLI exit codes, or MCP tools. Orca can invoke the CLI directly (`omni-use ... --json`), attach the skill, or register the MCP server via `orca bot tools add` using `omni-use mcp` or the Streamable HTTP URL. StreamLine can connect over Streamable HTTP or stdio.
+- **Layer A (`@any-use/core`)** has zero knowledge of Orca, StreamLine, MCP, or CLI UX. It depends only on Node built-ins.
+- **Layer B (`@any-use/mcp`, `any-use` CLI)** adapts HTTP/stdio/argv to the router. It knows nothing about Orca's orchestration internals or StreamLine's UI.
+- **Layer C (Orca, StreamLine)** consumes only Target URIs, envelopes, error codes, CLI exit codes, or MCP tools. Orca can invoke the CLI directly (`any-use ... --json`), attach the skill, or register the MCP server via `orca bot tools add` using `any-use mcp` or the Streamable HTTP URL. StreamLine can connect over Streamable HTTP or stdio.
 - Contract stability: the six verbs, Target URI grammar, envelope fields and error codes are versioned; drivers and hosts can evolve independently. No "brain", inbox or website recipes leak into Layer A/B.
 
 ---
@@ -399,12 +399,12 @@ Three layers, strictly one-directional dependencies:
 ## 11. Package Layout
 
 ```
-packages/core           @omni-use/core    target, errors, envelope, tree, session, driver, router, mock-driver
-packages/mcp            @omni-use/mcp     createOmniMcpServer, startStdioServer, Streamable HTTP server
-packages/cli            omni-use          bin, CLI commands, SKILL.md bundling, skills install
-packages/driver-browser @omni-use/driver-browser  thin wrapper over agent-browser CLI / chrome-devtools-mcp
-packages/driver-android @omni-use/driver-android  thin wrapper over @mobilenext/mobile-mcp (Android filtered)
-packages/driver-ios     @omni-use/driver-ios      thin wrapper over @mobilenext/mobile-mcp (iOS filtered)
+packages/core           @any-use/core    target, errors, envelope, tree, session, driver, router, mock-driver
+packages/mcp            @any-use/mcp     createAnyMcpServer, startStdioServer, Streamable HTTP server
+packages/cli            any-use          bin, CLI commands, SKILL.md bundling, skills install
+packages/driver-browser @any-use/driver-browser  thin wrapper over agent-browser CLI / chrome-devtools-mcp
+packages/driver-android @any-use/driver-android  thin wrapper over @mobilenext/mobile-mcp (Android filtered)
+packages/driver-ios     @any-use/driver-ios      thin wrapper over @mobilenext/mobile-mcp (iOS filtered)
 SKILL.md                         Agent playbook (bundled into packages/cli/dist/SKILL.md)
 docs/design/architecture.md      This document
 docs/plans/phase1-mvp.md         M1 → M4 TDD plan
@@ -421,7 +421,7 @@ docs/plans/phase1-mvp.md         M1 → M4 TDD plan
 
 ## 12. Known M1 Limitations
 
-- The CLI/MCP router in this slice still wires only the offline `MockDriver`; the thin official-upstream driver packages (`@omni-use/driver-browser`, `@omni-use/driver-android`, `@omni-use/driver-ios`) are implemented and tested, ready for router registration.
+- The CLI/MCP router in this slice still wires only the offline `MockDriver`; the thin official-upstream driver packages (`@any-use/driver-browser`, `@any-use/driver-android`, `@any-use/driver-ios`) are implemented and tested, ready for router registration.
 - `remote:` targets are parsed and routed to the local mock only; the network relay is M3.
 - Screenshot bytes from the mock are a 1×1 PNG placeholder for all formats.
 - `treeDiff` state is keyed by canonical target + filter tuple; changing filters intentionally resets the delta baseline (first call with new filters returns a full tree unless previous state is supplied).
