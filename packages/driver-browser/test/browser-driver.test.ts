@@ -545,11 +545,11 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
       { pageId: 2, key: "PageDown", includeSnapshot: true }
     ]);
     expect(byName("navigate_page").map((call) => call.args)).toEqual([
-      { pageId: 2, type: "url", url: "https://example.com/next" },
-      { pageId: 2, type: "url", url: "https://example.com/goto" }
+      { pageId: 2, type: "url", url: "https://example.com/next", timeout: 15_000 },
+      { pageId: 2, type: "url", url: "https://example.com/goto", timeout: 15_000 }
     ]);
     expect(byName("new_page").map((call) => call.args)).toEqual([
-      { url: "https://example.com/new" }
+      { url: "https://example.com/new", timeout: 15_000 }
     ]);
 
     const wait = await driver.wait(target, { text: "Done", timeoutMs: 900 });

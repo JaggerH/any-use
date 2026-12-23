@@ -65,9 +65,10 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
     expect(shot1).toMatchObject({ data: TINY_PNG_BASE64, format: "png", width: 1, height: 1 });
     const selectBeforeShot = calls.filter((c) => c.name === "select_page").at(-1);
     expect(selectBeforeShot?.args).toEqual({ pageId: 14, bringToFront: true });
-    // Bounded strictly below the 30s HTTP relay timeout.
+    // Bounded strictly below the 30s HTTP relay timeout while giving Windows
+    // Chrome enough headroom (20s cap).
     const shotCall = calls.filter((c) => c.name === "take_screenshot")[0];
-    expect(shotCall?.timeoutMs).toBeLessThanOrEqual(15_000);
+    expect(shotCall?.timeoutMs).toBe(20_000);
 
     // >= 2MB temp file response from chrome-devtools-mcp is read to base64 and cleaned up.
     const shot2 = await driver.screenshot(target, {});
@@ -76,16 +77,25 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
     await driver.close();
   });
 
-  it("times out a hung take_screenshot cleanly, resets the owned stdio client without retrying, and recovers on the next call", async () => {
+  it("never resets or closes the owned --autoConnect caller on per-tool timeouts (take_screenshot, list_pages, new_page)", async () => {
     let factoryCalls = 0;
     let screenshotAttempts = 0;
+    let listAttempts = 0;
+    let hangScreenshot = true;
+    let hangList = false;
     const closedFlags: boolean[] = [];
 
-    const makeCaller = (hangScreenshot: boolean) => {
+    const makeCaller = () => {
       const idx = closedFlags.length;
       closedFlags.push(false);
       const call: McpToolCaller = async (name) => {
         if (name === "list_pages") {
+          listAttempts += 1;
+          if (hangList) {
+            return new Promise<McpToolResult>(() => {
+              /* intentionally never settles */
+            });
+          }
           return textResult("14: Page (https://example.com) [selected]", {
             pages: [{ id: 14, title: "Page", url: "https://example.com", selected: true }]
           });
@@ -99,6 +109,11 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
             });
           }
           return { content: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }] };
+        }
+        if (name === "new_page") {
+          return new Promise<McpToolResult>(() => {
+            /* intentionally never settles */
+          });
         }
         if (name === "take_snapshot") {
           return textResult('uid=1_0 RootWebArea "Page"\n  uid=1_1 "Recovered body text"');
@@ -120,7 +135,7 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
       timeoutMs: 80,
       callerFactory: async () => {
         factoryCalls += 1;
-        return makeCaller(factoryCalls === 1);
+        return makeCaller();
       }
     });
 
@@ -128,24 +143,225 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
     await expect(upstream.screenshot(target, {})).rejects.toMatchObject({
       code: "wait_timeout",
       retryable: true,
-      sideEffectDelivered: "no"
+      sideEffectDelivered: "no",
+      hint: expect.stringContaining("keeping the approved chrome-devtools-mcp session alive")
     });
-    // Hung call must NOT be retried in place (which would double the hang),
-    // and the poisoned owned stdio client must have been closed immediately.
+    // Hung call must NOT be retried in place, and the approved --autoConnect
+    // caller must NEVER be closed or dropped on timeout.
     expect(screenshotAttempts).toBe(1);
     expect(factoryCalls).toBe(1);
-    expect(closedFlags[0]).toBe(true);
+    expect(closedFlags[0]).toBe(false);
 
-    // Concurrent calls after reset coalesce into a single fresh client rebuild.
-    const [snap, shot] = await Promise.all([
+    // A follow-up list_pages timeout also keeps the same owned caller alive.
+    hangList = true;
+    await expect(upstream.targets()).rejects.toMatchObject({
+      code: "wait_timeout",
+      retryable: true,
+      sideEffectDelivered: "no",
+      hint: expect.stringContaining("approval popup")
+    });
+    expect(factoryCalls).toBe(1);
+    expect(closedFlags[0]).toBe(false);
+
+    // A follow-up new_page timeout (when no tab opened) keeps the caller alive too.
+    hangList = false;
+    await expect(
+      upstream.act(target, { kind: "tab-open", url: "https://mail.google.com/mail/u/0/#inbox" }, undefined)
+    ).rejects.toMatchObject({
+      code: "wait_timeout",
+      retryable: true,
+      sideEffectDelivered: "maybe",
+      hint: expect.stringContaining("keeping the approved chrome-devtools-mcp session alive")
+    });
+    expect(factoryCalls).toBe(1);
+    expect(closedFlags[0]).toBe(false);
+    expect(listAttempts).toBeGreaterThanOrEqual(3);
+
+    // Subsequent calls proceed cleanly on the exact same caller without respawning.
+    hangScreenshot = false;
+    const [pages, snap, shot] = await Promise.all([
+      upstream.targets(),
       upstream.snapshot(target, {}),
       upstream.screenshot(target, {})
     ]);
-    expect(factoryCalls).toBe(2);
+    expect(factoryCalls).toBe(1);
+    expect(closedFlags[0]).toBe(false);
+    expect(pages).toHaveLength(1);
     expect(snap.result.text).toContain("Recovered body text");
     expect(shot.data).toBe(TINY_PNG_BASE64);
     await upstream.close();
-    expect(closedFlags[1]).toBe(true);
+    expect(closedFlags[0]).toBe(true);
+  });
+
+  it("resets and rebuilds the owned caller on actual transport death (EPIPE / closed transport) but not on semantic errors", async () => {
+    for (const transportError of [
+      Object.assign(new Error("write EPIPE"), { code: "EPIPE" }),
+      Object.assign(new Error("MCP error -32000: Connection closed"), { code: -32000 })
+    ]) {
+      let factoryCalls = 0;
+      const closedFlags: boolean[] = [];
+
+      const upstream = new ChromeDevtoolsMcpUpstream({
+        browser: "chrome",
+        command: "node",
+        args: [],
+        exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+        timeoutMs: 5_000,
+        callerFactory: async () => {
+          const idx = closedFlags.length;
+          closedFlags.push(false);
+          factoryCalls += 1;
+          const isFirst = factoryCalls === 1;
+          const call: McpToolCaller = async (name) => {
+            if (isFirst && name === "list_pages") {
+              throw transportError;
+            }
+            if (name === "list_pages") {
+              return textResult("5: Recovered (https://example.com) [selected]", {
+                pages: [{ id: 5, title: "Recovered", url: "https://example.com", selected: true }]
+              });
+            }
+            if (name === "select_page") return textResult("{}");
+            if (name === "take_snapshot") {
+              return { content: [{ type: "text", text: "Error: element not found" }], isError: true };
+            }
+            return textResult("{}");
+          };
+          return Object.assign(call, {
+            close: async () => {
+              closedFlags[idx] = true;
+            }
+          });
+        }
+      });
+
+      const targets = await upstream.targets();
+      expect(factoryCalls).toBe(2);
+      expect(closedFlags[0]).toBe(true);
+      expect(closedFlags[1]).toBe(false);
+      expect(targets[0]?.target).toBe("browser:chrome:5");
+
+      // A semantic MCP tool error does NOT reset the rebuilt caller.
+      await expect(
+        upstream.snapshot({ surface: "browser", browser: "chrome", tabId: "5" }, {})
+      ).rejects.toMatchObject({ code: "not_found" });
+      expect(factoryCalls).toBe(2);
+      expect(closedFlags[1]).toBe(false);
+
+      await upstream.close();
+      expect(closedFlags[1]).toBe(true);
+    }
+  });
+
+  it("passes bounded upstream timeout to new_page and recovers opened tab via list_pages on navigation timeout without resetting the session", async () => {
+    const gmailUrl = "https://mail.google.com/mail/u/0/#search/Anthropic+Holiday+Reminder";
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let factoryCalls = 0;
+    let tabCreated = false;
+    const closedFlags: boolean[] = [];
+
+    const upstream = new ChromeDevtoolsMcpUpstream({
+      browser: "chrome",
+      command: "node",
+      args: [],
+      exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      timeoutMs: 30_000,
+      callerFactory: async () => {
+        const idx = closedFlags.length;
+        closedFlags.push(false);
+        factoryCalls += 1;
+        const call: McpToolCaller = async (name, args = {}) => {
+          calls.push({ name, args });
+          if (name === "list_pages") {
+            const pages = [
+              { id: 5, title: "Existing", url: "https://example.com", selected: !tabCreated },
+              ...(tabCreated
+                ? [{ id: 19, title: "Gmail", url: gmailUrl, selected: false }]
+                : [])
+            ];
+            return textResult(
+              pages.map((p) => `${p.id}: ${p.title} (${p.url})${p.selected ? " [selected]" : ""}`).join("\n"),
+              { pages }
+            );
+          }
+          if (name === "new_page") {
+            tabCreated = true;
+            return {
+              isError: true,
+              content: [{ type: "text", text: "Navigation timeout of 15000 ms exceeded" }]
+            };
+          }
+          return textResult("{}");
+        };
+        return Object.assign(call, {
+          close: async () => {
+            closedFlags[idx] = true;
+          }
+        });
+      }
+    });
+
+    // Seed known tabs via targets() first (matches live prod repro).
+    const before = await upstream.targets();
+    expect(before.map((t) => t.target)).toEqual(["browser:chrome:5"]);
+
+    const opened = await upstream.act(
+      { surface: "browser", browser: "chrome", tabId: "5" },
+      { kind: "tab-open", url: gmailUrl },
+      undefined
+    );
+    expect(calls.find((c) => c.name === "new_page")?.args).toEqual({
+      url: gmailUrl,
+      background: true,
+      timeout: 15_000
+    });
+    expect(opened).toMatchObject({
+      kind: "tab-open",
+      sideEffectDelivered: "yes",
+      message: expect.stringContaining("settling"),
+      data: {
+        upstream: "chrome-devtools-mcp",
+        tool: "new_page",
+        tabId: "19",
+        pageId: 19,
+        target: "browser:chrome:19",
+        url: gmailUrl,
+        settling: true
+      }
+    });
+    // Session stayed alive throughout — callerFactory invoked ONLY ONCE!
+    expect(factoryCalls).toBe(1);
+    expect(closedFlags[0]).toBe(false);
+
+    // Smaller configured timeoutMs bounds upstream new_page timeout to toolTimeoutMs - 3_000.
+    const smallCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const smaller = new ChromeDevtoolsMcpUpstream({
+      browser: "chrome",
+      command: "node",
+      args: [],
+      exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+      timeoutMs: 10_000,
+      caller: async (name, args = {}) => {
+        smallCalls.push({ name, args });
+        if (name === "new_page") {
+          return textResult("1: Small (https://example.com/small)", {
+            pages: [{ id: 1, title: "Small", url: "https://example.com/small", selected: false }]
+          });
+        }
+        return textResult("{}");
+      }
+    });
+    await smaller.act(
+      { surface: "browser", browser: "chrome", tabId: "1" },
+      { kind: "tab-open", url: "https://example.com/small" },
+      undefined
+    );
+    expect(smallCalls.find((c) => c.name === "new_page")?.args).toEqual({
+      url: "https://example.com/small",
+      background: true,
+      timeout: 7_000
+    });
+    await upstream.close();
   });
 
   it("serves an interactive snapshot immediately after batch(click+type) from postSnapshot without another take_snapshot round-trip", async () => {

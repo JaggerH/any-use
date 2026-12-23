@@ -338,7 +338,8 @@ describe("BrowserDriver new primitives: chrome-devtools-mcp upstream", () => {
     });
     expect(calls.find((call) => call.name === "new_page")?.args).toEqual({
       url: "https://example.com/new",
-      background: true
+      background: true,
+      timeout: 15_000
     });
     expect(opened.data).toEqual({
       upstream: "chrome-devtools-mcp",
@@ -357,7 +358,8 @@ describe("BrowserDriver new primitives: chrome-devtools-mcp upstream", () => {
     });
     expect(calls.filter((call) => call.name === "new_page").at(-1)?.args).toEqual({
       url: "https://example.com/front",
-      background: false
+      background: false,
+      timeout: 15_000
     });
 
     const closed = await driver.act(parseTarget("browser:chrome:2"), { kind: "tab-close" });
