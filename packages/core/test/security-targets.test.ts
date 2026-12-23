@@ -197,4 +197,102 @@ describe("router act security policy", () => {
     expect(denied.ok).toBe(false);
     if (!denied.ok) expect(denied.error.code).toBe("permission_denied");
   });
+
+  it("delegates remote:* upload whitelist enforcement to the remote relay while still denying local upload and remote eval", async () => {
+    const remoteWindowsPath = "C:\\Users\\Jagger\\lili-itchio-upload\\itchio-cover-630x500.png";
+    const forwardedActs: Array<{ target: string; req: unknown }> = [];
+    const forwardedBatches: Array<{ target: string; req: unknown }> = [];
+
+    const router = new AnyRouter({ security: { allowEval: false, uploadDirs: [] } });
+    router.registerDriver(
+      fakeDriver("browser", {
+        act: async (target, req) => {
+          forwardedActs.push({ target: `${target.remote ?? "local"}:${target.surface}`, req });
+          return {
+            kind: req.kind,
+            sideEffectDelivered: "yes",
+            data: { paths: req.paths }
+          };
+        }
+      })
+    );
+    router.setRemoteTargetsProvider({
+      hosts: () => ["cortana"],
+      targets: async () => ({ ok: true, data: { targets: [] } }),
+      batch: async (target, req) => {
+        forwardedBatches.push({ target, req });
+        return {
+          ok: true,
+          target,
+          data: {
+            completed: req.steps.length,
+            total: req.steps.length,
+            stoppedEarly: false,
+            results: req.steps.map((step, index) => ({
+              index,
+              op: step.op,
+              ok: true,
+              durationMs: 0
+            })),
+            totalDurationMs: 0
+          }
+        };
+      }
+    });
+
+    // Local upload is STILL denied when local uploadDirs is [].
+    const localUpload = await router.act("browser:chrome:15", {
+      kind: "upload",
+      ref: "@e5",
+      paths: [remoteWindowsPath]
+    });
+    expect(localUpload.ok).toBe(false);
+    if (!localUpload.ok) expect(localUpload.error.code).toBe("permission_denied");
+
+    const localBatchUpload = await router.batch("browser:chrome:15", {
+      steps: [{ op: "act", request: { kind: "upload", ref: "@e5", paths: [remoteWindowsPath] } }]
+    });
+    expect(localBatchUpload.ok).toBe(false);
+    if (!localBatchUpload.ok) expect(localBatchUpload.error.code).toBe("permission_denied");
+
+    // Remote eval is STILL denied fail-closed when local allowEval is false.
+    const remoteEval = await router.act("remote:cortana/browser:chrome:15", {
+      kind: "eval",
+      expression: "document.title"
+    });
+    expect(remoteEval.ok).toBe(false);
+    if (!remoteEval.ok) expect(remoteEval.error.code).toBe("permission_denied");
+
+    const remoteBatchEval = await router.batch("remote:cortana/browser:chrome:15", {
+      steps: [
+        { op: "act", request: { kind: "upload", ref: "@e5", paths: [remoteWindowsPath] } },
+        { op: "act", request: { kind: "eval", expression: "document.title" } }
+      ]
+    });
+    expect(remoteBatchEval.ok).toBe(false);
+    if (!remoteBatchEval.ok) expect(remoteBatchEval.error.code).toBe("permission_denied");
+    expect(forwardedActs).toHaveLength(0);
+    expect(forwardedBatches).toHaveLength(0);
+
+    // Remote upload via router.act() forwards to the remote driver even with local uploadDirs: [].
+    const remoteUpload = unwrap(
+      await router.act("remote:cortana/browser:chrome:15", {
+        kind: "upload",
+        ref: "@e5",
+        paths: [remoteWindowsPath]
+      })
+    );
+    expect(remoteUpload.data?.data).toEqual({ paths: [remoteWindowsPath] });
+    expect(forwardedActs).toHaveLength(1);
+
+    // Remote upload via router.batch() forwards to the remote relay batch endpoint even with local uploadDirs: [].
+    const remoteBatchUpload = unwrap(
+      await router.batch("remote:cortana/browser:chrome:15", {
+        steps: [{ op: "act", request: { kind: "upload", ref: "@e5", paths: [remoteWindowsPath] } }]
+      })
+    );
+    expect(remoteBatchUpload.data?.completed).toBe(1);
+    expect(forwardedBatches).toHaveLength(1);
+    expect(forwardedBatches[0]?.target).toBe("remote:cortana/browser:chrome:15");
+  });
 });

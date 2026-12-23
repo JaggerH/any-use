@@ -23,9 +23,9 @@ import {
   type WaitRequest,
   type WaitResult
 } from "@any-use/core";
-import { isAbsolute, resolve } from "node:path";
+import { delimiter, isAbsolute, resolve } from "node:path";
 import { AgentBrowserUpstream } from "./agent-browser.js";
-import { ChromeDevtoolsMcpUpstream } from "./chrome-devtools-mcp.js";
+import { ChromeDevtoolsMcpUpstream, normalizeUploadDirs } from "./chrome-devtools-mcp.js";
 import {
   defaultExecCommand,
   defaultSleep,
@@ -62,6 +62,8 @@ export interface BrowserDriverOptions {
   mcpCommand?: string;
   mcpArgs?: string[];
   mcpPrefixArgs?: string[];
+  /** Explicitly allowed upload directories forwarded to chrome-devtools-mcp (`--filesystem-root` + MCP `roots/list`). */
+  uploadDirs?: readonly string[];
   env?: NodeJS.ProcessEnv;
   detect?: () => BrowserUpstreamDetection | Promise<BrowserUpstreamDetection>;
   timeoutMs?: number;
@@ -81,6 +83,19 @@ const CHROME_DEVTOOLS_MCP_BIN_ENV = "ANY_USE_CHROME_DEVTOOLS_MCP_BIN";
 const LEGACY_CHROME_DEVTOOLS_MCP_BIN_ENV = "OMNI_USE_CHROME_DEVTOOLS_MCP_BIN";
 const BROWSER_ENGINE_ENV = "ANY_USE_BROWSER_ENGINE";
 const LEGACY_BROWSER_ENGINE_ENV = "OMNI_USE_BROWSER_ENGINE";
+const UPLOAD_DIRS_ENV = "ANY_USE_UPLOAD_DIRS";
+const LEGACY_UPLOAD_DIRS_ENV = "OMNI_USE_UPLOAD_DIRS";
+
+function resolveBrowserUploadDirs(
+  options: Pick<BrowserDriverOptions, "uploadDirs" | "env">
+): string[] {
+  if (options.uploadDirs !== undefined) {
+    return normalizeUploadDirs(options.uploadDirs);
+  }
+  const raw = readEnvWithFallback(UPLOAD_DIRS_ENV, LEGACY_UPLOAD_DIRS_ENV, options.env, false);
+  if (typeof raw !== "string" || raw.trim() === "") return [];
+  return normalizeUploadDirs(raw.split(delimiter));
+}
 
 function envOverride(
   env: NodeJS.ProcessEnv | undefined,
@@ -271,6 +286,7 @@ export class BrowserDriver implements AnyDriver {
     const timeoutMs = options.timeoutMs ?? 30_000;
     const agentBin = resolveAgentBrowserBin(options);
     const mcpBin = resolveChromeDevtoolsMcpBin(options);
+    const uploadDirs = resolveBrowserUploadDirs(options);
     this.agent = new AgentBrowserUpstream({
       exec,
       bin: agentBin.bin,
@@ -288,6 +304,7 @@ export class BrowserDriver implements AnyDriver {
       command: mcpBin.command,
       args: mcpBin.args,
       prefixArgs: mcpBin.prefixArgs,
+      ...(uploadDirs.length > 0 ? { uploadDirs } : {}),
       exec,
       timeoutMs,
       onTargetChange: (target) => this.emitTargetChange(target)
@@ -389,6 +406,16 @@ export class BrowserDriver implements AnyDriver {
   /** Diagnostics: bounded optimistic handle table footprint. */
   handleTableStats(): HandlePinTableStats {
     return this.handles.stats();
+  }
+
+  /** Normalized upload directories forwarded to the chrome-devtools-mcp upstream. */
+  configuredUploadDirs(): readonly string[] {
+    return this.mcp.configuredUploadDirs();
+  }
+
+  /** Full argument list used when spawning chrome-devtools-mcp over stdio. */
+  mcpSpawnArgs(): string[] {
+    return this.mcp.resolvedSpawnArgs();
   }
 
   handleCountFor(target: ParsedTarget): number {

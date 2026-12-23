@@ -4,8 +4,16 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createMockRouter, type ActSecurityPolicy } from "@any-use/core";
+import {
+  AnyError,
+  AnyRouter,
+  createMockRouter,
+  type ActSecurityPolicy,
+  type AnyDriver,
+  type DriverCapabilities
+} from "@any-use/core";
 import { createAnyMcpServer, type AnyMcpToolResult } from "@any-use/mcp";
+import { RemoteDriverProxy, RemoteRelayClient, startRelayServer } from "@any-use/relay";
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -153,5 +161,149 @@ describe("MCP default-safe eval/upload security", () => {
       expect(denied.envelope.error?.code).toBe("permission_denied");
       expect(denied.envelope.error?.sideEffectDelivered).toBe("no");
     }
+  });
+
+  it("delegates remote:* upload to the remote relay while still enforcing local eval and remote relay uploadDirs fail-closed", async () => {
+    const root = mkdtempSync(join(os.tmpdir(), "omni-mcp-remote-upload-"));
+    closers.push(async () => rmSync(root, { recursive: true, force: true }));
+    const remoteAllowed = join(root, "remote-allowed");
+    mkdirSync(remoteAllowed);
+    const allowedRemoteFile = join(remoteAllowed, "cover.png");
+    const outsideRemoteFile = join(root, "secret.png");
+    writeFileSync(allowedRemoteFile, "ok");
+    writeFileSync(outsideRemoteFile, "secret");
+
+    // Start a real remote relay server that ONLY whitelists remoteAllowed.
+    const relay = await startRelayServer(createMockRouter({ asyncDelayMs: 1 }), {
+      host: "127.0.0.1",
+      port: 0,
+      allowInsecureLocalhost: true,
+      security: { allowEval: false, uploadDirs: [remoteAllowed] }
+    });
+    closers.push(() => relay.close());
+
+    const relayClient = new RemoteRelayClient({ hosts: { cortana: { baseUrl: relay.url } } });
+    const proxy = new RemoteDriverProxy(relayClient);
+    closers.push(async () => proxy.close());
+
+    const caps: DriverCapabilities = {
+      snapshot: true,
+      act: true,
+      wait: true,
+      screenshot: true,
+      targets: true
+    };
+    const remoteBrowserDriver: AnyDriver = {
+      surface: "browser",
+      capabilities: () => caps,
+      targets: () => [],
+      snapshot: async () => {
+        throw new AnyError("unsupported_capability", "unused");
+      },
+      act: async (target, req) => {
+        if (target.remote === undefined) return { kind: req.kind, sideEffectDelivered: "yes" };
+        const env = await proxy.act(target, req);
+        if (!env.ok) {
+          throw new AnyError(env.error.code, env.error.message, {
+            retryable: env.error.retryable,
+            sideEffectDelivered: env.error.sideEffectDelivered,
+            ...(env.error.hint !== undefined ? { hint: env.error.hint } : {})
+          });
+        }
+        return env.data!;
+      },
+      wait: async () => ({ satisfied: true, elapsedMs: 0, conditions: [] }),
+      screenshot: async () => ({ data: "", mimeType: "image/png", format: "png", width: 0, height: 0 })
+    };
+
+    // Local MCP server + router have default fail-closed security (allowEval: false, uploadDirs: []).
+    const localRouter = new AnyRouter({ security: { allowEval: false, uploadDirs: [] } });
+    localRouter.registerDriver(remoteBrowserDriver);
+    const server = createAnyMcpServer(localRouter);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    const client = new Client({ name: "any-use-mcp-remote-upload-test", version: "0.1.0" });
+    await client.connect(clientTransport);
+    closers.push(async () => {
+      await client.close();
+      await server.close();
+    });
+
+    // Local upload is still denied.
+    const localDenied = parseResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: {
+          target: "browser:chrome:1",
+          kind: "upload",
+          selector: "#file-input",
+          paths: [allowedRemoteFile]
+        }
+      })
+    );
+    expect(localDenied.isError).toBe(true);
+    expect(localDenied.envelope.error?.code).toBe("permission_denied");
+
+    // Remote eval is still denied locally (never bypasses allowEval: false).
+    const remoteEvalDenied = parseResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: {
+          target: "remote:cortana/browser:chrome:1",
+          kind: "eval",
+          expression: "document.title"
+        }
+      })
+    );
+    expect(remoteEvalDenied.isError).toBe(true);
+    expect(remoteEvalDenied.envelope.error?.code).toBe("permission_denied");
+
+    // Remote upload inside the remote relay's whitelisted dir succeeds even though local uploadDirs is [].
+    const remoteAllowedResult = parseResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: {
+          target: "remote:cortana/browser:chrome:1",
+          kind: "upload",
+          selector: "#file-input",
+          paths: [allowedRemoteFile]
+        }
+      })
+    );
+    expect(remoteAllowedResult.isError).toBe(false);
+    expect(remoteAllowedResult.envelope.ok).toBe(true);
+    expect(remoteAllowedResult.envelope.data?.data).toMatchObject({ paths: [allowedRemoteFile] });
+
+    // Remote upload outside the remote relay's whitelisted dir is STILL denied by the remote relay.
+    const remoteOutsideDenied = parseResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: {
+          target: "remote:cortana/browser:chrome:1",
+          kind: "upload",
+          selector: "#file-input",
+          paths: [outsideRemoteFile]
+        }
+      })
+    );
+    expect(remoteOutsideDenied.isError).toBe(true);
+    expect(remoteOutsideDenied.envelope.ok).toBe(false);
+    expect(remoteOutsideDenied.envelope.error?.code).toBe("permission_denied");
+
+    // Unlisted Windows path is also denied by the remote relay (proves relay remains fail-closed).
+    const remoteWinDenied = parseResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: {
+          target: "remote:cortana/browser:chrome:1",
+          kind: "upload",
+          selector: "#file-input",
+          paths: ["C:\\Users\\Jagger\\unlisted\\cover.png"]
+        }
+      })
+    );
+    expect(remoteWinDenied.isError).toBe(true);
+    expect(remoteWinDenied.envelope.ok).toBe(false);
+    expect(remoteWinDenied.envelope.error?.code).toBe("permission_denied");
   });
 });
