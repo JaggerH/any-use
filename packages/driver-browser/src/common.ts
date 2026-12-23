@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { INTERACTIVE_ROLES, OMNI_ERROR_CODES, OmniError, type A11yNode, type OmniErrorCode, type OmniErrorOptions, type ScreenshotFormat, type SnapshotBuildResult, type WaitRequest, type WaitResult } from "@omni-use/core";
+import { GRID_CONTAINER_ROLES, isInteractiveNode, OMNI_ERROR_CODES, OmniError, type A11yNode, type OmniErrorCode, type OmniErrorOptions, type ScreenshotFormat, type SnapshotBuildResult, type WaitRequest, type WaitResult } from "@omni-use/core";
 export interface ExecCommandResult { stdout: string; stderr: string; exitCode: number }
 export interface ExecCommandOptions { timeoutMs?: number; env?: NodeJS.ProcessEnv }
 export type ExecCommandFn = (command: string, args: string[], options?: ExecCommandOptions) => Promise<ExecCommandResult>; export const defaultExecCommand: ExecCommandFn = (command, args, options = {}) => new Promise((resolve) => {
@@ -8,7 +8,11 @@ export type ExecCommandFn = (command: string, args: string[], options?: ExecComm
     resolve({ stdout: String(stdout ?? ""), stderr: String(stderr || error.message), exitCode: typeof code === "number" ? code : 127 });
   });
 }); export interface McpToolResult { content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>; structuredContent?: unknown; isError?: boolean; [key: string]: unknown }
-export type McpToolCaller = (name: string, args?: Record<string, unknown>) => Promise<McpToolResult>; export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export type McpToolCaller = (
+  name: string,
+  args?: Record<string, unknown>,
+  options?: { timeoutMs?: number }
+) => Promise<McpToolResult>; export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 export const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined); export const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 export function findField(obj: unknown, keys: string[]): unknown {
   if (!isRecord(obj)) return undefined; for (const key of keys) if (obj[key] !== undefined) return obj[key];
@@ -51,9 +55,43 @@ function nodeFromRaw(raw: unknown): A11yNode | undefined {
   if (!isRecord(raw)) return undefined; const node: A11yNode = { role: str(raw.role) ?? str(raw.type) ?? str(raw.className) ?? str(raw.class) ?? "node" };
   const name = str(raw.name) ?? str(raw.label) ?? str(raw.text) ?? str(raw.contentDescription) ?? str(raw.accessibilityLabel) ?? str(raw.title); if (name !== undefined) node.name = name;
   if (typeof raw.value === "string" || typeof raw.value === "number" || typeof raw.value === "boolean") node.value = raw.value; if (raw.disabled === true || raw.enabled === false) node.disabled = true;
-  if (raw.focused === true) node.focused = true; if (raw.interactive === true || raw.clickable === true) node.interactive = true; const key = str(raw.uid) ?? str(raw.ref) ?? str(raw.id); if (key !== undefined) node.key = key;
+  if (raw.focused === true) node.focused = true; if (raw.focusable === true) node.focusable = true; if (raw.selected === true) node.selected = true;
+  if (raw.interactive === true || raw.clickable === true) node.interactive = true;
+  if (raw.selectable === true && (node.role.toLowerCase() === "row" || node.role.toLowerCase() === "gridcell")) node.focusable = true;
+  const key = str(raw.uid) ?? str(raw.ref) ?? str(raw.id); if (key !== undefined) node.key = key;
   const kids = raw.children ?? raw.nodes ?? raw.elements; if (Array.isArray(kids)) { const mapped = kids.map(nodeFromRaw).filter((n): n is A11yNode => n !== undefined); if (mapped.length > 0) node.children = mapped; }
   return node;
+}
+const TRAILING_ATTR_BOUNDARY_RE =
+  /^\s*(?:$|\[|(?:value|url|level|haspopup|autocomplete|orientation|valuetext|description|roledescription|keyshortcuts)=|(?:disableable|disabled|expandable|expanded|focusable|focused|selectable|selected|clickable|checked|pressed|readonly|required|multiline|multiselectable|modal|busy|atomic|live|invalid)\b)/;
+function extractLeadingQuotedName(input: string): { name: string; rest: string } | null {
+  const leading = input.match(/^\s*"/);
+  if (leading === null) return null;
+  const start = leading[0].length;
+  let candidateEnd = -1;
+  for (let i = start; i < input.length; i += 1) {
+    if (input[i] === "\\" && i + 1 < input.length) {
+      i += 1;
+      continue;
+    }
+    if (input[i] === '"') {
+      const after = input.slice(i + 1);
+      if (TRAILING_ATTR_BOUNDARY_RE.test(after)) {
+        return {
+          name: input.slice(start, i).replace(/\\"/g, '"'),
+          rest: after
+        };
+      }
+      candidateEnd = i;
+    }
+  }
+  if (candidateEnd >= start) {
+    return {
+      name: input.slice(start, candidateEnd).replace(/\\"/g, '"'),
+      rest: input.slice(candidateEnd + 1)
+    };
+  }
+  return null;
 }
 export function parseSnapshotText(text: string): A11yNode[] {
   const roots: A11yNode[] = [], stack: Array<{ depth: number; node: A11yNode }> = []; for (const line of text.replace(/\t/g, "  ").split(/\r?\n/)) {
@@ -61,13 +99,33 @@ export function parseSnapshotText(text: string): A11yNode[] {
     const uid = body.match(/^uid=([^\s]+)\s+/); if (uid !== null) { key = uid[1]; body = body.slice(uid[0].length); }
     const refLead = body.match(/^(?:ref=(\S+)|\[(?:ref=)?(@?[^\]\s]+)\])\s+/); if (refLead !== null) { ref = refLead[1] ?? refLead[2]; body = body.slice(refLead[0].length); }
     const indexLead = body.match(/^\[(\d+)\]\s*/); if (indexLead !== null) { key = key ?? `index:${indexLead[1]}`; body = body.slice(indexLead[0].length); }
-    const roleMatch = body.match(/^([A-Za-z][A-Za-z0-9_:-]*)(.*)$/); if (roleMatch === null) continue; const role = roleMatch[1] as string; let rest = roleMatch[2] ?? "", name: string | undefined;
-    const quoted = rest.match(/"((?:[^"\\]|\\.)*)"/);
-    if (quoted !== null && quoted.index !== undefined) { name = (quoted[1] as string).replace(/\\"/g, '"'); rest = rest.slice(0, quoted.index) + rest.slice(quoted.index + quoted[0].length); }
+    body = body.replace(/\s*\[selected in the DevTools Elements panel\]\s*$/, "");
+    let role: string;
+    let rest: string;
+    let name: string | undefined;
+    if (body.startsWith('"')) {
+      // chrome-devtools-mcp SnapshotFormatter omits the "StaticText" role token
+      // and formats StaticText nodes as `uid=1_42 "paragraph body text..."`.
+      role = "StaticText";
+      rest = body;
+    } else {
+      const roleMatch = body.match(/^([A-Za-z][A-Za-z0-9_:-]*)(.*)$/);
+      if (roleMatch === null) continue;
+      role = roleMatch[1] as string;
+      rest = roleMatch[2] ?? "";
+    }
+    const quoted = extractLeadingQuotedName(rest);
+    if (quoted !== null) { name = quoted.name; rest = quoted.rest; }
     else { const colon = rest.match(/^:\s*(.+)$/); if (colon !== null) { const n = (colon[1] as string).replace(/\s*(\[[^\]]*\]|\bvalue=.*|\burl=.*)$/u, "").trim(); if (n !== "") name = n; rest = ""; } }
     const refAttr = rest.match(/\[ref=(@?[^\]]+)\]/); if (refAttr !== null) ref = refAttr[1]; if (key === undefined) key = ref; const node: A11yNode = { role }; if (name !== undefined && name !== "") node.name = name;
-    const vm = rest.match(/\bvalue=(?:"((?:[^"\\]|\\.)*)"|(\S+))/); if (vm !== null) node.value = (vm[1] ?? vm[2] ?? "").replace(/\\"/g, '"'); if (/\[disabled\]|\bdisabled=true\b/.test(rest)) node.disabled = true;
-    if (/\[focused\]|\bfocused=true\b/.test(rest)) node.focused = true; if (/\[(?:interactive|clickable)\]/i.test(rest)) node.interactive = true; if (key !== undefined) node.key = key;
+    const vm = rest.match(/\bvalue=(?:"((?:[^"\\]|\\.)*)"|(\S+))/); if (vm !== null) node.value = (vm[1] ?? vm[2] ?? "").replace(/\\"/g, '"');
+    if (/\[disabled\]|\bdisabled=true\b|\bdisabled\b/.test(rest)) node.disabled = true;
+    if (/\[focused\]|\bfocused=true\b|\bfocused\b/.test(rest)) node.focused = true;
+    if (/\[focusable\]|\bfocusable=true\b|\bfocusable\b/.test(rest)) node.focusable = true;
+    if (/\[selected\]|\bselected=true\b|\bselected\b/.test(rest)) node.selected = true;
+    if (/\bselectable\b/.test(rest) && (role.toLowerCase() === "row" || role.toLowerCase() === "gridcell")) node.focusable = true;
+    if (/\[(?:interactive|clickable)\]|\bclickable\b/i.test(rest)) node.interactive = true;
+    if (key !== undefined) node.key = key;
     while (stack.length > 0 && (stack[stack.length - 1] as { depth: number }).depth >= depth) stack.pop(); const parent = stack[stack.length - 1]?.node; if (parent !== undefined) (parent.children ??= []).push(node); else roots.push(node);
     stack.push({ depth, node });
   }
@@ -81,8 +139,15 @@ export function nodesFromAny(v: unknown): A11yNode[] {
 }
 export function indexInteractiveRefs(nodes: A11yNode[]): Map<string, A11yNode> {
   const refs = new Map<string, A11yNode>(); let counter = 0;
-  const walk = (list: A11yNode[]): void => { for (const node of list) { if (typeof node.interactive === "boolean" ? node.interactive : INTERACTIVE_ROLES.has(node.role.toLowerCase())) refs.set(`@e${++counter}`, node); if (node.children !== undefined) walk(node.children); } };
-  walk(nodes); return refs;
+  const walk = (list: A11yNode[], inGridContext: boolean): void => {
+    for (const node of list) {
+      if (isInteractiveNode(node, inGridContext)) refs.set(`@e${++counter}`, node);
+      if (node.children !== undefined) {
+        walk(node.children, inGridContext || GRID_CONTAINER_ROLES.has(node.role.toLowerCase()));
+      }
+    }
+  };
+  walk(nodes, false); return refs;
 }
 export interface WaitClock { now: () => number; sleep: (ms: number) => Promise<void> }
 export const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); }); export function waitConditions(req: WaitRequest): string[] {

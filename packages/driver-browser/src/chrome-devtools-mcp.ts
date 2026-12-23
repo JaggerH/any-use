@@ -1,3 +1,6 @@
+import { readFileSync, unlinkSync } from "node:fs";
+import os from "node:os";
+import { resolve as resolvePath, sep as pathSep } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
@@ -42,14 +45,46 @@ export interface ChromeDevtoolsMcpCallerOptions {
   command?: string;
   args?: string[];
   prefixArgs?: string[];
+  /** Default per-tool MCP request timeout in ms (bounded under relay's 30s HTTP timeout). */
+  timeoutMs?: number;
   /** Optional upstream notification sink (e.g. MCP notifications/resources/updated). */
   onNotification?: (method: string, params?: unknown) => void;
+}
+
+const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
+const DEFAULT_SCREENSHOT_TIMEOUT_MS = 15_000;
+const READ_ONLY_CDT_TOOLS: ReadonlySet<string> = new Set([
+  "list_pages",
+  "select_page",
+  "take_snapshot",
+  "take_screenshot",
+  "wait_for"
+]);
+
+class McpToolTimeoutError extends Error {
+  constructor(readonly toolName: string, readonly timeoutMs: number) {
+    super(`chrome-devtools-mcp tool "${toolName}" timed out after ${timeoutMs}ms.`);
+    this.name = "McpToolTimeoutError";
+  }
+}
+
+function isTimeoutFailure(error: unknown): boolean {
+  if (error instanceof McpToolTimeoutError) return true;
+  if (error instanceof OmniError && error.code === "wait_timeout") return true;
+  if (isRecord(error) && error.code === -32001) return true;
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === -32001) return true;
+    return /\b(?:request\s+)?timed?\s*out\b/i.test(error.message);
+  }
+  return false;
 }
 
 /** Default stdio MCP client for official Google `chrome-devtools-mcp`. */
 export async function createChromeDevtoolsMcpCaller(
   options: ChromeDevtoolsMcpCallerOptions = {}
 ): Promise<McpToolCaller & { close(): Promise<void> }> {
+  const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_MCP_TOOL_TIMEOUT_MS;
   const transport = new StdioClientTransport({
     command: options.command ?? "npx",
     args: [
@@ -84,9 +119,16 @@ export async function createChromeDevtoolsMcpCaller(
   }
   const caller = (async (
     name: string,
-    args?: Record<string, unknown>
-  ): Promise<McpToolResult> =>
-    (await client.callTool({ name, arguments: args ?? {} })) as unknown as McpToolResult) as McpToolCaller & {
+    args?: Record<string, unknown>,
+    callOptions?: { timeoutMs?: number }
+  ): Promise<McpToolResult> => {
+    const timeout = callOptions?.timeoutMs ?? defaultTimeoutMs;
+    return (await client.callTool(
+      { name, arguments: args ?? {} },
+      undefined,
+      timeout > 0 ? { timeout } : undefined
+    )) as unknown as McpToolResult;
+  }) as McpToolCaller & {
     close(): Promise<void>;
   };
   caller.close = async (): Promise<void> => {
@@ -201,6 +243,40 @@ function requireUploadPaths(req: ActRequest): string[] {
   return paths;
 }
 
+function extractSnapshotSection(text: string): string {
+  const marker = "## Latest page snapshot";
+  const index = text.indexOf(marker);
+  if (index < 0) return text;
+  const after = text.slice(index + marker.length);
+  const nextHeading = after.search(/\r?\n##\s+/);
+  return (nextHeading >= 0 ? after.slice(0, nextHeading) : after).trim();
+}
+
+function readSavedScreenshotBase64(text: string): string | undefined {
+  const match = /Saved screenshot to\s+(.+?)\.?\s*$/m.exec(text);
+  if (match === null) return undefined;
+  const filePath = (match[1] as string).trim();
+  if (filePath === "") return undefined;
+  try {
+    const bytes = readFileSync(filePath);
+    const tmpRoot = resolvePath(os.tmpdir());
+    const resolvedFile = resolvePath(filePath);
+    if (
+      resolvedFile === tmpRoot ||
+      resolvedFile.startsWith(tmpRoot.endsWith(pathSep) ? tmpRoot : `${tmpRoot}${pathSep}`)
+    ) {
+      try {
+        unlinkSync(resolvedFile);
+      } catch {
+        /* best-effort temp cleanup */
+      }
+    }
+    return bytes.toString("base64");
+  } catch {
+    return undefined;
+  }
+}
+
 function extractCdtSnapshotNodes(result: McpToolResult): A11yNode[] | undefined {
   const data = mcpData(result);
   if (isRecord(data)) {
@@ -214,10 +290,8 @@ function extractCdtSnapshotNodes(result: McpToolResult): A11yNode[] | undefined 
     }
   }
   const text = mcpText(result);
-  const marker = "## Latest page snapshot";
-  const index = text.indexOf(marker);
-  if (index >= 0) {
-    const section = text.slice(index + marker.length).trim();
+  if (text.includes("## Latest page snapshot")) {
+    const section = extractSnapshotSection(text);
     if (section !== "") {
       const nodes = nodesFromAny(section);
       if (nodes.length > 0) return nodes;
@@ -237,6 +311,7 @@ function extractCdtSnapshotNodes(result: McpToolResult): A11yNode[] | undefined 
 export class ChromeDevtoolsMcpUpstream {
   private caller: McpToolCaller | undefined;
   private ownedCaller: (McpToolCaller & { close(): Promise<void> }) | undefined;
+  private connectingPromise: Promise<McpToolCaller> | undefined;
   private readonly pageIdByTab = new Map<string, number>();
   private lastSelectedPageId?: number;
   private pageMeta = new Map<string, string>();
@@ -267,22 +342,33 @@ export class ChromeDevtoolsMcpUpstream {
 
   private async ensureCaller(): Promise<McpToolCaller> {
     if (this.caller !== undefined) return this.caller;
+    if (this.connectingPromise !== undefined) return this.connectingPromise;
     const factory = this.opts.callerFactory ?? (() => createChromeDevtoolsMcpCaller({
       command: this.opts.command,
       args: this.opts.args,
       ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {}),
+      timeoutMs: this.callTimeoutFor("take_snapshot"),
       onNotification: (method, params) => this.handleNotification(method, params)
     }));
-    this.ownedCaller = await factory();
-    this.caller = this.ownedCaller;
-    return this.caller;
+    const pending = factory().then((created) => {
+      this.ownedCaller = created;
+      this.caller = created;
+      return created;
+    });
+    this.connectingPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.connectingPromise === pending) this.connectingPromise = undefined;
+    }
   }
 
-  private async dropOwnedCaller(): Promise<void> {
+  private async dropOwnedCaller(expectedCaller?: McpToolCaller): Promise<void> {
     const owned = this.ownedCaller;
+    if (expectedCaller !== undefined && owned !== expectedCaller) return;
     this.ownedCaller = undefined;
     if (this.caller === owned) this.caller = undefined;
-    this.lastSelectedPageId = undefined
+    this.lastSelectedPageId = undefined;
     this.pageMeta.clear();
     if (owned !== undefined) {
       try { await owned.close(); } catch { /* already gone */ }
@@ -327,28 +413,90 @@ export class ChromeDevtoolsMcpUpstream {
     }
   }
 
-  private async invokeTool(caller: McpToolCaller, name: string, args: Record<string, unknown>): Promise<McpToolResult> {
-    const result = await caller(name, args);
+  private callTimeoutFor(name: string, overrideMs?: number): number {
+    if (overrideMs !== undefined && Number.isFinite(overrideMs) && overrideMs > 0) {
+      return Math.max(1, Math.trunc(overrideMs));
+    }
+    const base = Number.isFinite(this.opts.timeoutMs) && this.opts.timeoutMs > 0
+      ? this.opts.timeoutMs
+      : DEFAULT_MCP_TOOL_TIMEOUT_MS;
+    const cap = name === "take_screenshot" ? DEFAULT_SCREENSHOT_TIMEOUT_MS : DEFAULT_MCP_TOOL_TIMEOUT_MS;
+    return Math.max(1, Math.trunc(Math.min(base, cap)));
+  }
+
+  private async invokeTool(
+    caller: McpToolCaller,
+    name: string,
+    args: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<McpToolResult> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const callPromise = caller(name, args, { timeoutMs });
+    // Prevent unhandled rejections if the local timeout wins before caller settles.
+    callPromise.catch(() => { /* handled via race */ });
+    const result = await new Promise<McpToolResult>((resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new McpToolTimeoutError(name, timeoutMs));
+      }, timeoutMs);
+      timer.unref?.();
+      callPromise.then(resolve, reject);
+    }).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
     if (result.isError === true) {
       throw mapUpstreamError(mcpText(result) || `chrome-devtools-mcp tool ${name} failed`);
     }
     return result;
   }
 
-  private async tool(name: string, args: Record<string, unknown> = {}): Promise<McpToolResult> {
+  private async tool(
+    name: string,
+    args: Record<string, unknown> = {},
+    options?: { timeoutMs?: number }
+  ): Promise<McpToolResult> {
+    const timeoutMs = this.callTimeoutFor(name, options?.timeoutMs);
     const caller = await this.ensureCaller();
     try {
-      return await this.invokeTool(caller, name, args);
+      return await this.invokeTool(caller, name, args, timeoutMs);
     } catch (error) {
+      const owned = this.ownedCaller !== undefined && caller === this.ownedCaller;
+      if (isTimeoutFailure(error)) {
+        // A hung chrome-devtools-mcp call keeps its page/browser task queue
+        // locked indefinitely. Reset the owned stdio child so future calls start
+        // clean, and never blindly retry the timed-out call in place.
+        this.lastSelectedPageId = undefined;
+        if (owned) await this.dropOwnedCaller(caller);
+        throw new OmniError(
+          "wait_timeout",
+          `chrome-devtools-mcp tool "${name}" timed out after ${timeoutMs}ms.`,
+          {
+            retryable: true,
+            sideEffectDelivered: READ_ONLY_CDT_TOOLS.has(name) ? "no" : "maybe",
+            hint: owned
+              ? "The hung chrome-devtools-mcp session was reset so subsequent calls can proceed cleanly; retry the operation."
+              : "Retry the operation or check that the target browser page is responsive."
+          }
+        );
+      }
       // A semantic MCP tool error is final; only a broken owned stdio
       // connection is rebuilt once lazily before retrying.
-      const owned = this.ownedCaller !== undefined && caller === this.ownedCaller;
       if (!owned || error instanceof OmniError) throw mapUpstreamError(error);
-      await this.dropOwnedCaller();
+      await this.dropOwnedCaller(caller);
       const rebuilt = await this.ensureCaller();
       try {
-        return await this.invokeTool(rebuilt, name, args);
+        return await this.invokeTool(rebuilt, name, args, timeoutMs);
       } catch (retryError) {
+        if (isTimeoutFailure(retryError)) {
+          await this.dropOwnedCaller(rebuilt);
+          throw new OmniError(
+            "wait_timeout",
+            `chrome-devtools-mcp tool "${name}" timed out after ${timeoutMs}ms.`,
+            {
+              retryable: true,
+              sideEffectDelivered: READ_ONLY_CDT_TOOLS.has(name) ? "no" : "maybe"
+            }
+          );
+        }
         throw mapUpstreamError(retryError);
       }
     }
@@ -457,13 +605,16 @@ export class ChromeDevtoolsMcpUpstream {
     return selected.pageId;
   }
 
-  private async selectPage(target: BrowserTarget, pageId: number): Promise<void> {
-    if (target.tabId === undefined) return;
+  private async selectPage(target: BrowserTarget, pageId: number, bringToFront = false): Promise<void> {
+    if (!bringToFront && target.tabId === undefined) return;
     // Consecutive operations on the same tab reuse the already-selected page:
-    // only call select_page when the tab changed, the page closed, or after a
-    // transport rebuild.
-    if (this.lastSelectedPageId === pageId) return;
-    await this.tool("select_page", { pageId });
+    // only call select_page when the tab changed, the page closed, bringToFront
+    // is required (e.g. screenshot of a background tab), or after a transport rebuild.
+    if (!bringToFront && this.lastSelectedPageId === pageId) return;
+    await this.tool("select_page", {
+      pageId,
+      ...(bringToFront ? { bringToFront: true } : {})
+    });
     this.lastSelectedPageId = pageId;
   }
 
@@ -488,11 +639,22 @@ export class ChromeDevtoolsMcpUpstream {
   ): Promise<{ result: SnapshotBuildResult; nodes: A11yNode[]; rawText?: string }> {
     const pageId = await this.pageIdFor(target);
     await this.selectPage(target, pageId);
-    const result = await this.tool("take_snapshot", { pageId });
+    // Keep interactive (-i) snapshots compact and fast, while default snapshots
+    // and --full-tree request verbose: true so full AX nodes (paragraphs, body
+    // StaticText, ARIA grid rows/cells) are faithfully included without eval.
+    const verbose = opts.fullTree === true || opts.interactive !== true;
+    const result = await this.tool("take_snapshot", {
+      pageId,
+      ...(verbose ? { verbose: true } : {})
+    });
     const data = mcpData(result);
     const text = mcpText(result);
     assertNoChallenge(text, typeof data === "string" ? data : undefined);
-    const nodes = nodesFromAny(data ?? text);
+    const source =
+      data !== undefined && typeof data !== "string"
+        ? data
+        : extractSnapshotSection(typeof data === "string" ? data : text);
+    const nodes = nodesFromAny(source);
     return { result: buildSnapshot(nodes, opts), nodes };
   }
 
@@ -780,11 +942,19 @@ export class ChromeDevtoolsMcpUpstream {
       const pageId = await this.pageIdFor(target);
       await this.selectPage(target, pageId);
       const start = clock.now();
-      await this.tool("wait_for", {
-        pageId,
-        text: [req.text],
-        ...(req.timeoutMs !== undefined ? { timeout: req.timeoutMs } : {})
-      });
+      const waitTimeoutMs =
+        req.timeoutMs !== undefined
+          ? Math.max(req.timeoutMs + 2_000, 5_000)
+          : undefined;
+      await this.tool(
+        "wait_for",
+        {
+          pageId,
+          text: [req.text],
+          ...(req.timeoutMs !== undefined ? { timeout: req.timeoutMs } : {})
+        },
+        waitTimeoutMs !== undefined ? { timeoutMs: waitTimeoutMs } : undefined
+      );
       return {
         satisfied: true,
         elapsedMs: clock.now() - start,
@@ -801,7 +971,10 @@ export class ChromeDevtoolsMcpUpstream {
 
   async screenshot(target: BrowserTarget, req: ScreenshotRequest): Promise<ScreenshotResult> {
     const pageId = await this.pageIdFor(target);
-    await this.selectPage(target, pageId);
+    // Headful Chrome suspends compositor frame production for background tabs,
+    // causing CDP Page.captureScreenshot to hang indefinitely until the tab is
+    // visible. Bring the target tab to front before capturing.
+    await this.selectPage(target, pageId, true);
     const format = normalizeFormat(req.format);
     const result = await this.tool("take_screenshot", {
       pageId,
@@ -819,8 +992,14 @@ export class ChromeDevtoolsMcpUpstream {
         base64 = str(findField(data, ["data", "base64", "image"]));
         mimeType = str(findField(data, ["mimeType", "mime"])) ?? mimeType;
       } else if (typeof data === "string") {
-        base64 = data;
+        // chrome-devtools-mcp writes screenshots >= 2MB to a temp file and
+        // responds with "Saved screenshot to <path>." instead of inline base64.
+        base64 = readSavedScreenshotBase64(data) ?? (data.includes("Saved screenshot to") ? undefined : data);
       }
+    }
+    if (base64 === undefined) {
+      const text = mcpText(result);
+      if (text !== "") base64 = readSavedScreenshotBase64(text);
     }
     if (base64 === undefined) {
       throw new OmniError(

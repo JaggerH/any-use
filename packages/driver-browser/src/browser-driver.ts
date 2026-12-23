@@ -161,8 +161,12 @@ interface StoredBrowserSnapshot {
   nodes: A11yNode[];
   refMap: Map<string, string>;
   rawText?: string;
+  /** Timestamp when nodes were freshly captured from an act includeSnapshot/observe response. */
+  postSnapshotCapturedAt?: number;
   options: Pick<SnapshotRequestOptions, "interactive" | "query" | "maxNodes" | "maxDepth">;
 }
+
+const POST_SNAPSHOT_REUSE_TTL_MS = 2_000;
 
 const DESTRUCTIVE_CONTROL_NAME_RE = /\b(delete|remove|erase|drop|clear|reset|uninstall|logout|sign\s*out|pay|purchase|buy|checkout|submit|send|confirm)\b/i;
 
@@ -350,7 +354,19 @@ export class BrowserDriver implements OmniDriver {
     };
   }
 
+  private clearPostSnapshotFreshness(target?: string): void {
+    if (target === undefined || target === "") {
+      for (const stored of this.snapshots.values()) {
+        delete stored.postSnapshotCapturedAt;
+      }
+      return;
+    }
+    const stored = this.snapshots.get(target);
+    if (stored !== undefined) delete stored.postSnapshotCapturedAt;
+  }
+
   private emitTargetChange(target?: string): void {
+    this.clearPostSnapshotFreshness(target);
     for (const listener of this.targetChangeListeners) {
       try {
         listener(target);
@@ -417,9 +433,35 @@ export class BrowserDriver implements OmniDriver {
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const browserTarget = this.requireTarget(target);
+    const key = this.targetKey(browserTarget);
+    const stored = this.snapshots.get(key);
+    // Fast path after act/batch: when an interactive (-i) snapshot immediately
+    // follows an act that already returned a fresh postSnapshot tree, rebuild
+    // the requested filtered view locally without another upstream round-trip.
+    if (
+      opts.interactive === true &&
+      opts.fullTree !== true &&
+      opts.noCache !== true &&
+      stored !== undefined &&
+      stored.nodes.length > 0 &&
+      stored.postSnapshotCapturedAt !== undefined &&
+      this.clock.now() - stored.postSnapshotCapturedAt <= POST_SNAPSHOT_REUSE_TTL_MS
+    ) {
+      const result = buildSnapshot(stored.nodes, opts);
+      const refMap = refMapFor(result, stored.nodes);
+      this.snapshots.set(key, {
+        state: result.state,
+        nodes: stored.nodes,
+        refMap,
+        ...(stored.rawText !== undefined ? { rawText: stored.rawText } : {}),
+        postSnapshotCapturedAt: stored.postSnapshotCapturedAt,
+        options: snapshotBuildOptions(opts)
+      });
+      this.handles.replace(key, handlePinsFor(result, stored.nodes));
+      return result;
+    }
     const adapter = await this.requireAdapter();
     const { result, nodes, rawText } = await adapter.snapshot(browserTarget, opts);
-    const key = this.targetKey(browserTarget);
     const refMap = refMapFor(result, nodes);
     this.snapshots.set(key, {
       state: result.state,
@@ -574,10 +616,16 @@ export class BrowserDriver implements OmniDriver {
     // "No change" / unchanged replies carry no tree and must never clobber
     // the cached ref table. Only a usable post-action tree refreshes it.
     if (postSnapshotNodes !== undefined && postSnapshotNodes.length > 0) {
-      const options = stored?.options ?? {};
+      const prevOpts = stored?.options;
+      const hadFilters =
+        prevOpts?.interactive === true ||
+        (prevOpts?.query !== undefined && prevOpts.query !== "") ||
+        prevOpts?.maxNodes !== undefined ||
+        prevOpts?.maxDepth !== undefined;
+      const options = hadFilters ? {} : (prevOpts ?? {});
       const built = buildSnapshot(postSnapshotNodes, {
         ...options,
-        ...(stored !== undefined ? { previous: stored.state } : {})
+        ...(!hadFilters && stored !== undefined ? { previous: stored.state } : {})
       });
       const rawText = postSnapshotRawText ?? stored?.rawText;
       this.snapshots.set(key, {
@@ -585,10 +633,13 @@ export class BrowserDriver implements OmniDriver {
         nodes: postSnapshotNodes,
         refMap: refMapFor(built, postSnapshotNodes),
         ...(rawText !== undefined ? { rawText } : {}),
+        postSnapshotCapturedAt: this.clock.now(),
         options
       });
       this.handles.replace(key, handlePinsFor(built, postSnapshotNodes));
       out = { ...out, snapshot: built };
+    } else if (postSnapshotUnchanged !== true) {
+      this.clearPostSnapshotFreshness(key);
     }
     const totalMs = Math.max(0, this.clock.now() - started);
     void activeReq;
@@ -598,6 +649,7 @@ export class BrowserDriver implements OmniDriver {
   async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
     const browserTarget = this.requireTarget(target);
     const adapter = await this.requireAdapter();
+    this.clearPostSnapshotFreshness(this.targetKey(browserTarget));
     return adapter.wait(browserTarget, req, this.clock);
   }
 

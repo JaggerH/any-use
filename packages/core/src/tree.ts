@@ -15,6 +15,8 @@ export interface A11yNode {
   value?: string | number | boolean;
   disabled?: boolean;
   focused?: boolean;
+  focusable?: boolean;
+  selected?: boolean;
   interactive?: boolean;
   rect?: A11yRect;
   /** Optional stable identity used to keep refs/diffs stable across snapshots. */
@@ -88,11 +90,24 @@ export const INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
   "select"
 ]);
 
+/** ARIA container roles that provide grid/table context for row/gridcell interactivity. */
+export const GRID_CONTAINER_ROLES: ReadonlySet<string> = new Set([
+  "grid",
+  "treegrid",
+  "table",
+  "rowgroup"
+]);
+
+const HEADER_CELL_ROLES: ReadonlySet<string> = new Set(["columnheader", "rowheader"]);
+const TEXT_NODE_ROLES: ReadonlySet<string> = new Set(["statictext", "text"]);
+const DERIVED_NAME_MAX_LENGTH = 200;
+
 interface AnnotatedNode {
   node: A11yNode;
   id: string;
   depth: number;
   interactive: boolean;
+  displayName?: string;
   ref?: string;
   children: AnnotatedNode[];
   /** Raw descendants cut off at maxDepth (not annotated to keep pruning cheap). */
@@ -110,15 +125,128 @@ interface RenderableNode {
   depthHidden: number;
 }
 
-function isInteractive(node: A11yNode): boolean {
+function nonEmptyText(value: string | undefined): boolean {
+  return value !== undefined && value.trim() !== "";
+}
+
+function isHeaderRow(node: A11yNode): boolean {
+  const children = node.children;
+  if (children === undefined || children.length === 0) return false;
+  let sawHeader = false;
+  for (const child of children) {
+    const role = child.role.toLowerCase();
+    if (HEADER_CELL_ROLES.has(role)) {
+      sawHeader = true;
+      continue;
+    }
+    if (role === "gridcell" || role === "cell" || INTERACTIVE_ROLES.has(role)) return false;
+    if (child.focusable === true || child.focused === true || child.selected === true) return false;
+  }
+  return sawHeader;
+}
+
+function hasGridCellChild(node: A11yNode): boolean {
+  return (node.children ?? []).some((child) => {
+    const role = child.role.toLowerCase();
+    return role === "gridcell" || role === "cell";
+  });
+}
+
+function hasMeaningfulTextDescendant(node: A11yNode, includeSelf = false): boolean {
+  if (includeSelf && nonEmptyText(node.name)) return true;
+  for (const child of node.children ?? []) {
+    const role = child.role.toLowerCase();
+    if (TEXT_NODE_ROLES.has(role) && nonEmptyText(child.name)) return true;
+    if ((role === "gridcell" || role === "cell") && nonEmptyText(child.name)) return true;
+    if (hasMeaningfulTextDescendant(child, false)) return true;
+  }
+  return false;
+}
+
+function hasDirectStaticText(node: A11yNode): boolean {
+  for (const child of node.children ?? []) {
+    const role = child.role.toLowerCase();
+    if (TEXT_NODE_ROLES.has(role) && nonEmptyText(child.name)) return true;
+    if (INTERACTIVE_ROLES.has(role)) continue;
+    if (hasDirectStaticText(child)) return true;
+  }
+  return false;
+}
+
+function hasInteractiveDescendant(node: A11yNode): boolean {
+  for (const child of node.children ?? []) {
+    if (child.interactive === true || INTERACTIVE_ROLES.has(child.role.toLowerCase())) return true;
+    if (hasInteractiveDescendant(child)) return true;
+  }
+  return false;
+}
+
+/**
+ * Determine whether an accessibility node should receive an interactive `@eN` ref.
+ *
+ * In addition to standard `INTERACTIVE_ROLES` (buttons, links, inputs, tabs,
+ * options, menu items, treeitems), ARIA `row` and `gridcell` elements (such as
+ * Gmail message rows/cells) receive refs when they carry focusable/selected state,
+ * a non-empty name, or meaningful non-header content inside a grid/table — while
+ * skipping empty layout cells and header rows.
+ */
+export function isInteractiveNode(node: A11yNode, inGridContext = false): boolean {
   if (typeof node.interactive === "boolean") return node.interactive;
-  return INTERACTIVE_ROLES.has(node.role.toLowerCase());
+  const role = node.role.toLowerCase();
+  if (INTERACTIVE_ROLES.has(role)) return true;
+  if (role === "row") {
+    if (isHeaderRow(node)) return false;
+    if (node.focusable === true || node.focused === true || node.selected === true) return true;
+    if (nonEmptyText(node.name)) return true;
+    if (inGridContext || hasGridCellChild(node)) {
+      return hasMeaningfulTextDescendant(node, false) || hasInteractiveDescendant(node);
+    }
+    return false;
+  }
+  if (role === "gridcell") {
+    if (node.focusable === true || node.focused === true || node.selected === true) return true;
+    if (nonEmptyText(node.name)) return true;
+    if (hasDirectStaticText(node)) return true;
+    return false;
+  }
+  return false;
+}
+
+function collectTextSummary(node: A11yNode, parts: string[]): void {
+  for (const child of node.children ?? []) {
+    const role = child.role.toLowerCase();
+    if (INTERACTIVE_ROLES.has(role)) continue;
+    if (TEXT_NODE_ROLES.has(role) || role === "gridcell" || role === "cell") {
+      const text = child.name?.trim();
+      if (text !== undefined && text !== "" && parts[parts.length - 1] !== text) {
+        parts.push(text);
+        continue;
+      }
+    }
+    collectTextSummary(child, parts);
+  }
+}
+
+/** Derive a concise readable label for unnamed interactive row/gridcell nodes. */
+export function deriveNodeDisplayName(node: A11yNode): string | undefined {
+  if (nonEmptyText(node.name)) return node.name;
+  const role = node.role.toLowerCase();
+  if (role !== "row" && role !== "gridcell") return node.name;
+  const parts: string[] = [];
+  collectTextSummary(node, parts);
+  if (parts.length === 0) return undefined;
+  const joined = parts.join(" ").replace(/\s+/g, " ").trim();
+  if (joined === "") return undefined;
+  return joined.length > DERIVED_NAME_MAX_LENGTH
+    ? `${joined.slice(0, DERIVED_NAME_MAX_LENGTH - 1)}…`
+    : joined;
 }
 
 function formatNodeText(rec: AnnotatedNode): string {
   const node = rec.node;
   const parts: string[] = [`- ${node.role}`];
-  if (node.name !== undefined && node.name !== "") parts.push(JSON.stringify(node.name));
+  const label = rec.displayName ?? node.name;
+  if (label !== undefined && label !== "") parts.push(JSON.stringify(label));
   if (node.value !== undefined && node.value !== "") parts.push(`value=${JSON.stringify(String(node.value))}`);
   if (node.focused) parts.push("[focused]");
   if (node.disabled) parts.push("[disabled]");
@@ -140,7 +268,7 @@ function queryTokensOf(query: string | undefined): string[] {
 
 function nodeHaystack(rec: AnnotatedNode): string {
   const node = rec.node;
-  return `${node.role} ${node.name ?? ""} ${node.value !== undefined ? String(node.value) : ""}`.toLowerCase();
+  return `${node.role} ${rec.displayName ?? node.name ?? ""} ${node.value !== undefined ? String(node.value) : ""}`.toLowerCase();
 }
 
 function matchesTokens(rec: AnnotatedNode, tokens: string[]): boolean {
@@ -196,7 +324,12 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     return id;
   }
 
-  function annotateSiblings(siblings: A11yNode[], parentId: string | null, depth: number): AnnotatedNode[] {
+  function annotateSiblings(
+    siblings: A11yNode[],
+    parentId: string | null,
+    depth: number,
+    inGridContext: boolean
+  ): AnnotatedNode[] {
     const roleOrdinals = new Map<string, number>();
     const annotated: AnnotatedNode[] = [];
     for (const node of siblings) {
@@ -210,15 +343,26 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
         ? `key:${node.key}`
         : `${parentId ?? "root"}/${roleKey}[${ordinal}]`;
       const id = uniqueId(baseId);
-      const interactive = isInteractive(node);
+      const interactive = isInteractiveNode(node, inGridContext);
+      const displayName = interactive ? deriveNodeDisplayName(node) : node.name;
       let ref: string | undefined;
       if (interactive) {
         refCounter += 1;
         ref = `@e${refCounter}`;
       }
       const truncatedHere = maxDepth !== undefined && depth >= maxDepth;
-      const children = truncatedHere ? [] : annotateSiblings(node.children ?? [], id, depth + 1);
-      const rec: AnnotatedNode = { node, id, depth, interactive, children };
+      const childInGrid = inGridContext || GRID_CONTAINER_ROLES.has(roleKey);
+      const children = truncatedHere
+        ? []
+        : annotateSiblings(node.children ?? [], id, depth + 1, childInGrid);
+      const rec: AnnotatedNode = {
+        node,
+        id,
+        depth,
+        interactive,
+        ...(displayName !== undefined ? { displayName } : {}),
+        children
+      };
       if (truncatedHere) {
         const hidden = countRawSubtree(node.children);
         if (hidden > 0) rec.hiddenDescendants = hidden;
@@ -229,7 +373,7 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
     return annotated;
   }
 
-  const annotated = annotateSiblings(nodes, null, 1);
+  const annotated = annotateSiblings(nodes, null, 1, false);
   const tokens = queryTokensOf(opts.query);
   const interactiveOnly = opts.interactive === true;
 
@@ -312,7 +456,8 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
       text,
       role: rec.node.role
     };
-    if (rec.node.name !== undefined) entry.name = rec.node.name;
+    const effectiveName = rec.displayName ?? rec.node.name;
+    if (effectiveName !== undefined) entry.name = effectiveName;
     if (rec.node.key !== undefined) entry.key = rec.node.key;
     if (rec.node.disabled !== undefined) entry.disabled = rec.node.disabled;
     if (rec.ref !== undefined) entry.ref = rec.ref;
@@ -321,7 +466,7 @@ export function buildSnapshot(nodes: A11yNode[], opts: SnapshotOptions = {}): Sn
 
     if (rec.ref !== undefined) {
       const info: SnapshotRefInfo = { role: rec.node.role };
-      if (rec.node.name !== undefined) info.name = rec.node.name;
+      if (effectiveName !== undefined) info.name = effectiveName;
       if (rec.node.key !== undefined) info.key = rec.node.key;
       if (rec.node.rect !== undefined) info.rect = { ...rec.node.rect };
       refs[rec.ref] = info;
