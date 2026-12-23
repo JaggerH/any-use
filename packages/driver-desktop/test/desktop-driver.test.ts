@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { OmniError, formatTarget, parseTarget, type A11yNode } from "@omni-use/core";
+import { OmniError, formatTarget, parseTarget, type A11yNode, type DesktopTarget } from "@omni-use/core";
 import {
   AgentDesktopCliBackend,
   DESKTOP_INSTALL_HINTS,
@@ -10,6 +10,8 @@ import {
   OpenComputerUseMcpBackend,
   detectDesktopBackend,
   parseOrcaTreeText,
+  parseWinHwnd,
+  type AgentDesktopMcpCaller,
   type ExecCommandFn,
   type ExecCommandOptions,
   type ExecCommandResult,
@@ -58,6 +60,12 @@ function jsonOk(value: unknown, exitCode = 0): ExecCommandResult {
 function flag(args: string[], name: string): string | undefined {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
+}
+
+function desktopTarget(spec: string): DesktopTarget {
+  const target = parseTarget(spec);
+  if (target.surface !== "desktop") throw new Error(`expected desktop target: ${spec}`);
+  return target;
 }
 
 async function expectOmniError(promise: Promise<unknown>, code: string): Promise<OmniError> {
@@ -843,6 +851,414 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       driver.wait(target, { enabled: "@e3", timeoutMs: 20, pollIntervalMs: 5 })
     ).rejects.toMatchObject({ code: "wait_timeout" });
     expect(snap.refs["@e1"]).toBeDefined();
+  });
+
+  it("Windows foreground press acquires Win32 foreground via helper, retries once, and succeeds", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    let pressAttempts = 0;
+    const pressCalls: string[][] = [];
+    const { exec } = makeExec((command, args) => {
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
+      }
+      if (args[0] === "--headed" && args[1] === "press") {
+        pressAttempts += 1;
+        pressCalls.push([...args]);
+        if (pressAttempts === 1) {
+          return jsonOk(
+            agErrorEnvelope(
+              "press",
+              "ACTION_FAILED",
+              "Target window did not become foreground before headed delivery",
+              { delivery: "not_delivered", retry: "safe" }
+            ),
+            1
+          );
+        }
+        return jsonOk(
+          agEnvelope("press", {
+            action: "press",
+            disposition: { delivery: "delivered_verified", retry: "unsafe" }
+          })
+        );
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const backend = new AgentDesktopCliBackend({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (helperTarget) => {
+        helperTargets.push(`${helperTarget.kind}/${helperTarget.id}`);
+      }
+    });
+    const result = await backend.act(target, { kind: "press", key: "Shift+Tab", foreground: true });
+    expect(result.delivery).toBe("foreground");
+    expect(result.sideEffectDelivered).toBe("yes");
+    expect(pressAttempts).toBe(2);
+    expect(helperTargets).toEqual(["window/w-7148610"]);
+    expect(pressCalls[0]).toEqual(["--headed", "press", "shift+tab", "--window-id", "w-7148610"]);
+    expect(pressCalls[1]).toEqual(pressCalls[0]);
+  });
+
+  it("Windows foreground focus uses the same single Win32 helper retry", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    let focusAttempts = 0;
+    const { exec } = makeExec((command, args) => {
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
+      }
+      if (args[0] === "--headed" && args[1] === "focus-window") {
+        focusAttempts += 1;
+        if (focusAttempts === 1) {
+          return jsonOk(
+            agErrorEnvelope(
+              "focus-window",
+              "ACTION_FAILED",
+              "Target window did not become foreground before headed delivery"
+            ),
+            1
+          );
+        }
+        return jsonOk(
+          agEnvelope("focus-window", {
+            disposition: { delivery: "delivered_verified", retry: "unsafe" }
+          })
+        );
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const backend = new AgentDesktopCliBackend({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (helperTarget) => {
+        helperTargets.push(`${helperTarget.kind}/${helperTarget.id}`);
+      }
+    });
+    const result = await backend.act(target, { kind: "focus", foreground: true });
+    expect(result.delivery).toBe("foreground");
+    expect(focusAttempts).toBe(2);
+    expect(helperTargets).toEqual(["window/w-7148610"]);
+  });
+
+  it("Windows foreground retry stops after one helper attempt and maps persistent failure to window_not_focused", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    let pressAttempts = 0;
+    const { exec } = makeExec((command, args) => {
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
+      }
+      if (args[0] === "--headed" && args[1] === "press") {
+        pressAttempts += 1;
+        return jsonOk(
+          agErrorEnvelope(
+            "press",
+            "ACTION_FAILED",
+            "Target window did not become foreground before headed delivery",
+            { delivery: "not_delivered", retry: "safe" }
+          ),
+          1
+        );
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const backend = new AgentDesktopCliBackend({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (helperTarget) => {
+        helperTargets.push(`${helperTarget.kind}/${helperTarget.id}`);
+      }
+    });
+    const error = await expectOmniError(
+      backend.act(target, { kind: "press", key: "Shift+Tab", foreground: true }),
+      "window_not_focused"
+    );
+    expect(error.retryable).toBe(false);
+    expect(error.sideEffectDelivered).toBe("no");
+    expect(pressAttempts).toBe(2);
+    expect(helperTargets).toEqual(["window/w-7148610"]);
+  });
+
+  it("never invokes winForegroundHelper for agent-desktop when foreground is false or omitted", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    let clickAttempts = 0;
+    const { exec, calls } = makeExec((command, args) => {
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
+      }
+      if (args[0] === "click") {
+        clickAttempts += 1;
+        return jsonOk(agErrorEnvelope("click", "ACTION_FAILED", "window is not focused"), 1);
+      }
+      return undefined;
+    });
+    const helperTargets: string[] = [];
+    const backend = new AgentDesktopCliBackend({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0,
+      winForegroundHelper: (helperTarget) => {
+        helperTargets.push(`${helperTarget.kind}/${helperTarget.id}`);
+      }
+    });
+    await expectOmniError(
+      backend.act(target, { kind: "click", ref: "@s8f3k2p9:e1", foreground: false }),
+      "window_not_focused"
+    );
+    await expectOmniError(
+      backend.act(target, { kind: "click", ref: "@s8f3k2p9:e1" }),
+      "window_not_focused"
+    );
+    expect(clickAttempts).toBe(2);
+    expect(helperTargets).toEqual([]);
+    expect(calls.filter((call) => call.args[0] === "click")).toHaveLength(2);
+  });
+
+  it("default Windows foreground helper passes w- window ids as decimal HWNDs", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    const hwndEnvs: Array<string | undefined> = [];
+    let pressAttempts = 0;
+    const { exec } = makeExec((command, args, options) => {
+      if (command === "powershell.exe") {
+        hwndEnvs.push(options?.env?.OMNI_FG_HWND);
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
+      }
+      if (args[0] === "--headed" && args[1] === "press") {
+        pressAttempts += 1;
+        if (pressAttempts === 1) {
+          return jsonOk(
+            agErrorEnvelope(
+              "press",
+              "ACTION_FAILED",
+              "Target window did not become foreground before headed delivery"
+            ),
+            1
+          );
+        }
+        return jsonOk(agEnvelope("press", { disposition: { delivery: "delivered_verified" } }));
+      }
+      return undefined;
+    });
+    const backend = new AgentDesktopCliBackend({
+      exec,
+      platform: "win32",
+      winForegroundSettleMs: 0
+    });
+    const result = await backend.act(target, { kind: "press", key: "Shift+Tab", foreground: true });
+    expect(result.delivery).toBe("foreground");
+    expect(pressAttempts).toBe(2);
+    expect(hwndEnvs).toEqual(["7148610"]);
+  });
+
+  it("retries snapshot once with --force-electron-a11y for thin Chromium dialogs", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    const snapshotCalls: string[][] = [];
+    const dialogTree = {
+      role: "dialog",
+      name: "要允许远程调试吗？",
+      children: [
+        { role: "button", name: "在“设置”中关闭", ref_id: "@sdlg:e1" },
+        { role: "button", name: "允许", ref_id: "@sdlg:e2" },
+        { role: "button", name: "取消", ref_id: "@sdlg:e3" }
+      ]
+    };
+    const { exec } = makeExec((command, args) => {
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
+      }
+      if (args[0] === "snapshot") {
+        snapshotCalls.push([...args]);
+        if (!args.includes("--force-electron-a11y")) {
+          return jsonOk(
+            agErrorEnvelope(
+              "snapshot",
+              "ACTION_FAILED",
+              "The Chromium tree is still thin after its accessibility build settled",
+              { delivery: "not_delivered", retry: "safe" },
+              { suggestion: "Pass --force-electron-a11y to read the tree as the application publishes it" }
+            ),
+            1
+          );
+        }
+        return jsonOk(agEnvelope("snapshot", { app: "Google Chrome", snapshot_id: "sdlg", tree: dialogTree }));
+      }
+      return undefined;
+    });
+    const backend = new AgentDesktopCliBackend({ exec, platform: "win32" });
+    const nodes = await backend.snapshot(target);
+    const names = nodes.flatMap((node) => [
+      node.name,
+      ...(node.children ?? []).map((child) => child.name)
+    ]);
+    expect(names).toContain("允许");
+    expect(names).toContain("取消");
+    expect(snapshotCalls).toHaveLength(2);
+    expect(snapshotCalls[0]).not.toContain("--force-electron-a11y");
+    expect(snapshotCalls[1]).toEqual([
+      "snapshot",
+      "--window-id",
+      "w-7148610",
+      "--include-bounds",
+      "--force-electron-a11y"
+    ]);
+  });
+
+  it("passes force_electron_a11y on the MCP snapshot retry", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    const snapshotArgs: Array<Record<string, unknown>> = [];
+    const mcpCaller: AgentDesktopMcpCaller = async (name, args = {}) => {
+      if (name === "desktop_status") {
+        return {
+          content: [],
+          structuredContent: agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          }),
+          isError: false
+        };
+      }
+      if (name === "desktop_snapshot") {
+        snapshotArgs.push({ ...args });
+        if (args.force_electron_a11y !== true) {
+          return {
+            content: [],
+            structuredContent: agErrorEnvelope(
+              "snapshot",
+              "ACTION_FAILED",
+              "The Chromium tree is still thin after its accessibility build settled",
+              { delivery: "not_delivered", retry: "safe" },
+              { suggestion: "Pass --force-electron-a11y" }
+            ),
+            isError: true
+          };
+        }
+        return {
+          content: [],
+          structuredContent: agEnvelope("snapshot", {
+            tree: [
+              { role: "button", name: "允许", ref_id: "@sdlg:e1" },
+              { role: "button", name: "取消", ref_id: "@sdlg:e2" }
+            ]
+          }),
+          isError: false
+        };
+      }
+      return { content: [], structuredContent: agEnvelope(name, {}), isError: false };
+    };
+    const backend = new AgentDesktopCliBackend({
+      exec: async () => ({ stdout: "", stderr: "unexpected", exitCode: 1 }),
+      platform: "win32",
+      mcpCaller
+    });
+    const nodes = await backend.snapshot(target);
+    expect(nodes.map((node) => node.name)).toEqual(["允许", "取消"]);
+    expect(snapshotArgs).toHaveLength(2);
+    expect(snapshotArgs[0]?.force_electron_a11y).toBeUndefined();
+    expect(snapshotArgs[1]?.force_electron_a11y).toBe(true);
+  });
+
+  it("does not loop on persistent thin Chromium tree errors", async () => {
+    const target = desktopTarget("desktop:window/w-7148610");
+    let snapshotAttempts = 0;
+    const { exec } = makeExec((command, args) => {
+      if (command !== "agent-desktop") return undefined;
+      if (args[0] === "status") {
+        return jsonOk(
+          agEnvelope("status", {
+            permissions: {
+              accessibility: { state: "granted" },
+              screen_recording: { state: "granted" }
+            }
+          })
+        );
+      }
+      if (args[0] === "snapshot") {
+        snapshotAttempts += 1;
+        return jsonOk(
+          agErrorEnvelope(
+            "snapshot",
+            "ACTION_FAILED",
+            "The Chromium tree is still thin after its accessibility build settled",
+            { delivery: "not_delivered", retry: "safe" },
+            { suggestion: "Pass --force-electron-a11y to read the tree as the application publishes it" }
+          ),
+          1
+        );
+      }
+      return undefined;
+    });
+    const backend = new AgentDesktopCliBackend({ exec, platform: "win32" });
+    await expectOmniError(backend.snapshot(target), "internal_error");
+    expect(snapshotAttempts).toBe(2);
+  });
+});
+
+describe("parseWinHwnd", () => {
+  it("normalizes agent-desktop w- ids and rejects non-numeric targets", () => {
+    expect(parseWinHwnd("w-7148610")).toBe("7148610");
+    expect(parseWinHwnd("7148610")).toBe("7148610");
+    expect(parseWinHwnd("0x10")).toBe("16");
+    expect(parseWinHwnd("w-123; calc.exe")).toBeUndefined();
+    expect(parseWinHwnd("w-")).toBeUndefined();
+    expect(parseWinHwnd("chrome")).toBeUndefined();
   });
 });
 

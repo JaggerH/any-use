@@ -97,7 +97,7 @@ export function windowNotFocusedError(message = "The target window could not be 
 }
 
 const WINDOW_NOT_FOCUSED_PATTERN =
-  /window_not_focused|window is not focused|not focused|restore was already requested|setforegroundwindow|set foreground window|foreground lock|foreground window lock|allowsetforegroundwindow|foreground activation/i;
+  /did not become foreground|become foreground|window_not_focused|window is not focused|not focused|restore was already requested|setforegroundwindow|set foreground window|foreground lock|foreground window lock|allowsetforegroundwindow|foreground activation/i;
 
 export function isWindowNotFocusedText(...parts: Array<string | null | undefined>): boolean {
   return WINDOW_NOT_FOCUSED_PATTERN.test(parts.filter((part) => typeof part === "string" && part !== "").join(" "));
@@ -1042,8 +1042,16 @@ const WIN_FOREGROUND_SCRIPT = [
   "}"
 ].join("\n");
 
-function normalizeWindowsHwnd(id: string): string | undefined {
-  const trimmed = id.trim();
+/**
+ * Parse a Win32 window target id into a decimal HWND.
+ * Supports agent-desktop's `w-<digits>` window ids (e.g. `w-7148610` -> `7148610`),
+ * decimal ids, and `0x` hex ids. Returns undefined for anything else so arbitrary
+ * target strings never reach the PowerShell helper.
+ */
+export function parseWinHwnd(id: string | undefined): string | undefined {
+  const trimmed = (id ?? "").trim();
+  const agentDesktop = /^w-(\d+)$/i.exec(trimmed);
+  if (agentDesktop !== null) return BigInt(agentDesktop[1] as string).toString(10);
   if (/^0x[0-9a-fA-F]+$/.test(trimmed)) return BigInt(trimmed).toString(10);
   if (/^\d+$/.test(trimmed)) return BigInt(trimmed).toString(10);
   return undefined;
@@ -1055,6 +1063,66 @@ function normalizeWindowsProcessName(id: string): string | undefined {
   return trimmed;
 }
 
+export interface WinForegroundAcquirerOptions {
+  exec: ExecCommandFn;
+  baseEnv: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  winForegroundHelper?: WinForegroundHelper;
+  winForegroundSettleMs?: number;
+}
+
+/** Shared Win32 foreground acquisition used by every desktop backend that supports `foreground: true`. */
+export class WinForegroundAcquirer {
+  private readonly exec: ExecCommandFn;
+  private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly timeoutMs: number;
+  private readonly helper?: WinForegroundHelper;
+  private readonly settleMs: number;
+
+  constructor(options: WinForegroundAcquirerOptions) {
+    this.exec = options.exec;
+    this.baseEnv = options.baseEnv;
+    this.timeoutMs = options.timeoutMs;
+    this.helper = options.winForegroundHelper;
+    this.settleMs = options.winForegroundSettleMs ?? DEFAULT_WIN_FOREGROUND_SETTLE_MS;
+  }
+
+  private async invokeDefault(target: DesktopTarget): Promise<void> {
+    let env: NodeJS.ProcessEnv;
+    if (target.kind === "window") {
+      const hwnd = parseWinHwnd(target.id);
+      if (hwnd === undefined) return;
+      env = { OMNI_FG_HWND: hwnd };
+    } else {
+      const processName = normalizeWindowsProcessName(target.id);
+      if (processName === undefined) return;
+      env = { OMNI_FG_PROCESS: processName };
+    }
+    await safeExec(this.exec, "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WIN_FOREGROUND_SCRIPT], {
+      timeoutMs: Math.min(this.timeoutMs, 5_000),
+      env: { ...this.baseEnv, ...env }
+    });
+  }
+
+  async invoke(target: DesktopTarget): Promise<void> {
+    try {
+      if (this.helper !== undefined) await this.helper(target);
+      else await this.invokeDefault(target);
+    } catch {
+      // Best effort: the caller retries the upstream action once and surfaces window_not_focused if it still fails.
+    }
+  }
+
+  async settle(): Promise<void> {
+    if (this.settleMs > 0) await sleep(this.settleMs);
+  }
+
+  async acquire(target: DesktopTarget): Promise<void> {
+    await this.invoke(target);
+    await this.settle();
+  }
+}
+
 /** Thin wrapper over official upstream desktop CLI `--json` interfaces. */
 export class ExternalDesktopCliBackend implements DesktopBackend {
   readonly kind: ExternalDesktopCliKind;
@@ -1063,8 +1131,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
   private readonly readScreenshotFile: ScreenshotFileReader;
-  private readonly winForegroundHelper?: WinForegroundHelper;
-  private readonly winForegroundSettleMs: number;
+  private readonly winForeground: WinForegroundAcquirer;
   private readonly indexByTarget = new Map<string, Map<string, number>>();
   private readonly windowAppMap = new Map<string, string>();
   private readonly now: () => number;
@@ -1077,8 +1144,13 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     this.baseEnv = options.env ?? {};
     this.timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.readScreenshotFile = options.readFile ?? defaultScreenshotFileReader;
-    this.winForegroundHelper = options.winForegroundHelper;
-    this.winForegroundSettleMs = options.winForegroundSettleMs ?? DEFAULT_WIN_FOREGROUND_SETTLE_MS;
+    this.winForeground = new WinForegroundAcquirer({
+      exec: this.exec,
+      baseEnv: this.baseEnv,
+      timeoutMs: this.timeoutMs,
+      ...(options.winForegroundHelper !== undefined ? { winForegroundHelper: options.winForegroundHelper } : {}),
+      ...(options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: options.winForegroundSettleMs } : {})
+    });
     this.now = options.now ?? (() => Date.now());
     this.permissionCache = new PermissionCache(options.permissionCacheTtlMs ?? DEFAULT_PERMISSION_CACHE_TTL_MS, this.now);
   }
@@ -1230,34 +1302,12 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     });
   }
 
-  private async invokeDefaultWinForeground(target: DesktopTarget): Promise<void> {
-    let env: NodeJS.ProcessEnv;
-    if (target.kind === "window") {
-      const hwnd = normalizeWindowsHwnd(target.id);
-      if (hwnd === undefined) return;
-      env = { OMNI_FG_HWND: hwnd };
-    } else {
-      const processName = normalizeWindowsProcessName(target.id);
-      if (processName === undefined) return;
-      env = { OMNI_FG_PROCESS: processName };
-    }
-    await safeExec(this.exec, "powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WIN_FOREGROUND_SCRIPT], {
-      timeoutMs: Math.min(this.timeoutMs, 5_000),
-      env: { ...this.baseEnv, ...env }
-    });
+  private invokeWinForegroundHelper(target: DesktopTarget): Promise<void> {
+    return this.winForeground.invoke(target);
   }
 
-  private async invokeWinForegroundHelper(target: DesktopTarget): Promise<void> {
-    try {
-      if (this.winForegroundHelper !== undefined) await this.winForegroundHelper(target);
-      else await this.invokeDefaultWinForeground(target);
-    } catch {
-      // Best effort: the caller retries the upstream action once and surfaces window_not_focused if it still fails.
-    }
-  }
-
-  private async settleAfterWinForeground(): Promise<void> {
-    if (this.winForegroundSettleMs > 0) await sleep(this.winForegroundSettleMs);
+  private settleAfterWinForeground(): Promise<void> {
+    return this.winForeground.settle();
   }
 
   async snapshot(target: DesktopTarget, opts: DesktopSnapshotOptions = {}): Promise<A11yNode[]> {
@@ -1567,6 +1617,10 @@ export interface AgentDesktopCliBackendOptions {
   prefixArgs?: string[];
   /** Injectable reader for upstream screenshot paths (default node:fs/promises readFile). */
   readFile?: ScreenshotFileReader;
+  /** Injectable Windows foreground helper; only invoked when platform is win32 and foreground === true. */
+  winForegroundHelper?: WinForegroundHelper;
+  /** Settle delay after the Windows foreground helper before retrying (default 120ms). */
+  winForegroundSettleMs?: number;
   /** Injectable persistent stdio MCP caller for agent-desktop `mcp` (optional; tests). */
   mcpCaller?: AgentDesktopMcpCaller;
   /** Use the persistent `agent-desktop mcp` stdio channel with CLI fallback (default: auto). */
@@ -2037,6 +2091,15 @@ function agentDesktopMcpEnvelope(result: AgentDesktopMcpToolResult): Record<stri
   return isRec(parsed) ? parsed : undefined;
 }
 
+const THIN_CHROMIUM_TREE_PATTERN = /Chromium tree is still thin|--force-electron-a11y/i;
+
+function isThinChromiumTreeError(error: unknown): boolean {
+  if (error instanceof OmniError) {
+    return THIN_CHROMIUM_TREE_PATTERN.test(`${error.message} ${error.hint ?? ""}`);
+  }
+  return error instanceof Error && THIN_CHROMIUM_TREE_PATTERN.test(error.message);
+}
+
 /** Thin wrapper over the real Vercel `agent-desktop` CLI JSON envelope protocol. */
 export class AgentDesktopCliBackend implements DesktopBackend {
   readonly kind = "agent-desktop" as const;
@@ -2047,6 +2110,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
   private readonly readScreenshotFile: ScreenshotFileReader;
+  private readonly winForeground: WinForegroundAcquirer;
   private readonly windowAppMap = new Map<string, string>();
   private readonly now: () => number;
   private readonly permissionCache: PermissionCache;
@@ -2083,6 +2147,13 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     this.baseEnv = options.env ?? {};
     this.timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.readScreenshotFile = options.readFile ?? defaultScreenshotFileReader;
+    this.winForeground = new WinForegroundAcquirer({
+      exec: this.exec,
+      baseEnv: this.baseEnv,
+      timeoutMs: this.timeoutMs,
+      ...(options.winForegroundHelper !== undefined ? { winForegroundHelper: options.winForegroundHelper } : {}),
+      ...(options.winForegroundSettleMs !== undefined ? { winForegroundSettleMs: options.winForegroundSettleMs } : {})
+    });
     this.now = options.now ?? (() => Date.now());
     this.permissionCache = new PermissionCache(options.permissionCacheTtlMs ?? DEFAULT_PERMISSION_CACHE_TTL_MS, this.now);
     this.injectedMcpCaller = options.mcpCaller !== undefined;
@@ -2378,30 +2449,44 @@ export class AgentDesktopCliBackend implements DesktopBackend {
 
   private async snapshotImpl(target: DesktopTarget, opts: SnapshotRequestOptions = {}): Promise<A11yNode[]> {
     await this.ensurePermission("accessibility");
-    const args = ["snapshot", ...targetArgs(target)];
-    if (opts.interactive === true) args.push("-i");
-    if (opts.compact === true) args.push("--compact");
-    if (opts.maxDepth !== undefined) args.push("--max-depth", String(opts.maxDepth));
-    args.push("--include-bounds");
-    const mcpArgs: Record<string, unknown> = {
+    const baseArgs = ["snapshot", ...targetArgs(target)];
+    if (opts.interactive === true) baseArgs.push("-i");
+    if (opts.compact === true) baseArgs.push("--compact");
+    if (opts.maxDepth !== undefined) baseArgs.push("--max-depth", String(opts.maxDepth));
+    baseArgs.push("--include-bounds");
+    const baseMcpArgs: Record<string, unknown> = {
       include_bounds: true,
       ...(target.kind === "app" ? { app: target.id } : { window_id: target.id }),
       ...(opts.interactive === true ? { interactive_only: true } : {}),
       ...(opts.compact === true ? { compact: true } : {}),
       ...(opts.maxDepth !== undefined ? { max_depth: opts.maxDepth } : {})
     };
-    const result = await this.invokeWithMcp({ tool: "desktop_snapshot", args: mcpArgs }, args);
-    const { data } = parseAgentDesktopEnvelope(
-      result,
-      this.platform,
-      `${this.kind} snapshot ${target.id}`
-    );
-    const tree = isRec(data)
-      ? (data.tree ?? data.root ?? data.nodes ?? (typeof data.role === "string" ? data : undefined))
-      : Array.isArray(data)
-        ? data
-        : undefined;
-    return tree === undefined ? [] : agentDesktopNodes(tree);
+    const runSnapshot = async (forceElectronA11y: boolean): Promise<A11yNode[]> => {
+      const args = forceElectronA11y ? [...baseArgs, "--force-electron-a11y"] : baseArgs;
+      const mcpArgs = forceElectronA11y
+        ? { ...baseMcpArgs, force_electron_a11y: true }
+        : baseMcpArgs;
+      const result = await this.invokeWithMcp({ tool: "desktop_snapshot", args: mcpArgs }, args);
+      const { data } = parseAgentDesktopEnvelope(
+        result,
+        this.platform,
+        `${this.kind} snapshot ${target.id}`
+      );
+      const tree = isRec(data)
+        ? (data.tree ?? data.root ?? data.nodes ?? (typeof data.role === "string" ? data : undefined))
+        : Array.isArray(data)
+          ? data
+          : undefined;
+      return tree === undefined ? [] : agentDesktopNodes(tree);
+    };
+    try {
+      return await runSnapshot(false);
+    } catch (error) {
+      // Small native Chromium dialogs legitimately have only a few controls;
+      // agent-desktop's thin-tree guard requires an explicit opt-in. Retry once.
+      if (!isThinChromiumTreeError(error)) throw error;
+      return runSnapshot(true);
+    }
   }
 
   async act(target: DesktopTarget, req: ActRequest, context?: DesktopActContext): Promise<ActResult> {
@@ -2589,13 +2674,38 @@ export class AgentDesktopCliBackend implements DesktopBackend {
     if (tier === "foreground" && req.foreground !== true) throw backgroundUnavailableError();
     await this.ensurePermission("accessibility");
 
+    const useWinFocus = this.platform === "win32" && req.foreground === true;
+    const runForeground = async (): Promise<ActResult> => {
+      try {
+        return await runAttempt(true);
+      } catch (error) {
+        if (!useWinFocus || !isWindowNotFocusedNoSideEffect(error)) throw error;
+        await this.winForeground.acquire(target);
+        try {
+          return await runAttempt(true);
+        } catch (retryError) {
+          const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+          if (
+            (retryError instanceof OmniError && retryError.code === "window_not_focused") ||
+            isWindowNotFocusedText(retryMessage)
+          ) {
+            throw windowNotFocusedError(retryMessage);
+          }
+          throw retryError;
+        }
+      }
+    };
+
     if (tier === "background") return runAttempt(false);
-    if (tier === "foreground") return runAttempt(true);
+    if (tier === "foreground") return runForeground();
     try {
       return await runAttempt(false);
     } catch (error) {
-      if (req.foreground === true && isBackgroundUnavailableNoSideEffect(error)) {
-        return runAttempt(true);
+      if (
+        req.foreground === true &&
+        (isBackgroundUnavailableNoSideEffect(error) || (useWinFocus && isWindowNotFocusedNoSideEffect(error)))
+      ) {
+        return runForeground();
       }
       throw error;
     }
