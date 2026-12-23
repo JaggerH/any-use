@@ -259,4 +259,106 @@ describe("buildSnapshot", () => {
     expect(again.treeDiff).toBe(true);
     expect(again.text).toBe("No change in accessibility tree");
   });
+
+  it("assigns refs to clickable ARIA grid rows and non-empty gridcells without flooding header or empty layout cells", () => {
+    const gmailGrid: A11yNode[] = [
+      {
+        role: "RootWebArea",
+        name: "Search results - Gmail",
+        children: [
+          {
+            role: "tree",
+            children: [{ role: "treeitem", name: "Inbox", key: "tree_1" }]
+          },
+          {
+            role: "grid",
+            children: [
+              {
+                role: "row",
+                key: "hdr_row",
+                children: [
+                  { role: "columnheader", name: "Sender", key: "hdr_1" },
+                  { role: "columnheader", name: "Subject", key: "hdr_2" }
+                ]
+              },
+              {
+                role: "row",
+                key: "empty_spacer_row",
+                children: [{ role: "gridcell", key: "empty_cell" }]
+              },
+              {
+                role: "row",
+                key: "mail_row_1",
+                name: "Anthropic Security - Bug Bounty Update",
+                focusable: true,
+                children: [
+                  { role: "gridcell", key: "spacer_cell_1" },
+                  {
+                    role: "gridcell",
+                    key: "cb_cell",
+                    children: [{ role: "checkbox", name: "Select", key: "cb_1" }]
+                  },
+                  { role: "gridcell", name: "Anthropic Security", key: "sender_cell_1" },
+                  {
+                    role: "gridcell",
+                    key: "subject_cell_1",
+                    children: [{ role: "StaticText", name: "Re: Scope Expansion", key: "txt_1" }]
+                  }
+                ]
+              },
+              {
+                role: "row",
+                key: "mail_row_2",
+                children: [
+                  {
+                    role: "gridcell",
+                    key: "sender_cell_2",
+                    children: [{ role: "StaticText", name: "HackerOne", key: "txt_2" }]
+                  },
+                  {
+                    role: "gridcell",
+                    key: "subject_cell_2",
+                    children: [{ role: "StaticText", name: "Report Triaged", key: "txt_3" }]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ];
+
+    const full = buildSnapshot(gmailGrid);
+    const interactive = buildSnapshot(gmailGrid, { interactive: true });
+    expect(interactive.refs).toEqual(full.refs);
+
+    const refKeys = new Set(Object.values(interactive.refs).map((info) => info.key));
+    expect(refKeys.has("tree_1")).toBe(true);
+    expect(refKeys.has("mail_row_1")).toBe(true);
+    expect(refKeys.has("cb_1")).toBe(true);
+    expect(refKeys.has("sender_cell_1")).toBe(true);
+    expect(refKeys.has("subject_cell_1")).toBe(true);
+    expect(refKeys.has("mail_row_2")).toBe(true);
+    expect(refKeys.has("sender_cell_2")).toBe(true);
+    expect(refKeys.has("subject_cell_2")).toBe(true);
+
+    // Header rows and empty layout spacer cells/rows must NOT receive refs.
+    expect(refKeys.has("hdr_row")).toBe(false);
+    expect(refKeys.has("empty_spacer_row")).toBe(false);
+    expect(refKeys.has("empty_cell")).toBe(false);
+    expect(refKeys.has("spacer_cell_1")).toBe(false);
+    expect(refKeys.has("cb_cell")).toBe(false);
+
+    // Unnamed rows/gridcells derive readable names from descendant StaticText.
+    const row2 = Object.values(interactive.refs).find((info) => info.key === "mail_row_2");
+    expect(row2?.name).toContain("HackerOne");
+    expect(row2?.name).toContain("Report Triaged");
+    const subj1 = Object.values(interactive.refs).find((info) => info.key === "subject_cell_1");
+    expect(subj1?.name).toBe("Re: Scope Expansion");
+
+    // Query filtering finds unnamed rows/gridcells by derived text.
+    const queried = buildSnapshot(gmailGrid, { interactive: true, query: "Report Triaged" });
+    expect(queried.text).toContain("Report Triaged");
+    expect(Object.values(queried.refs).some((info) => info.key === "subject_cell_2")).toBe(true);
+  });
 });

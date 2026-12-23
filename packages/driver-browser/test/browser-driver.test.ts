@@ -519,7 +519,7 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     const snap = await driver.snapshot(target, {});
     expect(calls.some((call) => call.name === "select_page" && call.args.pageId === 2)).toBe(true);
     expect(calls.find((call) => call.name === "select_page")?.args).toEqual({ pageId: 2 });
-    expect(calls.find((call) => call.name === "take_snapshot")?.args).toEqual({ pageId: 2 });
+    expect(calls.find((call) => call.name === "take_snapshot")?.args).toEqual({ pageId: 2, verbose: true });
     expect(snap.text).toContain('- button "Buy" [ref=@e1]');
     expect(snap.refs["@e1"]?.key).toBe("1_1");
 
@@ -572,6 +572,7 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
       width: 1,
       height: 1
     });
+    expect(byName("select_page").at(-1)?.args).toEqual({ pageId: 2, bringToFront: true });
     expect(byName("take_screenshot")[0]?.args).toEqual({
       pageId: 2,
       format: "png",
@@ -624,11 +625,11 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     // Target with no tabId defaults to the selected page's real numeric pageId.
     await driver.snapshot(parseTarget("browser:chrome"), {});
     expect(calls.some((call) => call.name === "select_page")).toBe(false);
-    expect(calls.find((call) => call.name === "take_snapshot")?.args).toEqual({ pageId: 7 });
+    expect(calls.find((call) => call.name === "take_snapshot")?.args).toEqual({ pageId: 7, verbose: true });
 
     await driver.snapshot(parseTarget("browser:chrome:9"), {});
     expect(calls.filter((call) => call.name === "select_page").at(-1)?.args).toEqual({ pageId: 9 });
-    expect(calls.filter((call) => call.name === "take_snapshot").at(-1)?.args).toEqual({ pageId: 9 });
+    expect(calls.filter((call) => call.name === "take_snapshot").at(-1)?.args).toEqual({ pageId: 9, verbose: true });
 
     await expect(driver.snapshot(parseTarget("browser:chrome:999"), {})).rejects.toMatchObject({
       code: "not_found"
@@ -640,7 +641,7 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
       if (name === "list_pages") return [{ id: 1, title: "Home", url: "https://example.com" }];
       if (name === "select_page") return { ok: true };
       if (name === "take_snapshot") {
-        expect(args).toEqual({ pageId: 1 });
+        expect(args).toEqual({ pageId: 1, verbose: true });
         return { content: [{ type: "text", text: "Error: element not found" }], isError: true };
       }
       return {};
