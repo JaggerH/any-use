@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseTarget } from "@omni-use/core";
+import { parseTarget } from "@any-use/core";
 import {
   BrowserDriver,
   ChromeDevtoolsMcpUpstream,

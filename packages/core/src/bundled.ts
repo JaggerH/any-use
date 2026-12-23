@@ -22,7 +22,7 @@ export interface BundledNodeBin {
 export interface ResolveBundledOptions {
   /**
    * Module URL/string used as the resolution origin for `createRequire`.
-   * Defaults to this module's URL, which resolves `@omni-use/core` own
+   * Defaults to this module's URL, which resolves `@any-use/core` own
    * dependencies. Drivers pass their own `import.meta.url` so their
    * dependencies resolve from their package's `node_modules`.
    */

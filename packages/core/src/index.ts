@@ -1,4 +1,5 @@
 export * from "./bundled.js";
+export * from "./env.js";
 export * from "./stdio-close.js";
 export * from "./target.js";
 export * from "./errors.js";

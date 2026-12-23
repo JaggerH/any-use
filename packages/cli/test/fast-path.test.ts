@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { OmniEnvelope, SnapshotView } from "@omni-use/core";
+import type { AnyEnvelope, SnapshotView } from "@any-use/core";
 import { runCli, type CliIO } from "../src/index.js";
 
 const cleanups: Array<() => void> = [];
@@ -32,9 +32,9 @@ function createContext(): {
     cwd: dir,
     env: {
       ...process.env,
-      OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json"),
-      OMNI_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
-      OMNI_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
+      ANY_USE_SESSIONS_FILE: join(dir, "sessions.json"),
+      ANY_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
+      ANY_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
     },
     homeDir: dir
   };
@@ -50,8 +50,8 @@ function createContext(): {
   };
 }
 
-function parseJson<T = Record<string, unknown>>(text: string): OmniEnvelope<T> {
-  return JSON.parse(text) as OmniEnvelope<T>;
+function parseJson<T = Record<string, unknown>>(text: string): AnyEnvelope<T> {
+  return JSON.parse(text) as AnyEnvelope<T>;
 }
 
 function refFor(snapshot: SnapshotView | undefined, name: string): string {

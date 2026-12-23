@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
-  OmniError,
-  OmniRouter,
+  AnyError,
+  AnyRouter,
   SnapshotCache,
   buildSnapshot,
   createMockRouter,
   type ActRequest,
   type ActResult,
   type DriverCapabilities,
-  type OmniDriver,
+  type AnyDriver,
   type SnapshotBuildResult,
   type SnapshotRequestOptions
 } from "../src/index.js";
@@ -23,7 +23,7 @@ function tree(name: string): SnapshotBuildResult {
   ]);
 }
 
-interface CountingDriver extends OmniDriver {
+interface CountingDriver extends AnyDriver {
   snapshotCalls: number;
   actCalls: number;
   waitCalls: number;
@@ -147,10 +147,10 @@ describe("SnapshotCache (bounded LRU)", () => {
   });
 });
 
-describe("OmniRouter snapshot cache integration", () => {
+describe("AnyRouter snapshot cache integration", () => {
   it("hits memory in 0ms for identical snapshots and reports cache metadata", async () => {
     const driver = countingDriver();
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(driver);
     try {
       const first = await router.snapshot("desktop:app/Notes");
@@ -174,7 +174,7 @@ describe("OmniRouter snapshot cache integration", () => {
 
   it("keeps filter variants separate, and noCache/fullTree force fresh scans and invalidate", async () => {
     const driver = countingDriver();
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(driver);
     try {
       await router.snapshot("desktop:app/Notes");
@@ -209,7 +209,7 @@ describe("OmniRouter snapshot cache integration", () => {
   it("honors the short TTL window via the injected clock", async () => {
     let now = 10_000;
     const driver = countingDriver();
-    const router = new OmniRouter({
+    const router = new AnyRouter({
       now: () => now,
       snapshotCacheTtlMs: 100,
       snapshotCacheStore: { load: () => ({}), save: () => {} }
@@ -233,7 +233,7 @@ describe("OmniRouter snapshot cache integration", () => {
 
   it("refreshes default cache from act postSnapshot and invalidates query variants", async () => {
     const driver = countingDriver();
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(driver);
     try {
       await router.snapshot("desktop:app/Notes");
@@ -263,7 +263,7 @@ describe("OmniRouter snapshot cache integration", () => {
 
   it("invalidates on writes without postSnapshot, on wait, and on errors, but keeps cache on No change", async () => {
     const driver = countingDriver();
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(driver);
     try {
       await router.snapshot("desktop:app/Notes");
@@ -299,7 +299,7 @@ describe("OmniRouter snapshot cache integration", () => {
       expect(driver.snapshotCalls).toBe(3);
 
       driver.setActHandler((req) => {
-        throw new OmniError("internal_error", `boom ${req.kind}`, { sideEffectDelivered: "maybe" });
+        throw new AnyError("internal_error", `boom ${req.kind}`, { sideEffectDelivered: "maybe" });
       });
       const failed = await router.act("desktop:app/Notes", { kind: "click", ref: "@e1" });
       expect(failed.ok).toBe(false);
@@ -312,7 +312,7 @@ describe("OmniRouter snapshot cache integration", () => {
 
   it("invalidates cached target immediately on upstream change events (target-scoped)", async () => {
     const driver = countingDriver("browser");
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(driver);
     try {
       await router.snapshot("browser:chrome:1");
@@ -344,7 +344,7 @@ describe("OmniRouter snapshot cache integration", () => {
 
   it("stays bounded with maxTargets and works through createMockRouter", async () => {
     const driver = countingDriver("browser");
-    const router = new OmniRouter({ snapshotCacheMaxTargets: 2 });
+    const router = new AnyRouter({ snapshotCacheMaxTargets: 2 });
     router.registerDriver(driver);
     try {
       await router.snapshot("browser:chrome:1");

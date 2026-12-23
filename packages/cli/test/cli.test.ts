@@ -3,14 +3,14 @@ import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  OmniRouter,
+  AnyRouter,
   type DriverCapabilities,
-  type OmniDriver,
-  type OmniEnvelope,
+  type AnyDriver,
+  type AnyEnvelope,
   type Surface,
   type SnapshotView
-} from "@omni-use/core";
-import type { RunningRelayServer } from "@omni-use/relay";
+} from "@any-use/core";
+import type { RunningRelayServer } from "@any-use/relay";
 import {
   buildDoctorReport,
   createDefaultDrivers,
@@ -55,12 +55,15 @@ function createContext(): TestContext {
     cwd: dir,
     env: {
       ...process.env,
-      OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json"),
-      OMNI_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
-      OMNI_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
+      ANY_USE_SESSIONS_FILE: join(dir, "sessions.json"),
+      ANY_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
+      ANY_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
     },
     homeDir: dir
   };
+  delete io.env.ANY_USE_RELAYS;
+  delete io.env.ANY_USE_CDP_URL;
+  delete io.env.ANY_USE_BROWSER_ENGINE;
   delete io.env.OMNI_USE_RELAYS;
   delete io.env.OMNI_USE_CDP_URL;
   delete io.env.OMNI_USE_BROWSER_ENGINE;
@@ -82,8 +85,8 @@ function createContext(): TestContext {
   };
 }
 
-function parseJson<T = Record<string, unknown>>(text: string): OmniEnvelope<T> {
-  return JSON.parse(text) as OmniEnvelope<T>;
+function parseJson<T = Record<string, unknown>>(text: string): AnyEnvelope<T> {
+  return JSON.parse(text) as AnyEnvelope<T>;
 }
 
 function refFor(snapshot: SnapshotView | undefined, name: string): string {
@@ -94,12 +97,12 @@ function refFor(snapshot: SnapshotView | undefined, name: string): string {
   throw new Error(`no ref for ${name}`);
 }
 
-describe("omni-use CLI", () => {
+describe("any-use CLI", () => {
   it("prints help and version, and rejects unknown commands", async () => {
     const ctx = createContext();
     expect(await ctx.run(["--help"])).toBe(0);
-    expect(ctx.stdout()).toContain("Usage: omni-use <command>");
-    expect(ctx.stdout()).toContain("omni-use mcp");
+    expect(ctx.stdout()).toContain("Usage: any-use <command>");
+    expect(ctx.stdout()).toContain("any-use mcp");
     expect(ctx.stdout()).toContain("--mock");
 
     const noArgs = createContext();
@@ -265,8 +268,8 @@ describe("omni-use CLI", () => {
     expect(await fullCtx.run(["snapshot", "browser:chrome:1", "--mock", "--full-tree", "--json"])).toBe(0);
     const full = parseJson(fullCtx.stdout());
     // stdout contains three envelopes concatenated; parse the last one
-    const envelopes = fullCtx.stdout().trim().split(/\n(?=\{)/).map((chunk) => JSON.parse(chunk) as OmniEnvelope);
-    const lastFull = envelopes[envelopes.length - 1] as OmniEnvelope;
+    const envelopes = fullCtx.stdout().trim().split(/\n(?=\{)/).map((chunk) => JSON.parse(chunk) as AnyEnvelope);
+    const lastFull = envelopes[envelopes.length - 1] as AnyEnvelope;
     expect(lastFull.ok).toBe(true);
     if (lastFull.ok) {
       expect(lastFull.snapshot?.treeDiff).toBe(false);
@@ -384,7 +387,7 @@ describe("omni-use CLI", () => {
     expect(defaultEnvelope.ok).toBe(true);
     if (defaultEnvelope.ok) {
       expect(defaultEnvelope.data?.format).toBe("jpeg");
-      expect(defaultEnvelope.data?.savedTo.endsWith("omni-use-screenshot.jpeg")).toBe(true);
+      expect(defaultEnvelope.data?.savedTo.endsWith("any-use-screenshot.jpeg")).toBe(true);
       expect(existsSync(defaultEnvelope.data?.savedTo ?? "")).toBe(true);
     }
 
@@ -579,7 +582,7 @@ describe("omni-use CLI", () => {
     const ctx = createContext();
     expect(await ctx.run(["skills", "print"])).toBe(0);
     const content = ctx.stdout();
-    expect(content.startsWith("---\nname: omni-use")).toBe(true);
+    expect(content.startsWith("---\nname: any-use")).toBe(true);
     expect(content).toContain("## Core loop");
     expect(content).toContain("Never use `sleep`");
     expect(content).toContain("challenge_detected");
@@ -604,14 +607,14 @@ describe("omni-use CLI", () => {
     for (const agent of ["claude", "codex", "orca", "generic"] as const) {
       const agentCtx = createContext();
       expect(await agentCtx.run(["skills", "install", "--agent", agent])).toBe(0);
-      expect(agentCtx.stdout()).toContain("Installed omni-use skill to");
+      expect(agentCtx.stdout()).toContain("Installed any-use skill to");
       const expected = agent === "claude"
-        ? join(agentCtx.dir, ".claude", "skills", "omni-use", "SKILL.md")
+        ? join(agentCtx.dir, ".claude", "skills", "any-use", "SKILL.md")
         : agent === "codex"
-          ? join(agentCtx.dir, ".codex", "skills", "omni-use", "SKILL.md")
+          ? join(agentCtx.dir, ".codex", "skills", "any-use", "SKILL.md")
           : agent === "orca"
-            ? join(agentCtx.dir, ".orca", "skills", "omni-use", "SKILL.md")
-            : join(agentCtx.dir, ".omni-use", "skills", "omni-use", "SKILL.md");
+            ? join(agentCtx.dir, ".orca", "skills", "any-use", "SKILL.md")
+            : join(agentCtx.dir, ".any-use", "skills", "any-use", "SKILL.md");
       expect(existsSync(expected)).toBe(true);
       expect(statSync(expected).size).toBeGreaterThan(500);
       expect(agentCtx.stdout()).toContain(expected);
@@ -657,7 +660,7 @@ describe("omni-use CLI", () => {
 
   it("assembles all four official upstream drivers by default and validates configuration", async () => {
     const browserOptions = resolveBrowserDriverOptions({
-      env: { OMNI_USE_CDP_URL: "http://127.0.0.1:9222", OMNI_USE_BROWSER_ENGINE: "chrome-devtools-mcp" }
+      env: { ANY_USE_CDP_URL: "http://127.0.0.1:9222", ANY_USE_BROWSER_ENGINE: "chrome-devtools-mcp" }
     });
     expect(browserOptions).toEqual({ upstream: "chrome-devtools-mcp", cdpUrl: "http://127.0.0.1:9222" });
     expect(resolveBrowserDriverOptions({ env: {} }, { cdpUrl: "http://127.0.0.1:9333" })).toEqual({
@@ -665,13 +668,13 @@ describe("omni-use CLI", () => {
     });
 
     const env = {
-      OMNI_USE_RELAYS: JSON.stringify({ cortana: { url: "http://cortana:8766", token: "tok" } })
+      ANY_USE_RELAYS: JSON.stringify({ cortana: { url: "http://cortana:8766", token: "tok" } })
     };
     expect(resolveRelayConfig(env, ["peer=http://127.0.0.1:9000,token=abc"])).toEqual({
       cortana: { url: "http://cortana:8766", token: "tok" },
       peer: { url: "http://127.0.0.1:9000", token: "abc" }
     });
-    expect(() => resolveRelayConfig({ OMNI_USE_RELAYS: "{bad" })).toThrow();
+    expect(() => resolveRelayConfig({ ANY_USE_RELAYS: "{bad" })).toThrow();
     expect(() => resolveRelayConfig({}, ["missing-equals"])).toThrow();
 
     const drivers = createDefaultDrivers({ env: {} });
@@ -681,21 +684,21 @@ describe("omni-use CLI", () => {
     expect(drivers.android.surface).toBe("android");
     expect(drivers.ios.surface).toBe("ios");
 
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     registerDefaultDrivers(router, { env: {} });
     expect(router.registeredSurfaces()).toEqual(["browser", "desktop", "android", "ios"]);
     expect(router.getDriver("browser")?.surface).toBe("browser");
     expect(router.getDriver("desktop")?.surface).toBe("desktop");
 
     const badEngine = createContext();
-    badEngine.io.env.OMNI_USE_BROWSER_ENGINE = "puppeteer";
+    badEngine.io.env.ANY_USE_BROWSER_ENGINE = "puppeteer";
     expect(await badEngine.run(["targets", "--json"])).toBe(1);
     const badEnvelope = parseJson(badEngine.stdout());
     expect(badEnvelope.ok).toBe(false);
     if (!badEnvelope.ok) expect(badEnvelope.error.code).toBe("invalid_argument");
 
     const badRelayEnv = createContext();
-    badRelayEnv.io.env.OMNI_USE_RELAYS = "{not-json";
+    badRelayEnv.io.env.ANY_USE_RELAYS = "{not-json";
     expect(await badRelayEnv.run(["targets", "--relay", "peer=http://127.0.0.1:9", "--json"])).toBe(1);
     const badRelayEnvelope = parseJson(badRelayEnv.stdout());
     expect(badRelayEnvelope.ok).toBe(false);
@@ -733,7 +736,7 @@ describe("omni-use CLI", () => {
       permissions: { ok: true },
       ...extra
     });
-    const fake = (surface: Surface, capabilities: DriverCapabilities & Record<string, unknown>): OmniDriver => ({
+    const fake = (surface: Surface, capabilities: DriverCapabilities & Record<string, unknown>): AnyDriver => ({
       surface,
       capabilities: () => {
         calls.push(surface);
@@ -798,7 +801,7 @@ describe("omni-use CLI", () => {
       surfaces: ["browser", "desktop"]
     });
     const table = formatDoctorReport(injected.data as DoctorReportData);
-    expect(table).toContain("omni-use doctor 0.1.0");
+    expect(table).toContain("any-use doctor 0.1.0");
     expect(table).toContain("Node v18.19.0 (>=20 required): Unsupported");
     expect(table).toMatch(/browser\s+Ready\s+chrome-devtools-mcp/);
     expect(table).toContain("cortana  Healthy  http://cortana.invalid:8766");
@@ -874,7 +877,7 @@ describe("omni-use CLI", () => {
       expect(health.surfaces).toEqual(["browser", "desktop"]);
 
       const clientCtx = createContext();
-      clientCtx.io.env.OMNI_USE_RELAYS = JSON.stringify({ peer: { url: baseUrl, token: "s3cret" } });
+      clientCtx.io.env.ANY_USE_RELAYS = JSON.stringify({ peer: { url: baseUrl, token: "s3cret" } });
       expect(await clientCtx.run(["snapshot", "remote:peer/browser:chrome:1", "--json"])).toBe(0);
       const snap = parseJson(clientCtx.stdout());
       expect(snap.ok).toBe(true);

@@ -1,9 +1,17 @@
 {
-  "name": "omni-use",
+  "name": "any-use-monorepo",
   "version": "0.1.0",
   "private": true,
   "license": "LicenseRef-MITNC-1.0",
   "description": "Minimal, unified agent execution scaffold for Browser, Desktop, Android and iOS.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JaggerH/any-use.git"
+  },
+  "homepage": "https://github.com/JaggerH/any-use#readme",
+  "bugs": {
+    "url": "https://github.com/JaggerH/any-use/issues"
+  },
   "type": "module",
   "packageManager": "pnpm@12.18.0",
   "engines": {

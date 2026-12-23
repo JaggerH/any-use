@@ -1,16 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
   ACT_KINDS,
-  OmniError,
-  OmniRouter,
+  AnyError,
+  AnyRouter,
   createMockRouter,
   formatTarget,
-  type OmniEnvelope,
-  type OmniSuccessEnvelope,
+  type AnyEnvelope,
+  type AnySuccessEnvelope,
   type SnapshotView
-} from "@omni-use/core";
+} from "@any-use/core";
 
-function unwrap<T>(envelope: OmniEnvelope<T>): OmniSuccessEnvelope<T> {
+function unwrap<T>(envelope: AnyEnvelope<T>): AnySuccessEnvelope<T> {
   if (!envelope.ok) {
     throw new Error(`expected ok envelope, got ${envelope.error.code}: ${envelope.error.message}`);
   }
@@ -25,12 +25,12 @@ function refFor(snapshot: SnapshotView | undefined, name: string): string {
   throw new Error(`no ref found for "${name}" in ${JSON.stringify(snapshot.refs)}`);
 }
 
-async function takeRef(sessionId: string, router: OmniRouter, target: string, name: string): Promise<string> {
+async function takeRef(sessionId: string, router: AnyRouter, target: string, name: string): Promise<string> {
   const env = unwrap(await router.snapshot(target, { sessionId, fullTree: true }));
   return refFor(env.snapshot, name);
 }
 
-describe("OmniRouter + MockDriver", () => {
+describe("AnyRouter + MockDriver", () => {
   it("lists mock browser and desktop targets with optional capabilities", async () => {
     const router = createMockRouter();
     const plain = unwrap(await router.targets());
@@ -87,7 +87,7 @@ describe("OmniRouter + MockDriver", () => {
   });
 
   it("returns empty targets when no driver is registered and errors on direct calls", async () => {
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     const env = unwrap(await router.targets());
     expect(env.data?.targets).toEqual([]);
     const snap = await router.snapshot("browser:chrome:1");
@@ -579,23 +579,23 @@ describe("OmniRouter + MockDriver", () => {
   });
 
   it("invokes optional onSessionRelease hooks best-effort on release", async () => {
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     const releasedHooks: Array<{ target: string; sessionId: string; foreground: boolean | undefined }> = [];
     router.registerDriver({
       surface: "browser",
       capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
       targets: () => [{ target: "browser:chrome:1", surface: "browser" }],
       snapshot: async () => {
-        throw new OmniError("unsupported_capability", "unused");
+        throw new AnyError("unsupported_capability", "unused");
       },
       act: async () => {
-        throw new OmniError("unsupported_capability", "unused");
+        throw new AnyError("unsupported_capability", "unused");
       },
       wait: async () => {
-        throw new OmniError("unsupported_capability", "unused");
+        throw new AnyError("unsupported_capability", "unused");
       },
       screenshot: async () => {
-        throw new OmniError("unsupported_capability", "unused");
+        throw new AnyError("unsupported_capability", "unused");
       },
       onSessionRelease: (target, lease) => {
         releasedHooks.push({ target: formatTarget(target), sessionId: lease.sessionId, foreground: lease.foreground });
@@ -626,7 +626,7 @@ describe("OmniRouter + MockDriver", () => {
   });
 
   it("wraps unknown driver failures in an internal_error envelope", async () => {
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver({
       surface: "browser",
       capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
@@ -635,7 +635,7 @@ describe("OmniRouter + MockDriver", () => {
         throw new Error("driver exploded");
       },
       act: async () => {
-        throw new OmniError("permission_denied", "no access");
+        throw new AnyError("permission_denied", "no access");
       },
       wait: async () => {
         throw new Error("unreachable");

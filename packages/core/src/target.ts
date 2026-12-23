@@ -1,4 +1,4 @@
-import { OmniError } from "./errors.js";
+import { AnyError } from "./errors.js";
 
 export type Surface = "browser" | "desktop" | "android" | "ios";
 
@@ -47,8 +47,8 @@ const TARGET_FORMS = [
   "remote:<host>/<innerTarget>"
 ].join(", ");
 
-function invalid(raw: string, reason: string): OmniError {
-  return new OmniError("invalid_argument", `Invalid target "${raw}": ${reason}`, {
+function invalid(raw: string, reason: string): AnyError {
+  return new AnyError("invalid_argument", `Invalid target "${raw}": ${reason}`, {
     hint: `Expected one of: ${TARGET_FORMS}`
   });
 }
@@ -131,11 +131,11 @@ function parseInner(raw: string, inner: string, remote?: string): ParsedTarget {
 
 /**
  * Parse a Target URI into a structured, canonical representation.
- * Throws OmniError('invalid_argument', ...) on malformed input.
+ * Throws AnyError('invalid_argument', ...) on malformed input.
  */
 export function parseTarget(raw: string): ParsedTarget {
   if (typeof raw !== "string") {
-    throw new OmniError("invalid_argument", "Target must be a string", { hint: `Expected one of: ${TARGET_FORMS}` });
+    throw new AnyError("invalid_argument", "Target must be a string", { hint: `Expected one of: ${TARGET_FORMS}` });
   }
   const trimmed = raw.trim();
   if (trimmed.length === 0) throw invalid(raw, "target is empty");
@@ -176,7 +176,7 @@ export function formatTarget(target: ParsedTarget): string {
   return target.remote !== undefined ? `remote:${target.remote}/${inner}` : inner;
 }
 
-/** Canonicalize a raw target string (throws OmniError on invalid input). */
+/** Canonicalize a raw target string (throws AnyError on invalid input). */
 export function canonicalizeTarget(raw: string): string {
   return formatTarget(parseTarget(raw));
 }

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { parseTarget, resolveBundledNodeBin } from "@omni-use/core";
+import { parseTarget, resolveBundledNodeBin } from "@any-use/core";
 import { BrowserDriver, type ExecCommandFn, type ExecCommandResult } from "../src/index.js";
 
 const TINY_PNG_BASE64 =

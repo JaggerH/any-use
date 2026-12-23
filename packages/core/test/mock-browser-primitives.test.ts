@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { createMockRouter, type OmniEnvelope, type OmniSuccessEnvelope, type SnapshotView } from "../src/index.js";
+import { createMockRouter, type AnyEnvelope, type AnySuccessEnvelope, type SnapshotView } from "../src/index.js";
 
-function unwrap<T>(envelope: OmniEnvelope<T>): OmniSuccessEnvelope<T> {
+function unwrap<T>(envelope: AnyEnvelope<T>): AnySuccessEnvelope<T> {
   if (!envelope.ok) {
     throw new Error(`expected ok envelope, got ${envelope.error.code}: ${envelope.error.message}`);
   }
   return envelope;
 }
 
-function firstRef(snapshot: OmniSuccessEnvelope<unknown>["snapshot"], role: string, name: string): string {
+function firstRef(snapshot: AnySuccessEnvelope<unknown>["snapshot"], role: string, name: string): string {
   if (!snapshot) throw new Error("missing snapshot");
   const entry = Object.entries(snapshot.refs).find(
     ([, info]) => info.role === role && info.name === name

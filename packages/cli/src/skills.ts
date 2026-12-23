@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { OmniError } from "@omni-use/core";
+import { AnyError } from "@any-use/core";
 
 export const SKILL_AGENTS = ["claude", "codex", "orca", "generic"] as const;
 
@@ -25,8 +25,8 @@ export function findSkillFile(): string {
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
-  throw new OmniError("internal_error", "Bundled SKILL.md was not found.", {
-    hint: "Run `pnpm build` (which copies SKILL.md into the CLI dist) or reinstall the omni-use package."
+  throw new AnyError("internal_error", "Bundled SKILL.md was not found.", {
+    hint: "Run `pnpm build` (which copies SKILL.md into the CLI dist) or reinstall the any-use package."
   });
 }
 
@@ -49,13 +49,13 @@ export function resolveSkillInstallDir(agent: SkillAgent, options: SkillInstallO
   const cwd = options.cwd ?? process.cwd();
   switch (agent) {
     case "claude":
-      return join(home, ".claude", "skills", "omni-use");
+      return join(home, ".claude", "skills", "any-use");
     case "codex":
-      return join(home, ".codex", "skills", "omni-use");
+      return join(home, ".codex", "skills", "any-use");
     case "orca":
-      return join(home, ".orca", "skills", "omni-use");
+      return join(home, ".orca", "skills", "any-use");
     case "generic":
-      return join(cwd, ".omni-use", "skills", "omni-use");
+      return join(cwd, ".any-use", "skills", "any-use");
   }
 }
 
@@ -74,7 +74,7 @@ export function installSkill(agent: SkillAgent, options: SkillInstallOptions = {
     mkdirSync(dir, { recursive: true });
     writeFileSync(filePath, content, "utf8");
   } catch (error) {
-    throw new OmniError(
+    throw new AnyError(
       "internal_error",
       `Failed to install SKILL.md to ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
       { hint: "Check directory permissions or pass --dir <writable-path>." }

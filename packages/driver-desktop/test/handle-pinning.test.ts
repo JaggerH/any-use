@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  OmniError,
+  AnyError,
   parseTarget,
   type A11yNode,
   type ActRequest,
@@ -10,7 +10,7 @@ import {
   type DriverTargetInfo,
   type ScreenshotRequest,
   type ScreenshotResult
-} from "@omni-use/core";
+} from "@any-use/core";
 import {
   DesktopA11yDriver,
   type DesktopActContext,
@@ -149,7 +149,7 @@ describe("DesktopA11yDriver optimistic handle pinning", () => {
     backend.onAct = (_target, req, context) => {
       seenKeys.push(context?.key);
       if (context?.key === "cli-index-12") {
-        throw new OmniError("stale_ref", "stale ref", { sideEffectDelivered: "no" });
+        throw new AnyError("stale_ref", "stale ref", { sideEffectDelivered: "no" });
       }
       return { kind: req.kind, sideEffectDelivered: "yes", message: "clicked" };
     };
@@ -186,7 +186,7 @@ describe("DesktopA11yDriver optimistic handle pinning", () => {
           : desktopNodes()
       );
       backend.onAct = () => {
-        throw new OmniError("stale_ref", "stale ref", {
+        throw new AnyError("stale_ref", "stale ref", {
           sideEffectDelivered: scenario === "maybe" ? "maybe" : "no"
         });
       };

@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
- * Cross-platform install + acceptance verification for omni-use.
+ * Cross-platform install + acceptance verification for any-use.
  *
  * Zero external dependencies. Runs five hard checks and exits non-zero when any
  * hard check fails. Intended to run unchanged on Linux, macOS and Windows:
  *
  *   1. Environment + build artifacts + bundled upstream entrypoints
- *   2. `omni-use doctor --json` (exit 0, pure JSON, allReady, no hang)
- *   3. `omni-use targets --json` (mock + real, no hang, no mobile-mcp stderr)
- *   4. `omni-use mcp` stdio smoke (6 tools, omni_targets, default-safe eval)
- *   5. `omni-use relay serve` local smoke (401 without token, 200 with token)
+ *   2. `any-use doctor --json` (exit 0, pure JSON, allReady, no hang)
+ *   3. `any-use targets --json` (mock + real, no hang, no mobile-mcp stderr)
+ *   4. `any-use mcp` stdio smoke (6 tools, any_targets, default-safe eval)
+ *   5. `any-use relay serve` local smoke (401 without token, 200 with token)
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -26,12 +26,12 @@ const binPath = join(repoRoot, "packages", "cli", "dist", "bin.js");
 const isWindows = process.platform === "win32";
 
 const EXPECTED_TOOLS = [
-  "omni_targets",
-  "omni_snapshot",
-  "omni_act",
-  "omni_wait",
-  "omni_screenshot",
-  "omni_session"
+  "any_targets",
+  "any_snapshot",
+  "any_act",
+  "any_wait",
+  "any_screenshot",
+  "any_session"
 ];
 
 const UPSTREAMS = [
@@ -245,7 +245,7 @@ async function checkDoctor() {
   else if (!allReady) reasons.push("allReady is not true");
   return {
     id: "doctor",
-    name: "omni-use doctor --json",
+    name: "any-use doctor --json",
     ok,
     hard: true,
     details: {
@@ -312,7 +312,7 @@ async function checkTargets() {
 
   return {
     id: "targets",
-    name: "omni-use targets --json (mock + real)",
+    name: "any-use targets --json (mock + real)",
     ok: mockOk && realOk,
     hard: true,
     details: {
@@ -451,15 +451,15 @@ async function checkMcpStdio() {
     details.tools = names;
     details.exactlySixTools =
       names.length === 6 && EXPECTED_TOOLS.every((name) => names.includes(name));
-    if (!details.exactlySixTools) reasons.push(`expected exactly 6 omni_* tools, got ${names.join(", ") || "none"}`);
+    if (!details.exactlySixTools) reasons.push(`expected exactly 6 any_* tools, got ${names.join(", ") || "none"}`);
 
-    const targetsResponse = await request("tools/call", { name: "omni_targets", arguments: {} });
+    const targetsResponse = await request("tools/call", { name: "any_targets", arguments: {} });
     const targetsEnvelope = parseToolEnvelope(targetsResponse);
     details.targetsCallOk = targetsEnvelope?.ok === true;
-    if (!details.targetsCallOk) reasons.push("omni_targets tool call did not return ok:true");
+    if (!details.targetsCallOk) reasons.push("any_targets tool call did not return ok:true");
 
     const evalResponse = await request("tools/call", {
-      name: "omni_act",
+      name: "any_act",
       arguments: { target: "browser:chrome:1", kind: "eval", expression: "1 + 1" }
     });
     const evalEnvelope = parseToolEnvelope(evalResponse);
@@ -467,7 +467,7 @@ async function checkMcpStdio() {
       evalResponse?.result?.isError === true &&
       evalEnvelope?.ok === false &&
       evalEnvelope?.error?.code === "permission_denied";
-    if (!details.evalDeniedByDefault) reasons.push("omni_act eval was not denied with permission_denied by default");
+    if (!details.evalDeniedByDefault) reasons.push("any_act eval was not denied with permission_denied by default");
 
     try {
       child.stdin.end();
@@ -489,7 +489,7 @@ async function checkMcpStdio() {
   details.stderr = stderr.trim() || undefined;
   return {
     id: "mcp-stdio",
-    name: "omni-use mcp stdio 6-tool smoke",
+    name: "any-use mcp stdio 6-tool smoke",
     ok: reasons.length === 0,
     hard: true,
     details,
@@ -609,7 +609,7 @@ async function checkRelay() {
   details.stderr = stderr.trim() || undefined;
   return {
     id: "relay-serve",
-    name: "omni-use relay serve local smoke",
+    name: "any-use relay serve local smoke",
     ok: reasons.length === 0,
     hard: true,
     details,
@@ -633,7 +633,7 @@ function renderTable(result) {
   const formatRow = (row) =>
     row.map((cell, index) => (index === row.length - 1 ? String(cell ?? "") : String(cell ?? "").padEnd(widths[index]))).join("  ").trimEnd();
   const lines = [];
-  lines.push(`omni-use verify:platform — ${result.ok ? "PASS" : "FAIL"}`);
+  lines.push(`any-use verify:platform — ${result.ok ? "PASS" : "FAIL"}`);
   lines.push(
     `Platform: ${result.platform.os}/${result.platform.arch} · Node ${result.platform.node} · ${result.summary.passed}/${result.summary.total} checks passed`
   );

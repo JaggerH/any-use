@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Lightweight latency benchmark for the omni-use fast path.
+ * Lightweight latency benchmark for the any-use fast path.
  *
  *   node scripts/bench-latency.mjs --mock [--iterations 20]
  *   node scripts/bench-latency.mjs --real [--iterations 5]
@@ -358,7 +358,7 @@ async function benchSnapshotCache() {
       return typeof value === "function" ? value.bind(object) : value;
     }
   });
-  const router = new core.OmniRouter({ snapshotCacheTtlMs: 60_000 });
+  const router = new core.AnyRouter({ snapshotCacheTtlMs: 60_000 });
   router.registerDriver(proxy);
 
   const coldSamples = [];
@@ -392,7 +392,7 @@ async function benchSnapshotCache() {
   const coldP50 = summarize(coldSamples).p50Ms;
   const cachedP50 = summarize(cachedSamples).p50Ms;
   return {
-    unit: "OmniRouter.snapshot on unchanged MockDriver desktop target (simulated 1ms upstream hop)",
+    unit: "AnyRouter.snapshot on unchanged MockDriver desktop target (simulated 1ms upstream hop)",
     coldScan: {
       iterations,
       upstreamCalls: coldUpstreamCalls,
@@ -510,7 +510,7 @@ async function benchRelayKeepAlive() {
     token,
     host: "127.0.0.1",
     port: 0,
-    env: { OMNI_USE_RELAY_TOKEN: "" }
+    env: { ANY_USE_RELAY_TOKEN: "" }
   });
   const burst = Math.max(20, iterations);
   let keepAliveConnections = 0;

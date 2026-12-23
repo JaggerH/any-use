@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveBundledNodeBin } from "@omni-use/core";
+import { resolveBundledNodeBin } from "@any-use/core";
 import { resolveAgentDesktopBin } from "../src/index.js";
 
 describe("bundled agent-desktop resolution", () => {
@@ -19,7 +19,7 @@ describe("bundled agent-desktop resolution", () => {
       bundled: true,
       command: process.execPath
     });
-    expect(resolveAgentDesktopBin({ env: { OMNI_USE_AGENT_DESKTOP_BIN: "custom-desktop" } })).toEqual({
+    expect(resolveAgentDesktopBin({ env: { ANY_USE_AGENT_DESKTOP_BIN: "custom-desktop" } })).toEqual({
       command: "custom-desktop",
       prefixArgs: [],
       bundled: false

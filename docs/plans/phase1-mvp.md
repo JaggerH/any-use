@@ -1,4 +1,4 @@
-# omni-use Delivery Plan — M1 → M4 (TDD)
+# any-use Delivery Plan — M1 → M4 (TDD)
 
 > License: **MITNC-1.0 (MIT + NO CLAUDE License, LicenseRef-MITNC-1.0)** — see [`LICENSE`](../../LICENSE).
 > Design baseline: [`docs/design/architecture.md`](../design/architecture.md).
@@ -6,7 +6,7 @@
 ## Working Rules (every milestone)
 
 1. **TDD first**: write the failing contract test (target URI, verb behavior, error envelope), implement the smallest change, refactor. New driver behavior must pass a shared **driver contract suite** before platform-specific tests.
-2. **Protocol stability**: the six verbs (`targets`, `snapshot`, `act`, `wait`, `screenshot`, `session`), Target URI grammar, `OmniEnvelope`, error codes and `@eN` ref semantics are frozen within M1; additions are optional fields and new error hints, never renames.
+2. **Protocol stability**: the six verbs (`targets`, `snapshot`, `act`, `wait`, `screenshot`, `session`), Target URI grammar, `AnyEnvelope`, error codes and `@eN` ref semantics are frozen within M1; additions are optional fields and new error hints, never renames.
 3. **One green gate**: `pnpm install --frozen-lockfile` → `pnpm typecheck` → `pnpm test` → `pnpm build` must stay green in Linux CI on Node 22. Platform-specific tests are skipped unless the platform tool exists, while fakes/shims keep logic covered in CI.
 4. **Offline parity**: every new driver has a deterministic fake used by unit tests; the `MockDriver` remains the no-dependency demo.
 5. **No regression in safety**: `challenge_detected`/`needs_login` stay non-bypassable; leases keep defaulting to loopback/local; destructive actions stay user-confirmed in `SKILL.md`.
@@ -22,15 +22,15 @@ Goal: a complete, testable, publishable skeleton with zero native platform code.
 - [x] Monorepo scaffold: pnpm workspace, TypeScript strict ESM, Vitest, root `build` / `test` / `typecheck` / `lint` scripts.
 - [x] CI (`.github/workflows/ci.yml`): Ubuntu + Node 22 + pnpm → frozen install → typecheck → test → build.
 - [x] Docs: `docs/design/architecture.md`, this plan, `README.md`, `README.zh-CN.md`, root `SKILL.md`, MITNC-1.0 `LICENSE` and package metadata.
-- [x] `@omni-use/core`:
+- [x] `@any-use/core`:
   - [x] `target.ts` — URI parse/format/canonicalize including `remote:<host>/<inner>`.
-  - [x] `errors.ts` — `OmniError`, 16 codes, defaults, `normalizeError`, `toErrorEnvelope`.
-  - [x] `envelope.ts` — `OmniEnvelope<T>`, `SnapshotView`, helpers.
+  - [x] `errors.ts` — `AnyError`, 16 codes, defaults, `normalizeError`, `toErrorEnvelope`.
+  - [x] `envelope.ts` — `AnyEnvelope<T>`, `SnapshotView`, helpers.
   - [x] `tree.ts` — `buildSnapshot` with deterministic `@eN`, interactive/query filters, `maxNodes`/`maxDepth` truncation, incremental `treeDiff` (`~`, `-`, no-change, full fallback on add/move/reparent).
-  - [x] `driver.ts` + `router.ts` — `OmniDriver`, `OmniRouter`, capability checks, `SessionLeaseManager` (`acquire`/`release`/`list`/`status`/`checkAccess`), memory + file lease stores, snapshot cache stores.
+  - [x] `driver.ts` + `router.ts` — `AnyDriver`, `AnyRouter`, capability checks, `SessionLeaseManager` (`acquire`/`release`/`list`/`status`/`checkAccess`), memory + file lease stores, snapshot cache stores.
   - [x] `mock-driver.ts` — Browser + Desktop simulation: clicks, write-back typing, covered modal, disabled, needs_login, challenge, async wait states, screenshots, persistent world state.
-- [x] `@omni-use/mcp`: exactly 6 tools (`omni_targets`, `omni_snapshot`, `omni_act`, `omni_wait`, `omni_screenshot`, `omni_session`); stdio + Streamable HTTP with `keepAliveTimeout = 120_000` / `headersTimeout = 125_000`; `InMemoryTransport` + HTTP integration tests.
-- [x] `omni-use` CLI: `targets`, `snapshot`, `act`, `wait`, `screenshot`, `session`, `skills print|install`, `mcp`; `--json` envelopes and exit codes; bundled `SKILL.md` in `dist`; end-to-end tests.
+- [x] `@any-use/mcp`: exactly 6 tools (`any_targets`, `any_snapshot`, `any_act`, `any_wait`, `any_screenshot`, `any_session`); stdio + Streamable HTTP with `keepAliveTimeout = 120_000` / `headersTimeout = 125_000`; `InMemoryTransport` + HTTP integration tests.
+- [x] `any-use` CLI: `targets`, `snapshot`, `act`, `wait`, `screenshot`, `session`, `skills print|install`, `mcp`; `--json` envelopes and exit codes; bundled `SKILL.md` in `dist`; end-to-end tests.
 - [x] 85 tests across core/mcp/cli; manual verification of built `dist/bin.js`.
 
 ### Exit criteria
@@ -89,7 +89,7 @@ Goal: replace the browser mock with a real CDP driver — no extension, no bundl
 
 ### Exit criteria
 
-- `omni-use targets --json` lists real Chrome/Edge tabs with no extension installed.
+- `any-use targets --json` lists real Chrome/Edge tabs with no extension installed.
 - Full loop against local fixture pages passes with real CDP; covered/disabled/stale/challenge/needs_login errors match code table.
 - Mock remains default only under `--mock`.
 
@@ -109,7 +109,7 @@ Goal: control native apps/windows on macOS/Windows/Linux and route remote target
    - Permissions self-check: macOS Accessibility & Screen Recording; report `permission_denied` with actionable hint; `capabilities().permissions`.
    - `screenshot()`: window capture (CGWindowListCreateImage / Windows Graphics Capture / XDG portal) with permission gating.
 2. **Relay transport**
-   - Define a thin WebSocket/HTTP relay protocol carrying the same verb requests/responses (`OmniEnvelope`) with Target URI `remote:<host>/<inner>`.
+   - Define a thin WebSocket/HTTP relay protocol carrying the same verb requests/responses (`AnyEnvelope`) with Target URI `remote:<host>/<inner>`.
    - Router routes remote-prefixed targets to a `RelayDriver` per surface or unwraps to host connector; host registry/config, health checks → `target_offline`.
    - Auth: bearer token from env/keychain; TLS/wss; loopback by default; explicit opt-in for LAN.
    - `session` leases keyed by canonical remote target; relay must reject conflicting leases consistently.
@@ -158,7 +158,7 @@ Goal: complete the four-surface promise for simulators/emulators and physical de
 ## Cross-Cutting Backlog
 
 - **Driver contract suite**: extract shared vitest suite parametrized by driver factory (mock, browser, desktop, android, ios) covering verbs, filters, refs, diff, errors, leases, limits.
-- **Release**: publish `@omni-use/core`, `@omni-use/mcp`, `omni-use` with `SKILL.md` bundled; `npx -y omni-use` smoke test in CI; license metadata `LicenseRef-MITNC-1.0` in all packages.
+- **Release**: publish `@any-use/core`, `@any-use/mcp`, `any-use` with `SKILL.md` bundled; `npx -y any-use` smoke test in CI; license metadata `LicenseRef-MITNC-1.0` in all packages.
 - **Observability**: opt-in debug logging to stderr (never stdout for stdio MCP); never log hidden text values or credentials.
 - **Compatibility**: verify `SKILL.md` against Orca, Claude Code, Codex, OpenCode, Antigravity; MCP config snippets for Claude Desktop and StreamLine Streamable HTTP.
 

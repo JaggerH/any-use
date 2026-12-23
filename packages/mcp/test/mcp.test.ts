@@ -2,35 +2,35 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { OmniError, OmniRouter, buildSnapshot, createMockRouter, type OmniEnvelope, type OmniSuccessEnvelope, type SnapshotView } from "@omni-use/core";
+import { AnyError, AnyRouter, buildSnapshot, createMockRouter, type AnyEnvelope, type AnySuccessEnvelope, type SnapshotView } from "@any-use/core";
 import {
   HTTP_HEADERS_TIMEOUT_MS,
   HTTP_KEEP_ALIVE_TIMEOUT_MS,
-  OMNI_MCP_TOOL_NAMES,
-  createOmniMcpServer,
-  createOmniHttpServer,
+  ANY_MCP_TOOL_NAMES,
+  createAnyMcpServer,
+  createAnyHttpServer,
   startHttpServer,
-  type OmniMcpToolResult
-} from "@omni-use/mcp";
+  type AnyMcpToolResult
+} from "@any-use/mcp";
 
 interface ParsedToolCall {
-  envelope: OmniEnvelope<Record<string, unknown>>;
+  envelope: AnyEnvelope<Record<string, unknown>>;
   isError: boolean;
 }
 
 function parseToolResult(result: unknown): ParsedToolCall {
-  const typed = result as OmniMcpToolResult;
+  const typed = result as AnyMcpToolResult;
   expect(Array.isArray(typed.content)).toBe(true);
   expect(typed.content.length).toBeGreaterThan(0);
   const textBlock = typed.content[0];
   expect(textBlock?.type).toBe("text");
   return {
-    envelope: JSON.parse(textBlock?.text ?? "") as OmniEnvelope<Record<string, unknown>>,
+    envelope: JSON.parse(textBlock?.text ?? "") as AnyEnvelope<Record<string, unknown>>,
     isError: typed.isError === true
   };
 }
 
-function expectOk(parsed: ParsedToolCall): OmniSuccessEnvelope<Record<string, unknown>> {
+function expectOk(parsed: ParsedToolCall): AnySuccessEnvelope<Record<string, unknown>> {
   expect(parsed.isError).toBe(false);
   expect(parsed.envelope.ok).toBe(true);
   if (!parsed.envelope.ok) throw new Error(`expected ok envelope, got ${parsed.envelope.error.code}`);
@@ -38,10 +38,10 @@ function expectOk(parsed: ParsedToolCall): OmniSuccessEnvelope<Record<string, un
 }
 
 async function connectClient(router: ReturnType<typeof createMockRouter>): Promise<{ client: Client; close: () => Promise<void> }> {
-  const server = createOmniMcpServer(router);
+  const server = createAnyMcpServer(router);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
-  const client = new Client({ name: "omni-use-test-client", version: "0.1.0" });
+  const client = new Client({ name: "any-use-test-client", version: "0.1.0" });
   await client.connect(clientTransport);
   return {
     client,
@@ -60,26 +60,26 @@ function refByName(snapshot: SnapshotView | undefined, name: string): string {
   throw new Error(`no ref for ${name}`);
 }
 
-describe("omni-use MCP server (in-memory transport)", () => {
-  it("registers exactly the six omni_* tools with clear schemas", async () => {
+describe("any-use MCP server (in-memory transport)", () => {
+  it("registers exactly the six any_* tools with clear schemas", async () => {
     const { client, close } = await connectClient(createMockRouter());
     try {
       const listed = await client.listTools();
       const names = listed.tools.map((tool) => tool.name);
       expect(names).toHaveLength(6);
-      expect([...names].sort()).toEqual([...OMNI_MCP_TOOL_NAMES].sort());
+      expect([...names].sort()).toEqual([...ANY_MCP_TOOL_NAMES].sort());
       for (const tool of listed.tools) {
         expect(tool.description?.length ?? 0).toBeGreaterThan(20);
         expect(tool.inputSchema.type).toBe("object");
       }
-      const snapshotTool = listed.tools.find((tool) => tool.name === "omni_snapshot");
+      const snapshotTool = listed.tools.find((tool) => tool.name === "any_snapshot");
       expect(snapshotTool?.inputSchema.required).toContain("target");
       const snapshotSchema = snapshotTool?.inputSchema as {
         properties?: Record<string, { type?: string }>;
       };
       expect(snapshotSchema.properties?.rootRef).toBeDefined();
       expect(snapshotSchema.properties?.rootRef?.type).toBe("string");
-      const actTool = listed.tools.find((tool) => tool.name === "omni_act");
+      const actTool = listed.tools.find((tool) => tool.name === "any_act");
       expect(actTool?.inputSchema.required).toEqual(expect.arrayContaining(["target", "kind"]));
       const actSchema = actTool?.inputSchema as {
         properties?: Record<string, { type?: string }>;
@@ -88,7 +88,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect(actSchema.properties?.y).toBeDefined();
       expect(actSchema.properties?.x?.type).toBe("number");
       expect(actSchema.properties?.y?.type).toBe("number");
-      const sessionTool = listed.tools.find((tool) => tool.name === "omni_session");
+      const sessionTool = listed.tools.find((tool) => tool.name === "any_session");
       expect(sessionTool?.inputSchema.required).toContain("op");
       const sessionSchema = sessionTool?.inputSchema as {
         properties?: Record<string, { type?: string; enum?: string[] }>;
@@ -103,7 +103,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
         "target",
         "ttlMs"
       ]);
-      expect(OMNI_MCP_TOOL_NAMES).toHaveLength(6);
+      expect(ANY_MCP_TOOL_NAMES).toHaveLength(6);
 
       const prompts = await client.listPrompts().catch(() => ({ prompts: [] }));
       expect(prompts.prompts).toEqual([]);
@@ -118,14 +118,14 @@ describe("omni-use MCP server (in-memory transport)", () => {
     const router = createMockRouter({ asyncDelayMs: 20 });
     const { client, close } = await connectClient(router);
     try {
-      // 1. omni_targets
-      const targets = expectOk(parseToolResult(await client.callTool({ name: "omni_targets", arguments: {} })));
+      // 1. any_targets
+      const targets = expectOk(parseToolResult(await client.callTool({ name: "any_targets", arguments: {} })));
       const targetsData = targets.data as { targets: Array<{ target: string; surface: string }> };
       expect(targetsData.targets.map((t) => t.target)).toContain("browser:chrome:1");
       expect(targetsData.targets.map((t) => t.target)).toContain("desktop:app/Notes");
 
       const browserTargets = expectOk(parseToolResult(await client.callTool({
-        name: "omni_targets",
+        name: "any_targets",
         arguments: { surface: "browser", includeCapabilities: true }
       })));
       const capsData = browserTargets.data as {
@@ -135,9 +135,9 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect(capsData.targets.every((t) => t.surface === "browser")).toBe(true);
       expect(capsData.capabilities.browser.snapshot).toBe(true);
 
-      // 2. omni_snapshot
+      // 2. any_snapshot
       const snap = expectOk(parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:chrome:1" }
       })));
       const snapshot = snap.snapshot as SnapshotView;
@@ -145,21 +145,21 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect(snapshot.treeDiff).toBe(false);
 
       const filtered = expectOk(parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:chrome:1", interactive: true, query: "order", maxNodes: 5 }
       })));
       expect(filtered.snapshot?.text).toContain('button "Submit order"');
 
       const unchanged = expectOk(parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:chrome:1" }
       })));
       expect((unchanged.data as { meta?: { cacheHit?: boolean } })?.meta?.cacheHit).toBe(true);
       expect(unchanged.snapshot?.text).toContain('dialog "Cookie banner"');
 
-      // 3. omni_act (covered error envelope first, then dismiss + submit)
+      // 3. any_act (covered error envelope first, then dismiss + submit)
       const covered = parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "browser:chrome:1", kind: "click", ref: refByName(snapshot, "Submit order") }
       }));
       expect(covered.isError).toBe(true);
@@ -172,44 +172,44 @@ describe("omni-use MCP server (in-memory transport)", () => {
       }
 
       expectOk(parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "browser:chrome:1", kind: "click", ref: refByName(snapshot, "Accept cookies") }
       })));
 
       const afterAccept = expectOk(parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:chrome:1", fullTree: true }
       })));
       const fresh = afterAccept.snapshot as SnapshotView;
       const emailRef = refByName(fresh, "Email");
       expectOk(parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "browser:chrome:1", kind: "type", ref: emailRef, text: "mcp@example.com" }
       })));
 
       const submit = expectOk(parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "browser:chrome:1", kind: "click", ref: refByName(fresh, "Submit order") }
       })));
       expect((submit.data as { sideEffectDelivered: string }).sideEffectDelivered).toBe("yes");
 
-      // 4. omni_wait
+      // 4. any_wait
       expectOk(parseToolResult(await client.callTool({
-        name: "omni_wait",
+        name: "any_wait",
         arguments: { target: "browser:chrome:1", text: "Order placed", timeoutMs: 500 }
       })));
 
       const timeout = parseToolResult(await client.callTool({
-        name: "omni_wait",
+        name: "any_wait",
         arguments: { target: "browser:chrome:1", text: "never going to happen", timeoutMs: 40 }
       }));
       expect(timeout.isError).toBe(true);
       expect(timeout.envelope.ok).toBe(false);
       if (!timeout.envelope.ok) expect(timeout.envelope.error.code).toBe("wait_timeout");
 
-      // 5. omni_screenshot
+      // 5. any_screenshot
       const shot = expectOk(parseToolResult(await client.callTool({
-        name: "omni_screenshot",
+        name: "any_screenshot",
         arguments: { target: "browser:chrome:1", format: "png" }
       })));
       const shotData = shot.data as { data: string; mimeType: string; format: string };
@@ -217,9 +217,9 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect(shotData.format).toBe("png");
       expect(Buffer.from(shotData.data, "base64").subarray(0, 4).toString("hex")).toBe("89504e47");
 
-      // 6. omni_session
+      // 6. any_session
       const acquired = expectOk(parseToolResult(await client.callTool({
-        name: "omni_session",
+        name: "any_session",
         arguments: { op: "acquire", target: "browser:edge", owner: "mcp-test", ttlMs: 60_000 }
       })));
       const lease = (acquired.data as { lease: { sessionId: string; target: string } }).lease;
@@ -227,35 +227,35 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect(lease.sessionId).toMatch(/^s_/);
 
       const conflict = parseToolResult(await client.callTool({
-        name: "omni_session",
+        name: "any_session",
         arguments: { op: "acquire", target: "browser:edge", owner: "other-agent" }
       }));
       expect(conflict.isError).toBe(true);
       if (!conflict.envelope.ok) expect(conflict.envelope.error.code).toBe("session_conflict");
 
       const blocked = parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:edge" }
       }));
       expect(blocked.isError).toBe(true);
       if (!blocked.envelope.ok) expect(blocked.envelope.error.code).toBe("session_conflict");
 
       expectOk(parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:edge", sessionId: lease.sessionId }
       })));
 
-      const listed = expectOk(parseToolResult(await client.callTool({ name: "omni_session", arguments: { op: "list" } })));
+      const listed = expectOk(parseToolResult(await client.callTool({ name: "any_session", arguments: { op: "list" } })));
       expect((listed.data as { leases: unknown[] }).leases).toHaveLength(1);
 
       const status = expectOk(parseToolResult(await client.callTool({
-        name: "omni_session",
+        name: "any_session",
         arguments: { op: "status", target: "browser:edge" }
       })));
       expect((status.data as { active: boolean }).active).toBe(true);
 
       expectOk(parseToolResult(await client.callTool({
-        name: "omni_session",
+        name: "any_session",
         arguments: { op: "release", sessionId: lease.sessionId }
       })));
     } finally {
@@ -263,12 +263,12 @@ describe("omni-use MCP server (in-memory transport)", () => {
     }
   }, 15_000);
 
-  it("passes foreground session leases through omni_session and inherits them in omni_act", async () => {
+  it("passes foreground session leases through any_session and inherits them in any_act", async () => {
     const router = createMockRouter();
     const { client, close } = await connectClient(router);
     try {
       const acquired = expectOk(parseToolResult(await client.callTool({
-        name: "omni_session",
+        name: "any_session",
         arguments: {
           op: "acquire",
           target: "desktop:app/Notes",
@@ -281,13 +281,13 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect(lease.foreground).toBe(true);
 
       const snap = expectOk(parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "desktop:app/Notes", sessionId: "s_mcp_fg", fullTree: true }
       })));
       const saveRef = refByName(snap.snapshot as SnapshotView, "Save");
 
       const inherited = expectOk(parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: {
           target: "desktop:app/Notes",
           kind: "right-click",
@@ -302,7 +302,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
       });
 
       const overridden = expectOk(parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: {
           target: "desktop:app/Notes",
           kind: "right-click",
@@ -314,7 +314,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
       expect((overridden.data as { delivery: string }).delivery).toBe("background");
 
       const released = expectOk(parseToolResult(await client.callTool({
-        name: "omni_session",
+        name: "any_session",
         arguments: { op: "release", sessionId: "s_mcp_fg" }
       })));
       expect((released.data as { active: boolean }).active).toBe(false);
@@ -324,7 +324,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
   });
 
   it("serializes window_not_focused errors with retryable false and sideEffectDelivered no", async () => {
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver({
       surface: "desktop",
       capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
@@ -333,7 +333,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
         throw new Error("unused");
       },
       act: async () => {
-        throw new OmniError("window_not_focused", "The target window is not focused.", {
+        throw new AnyError("window_not_focused", "The target window is not focused.", {
           retryable: false,
           sideEffectDelivered: "no",
           hint: "Bring the target window to the foreground (click it on the taskbar) and retry once."
@@ -349,7 +349,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
     const { client, close } = await connectClient(router);
     try {
       const failed = parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "desktop:app/Notes", kind: "right-click", ref: "@e1" }
       }));
       expect(failed.isError).toBe(true);
@@ -372,7 +372,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
     const { client, close } = await connectClient(createMockRouter());
     try {
       const invalid = parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:firefox" }
       }));
       expect(invalid.isError).toBe(true);
@@ -388,7 +388,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
       }
 
       const unsupported = parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "android:emulator-5554" }
       }));
       expect(unsupported.isError).toBe(true);
@@ -397,7 +397,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
         expect(unsupported.envelope.target).toBe("android:emulator-5554");
       }
 
-      const unknownTool = (await client.callTool({ name: "omni_eval", arguments: {} })) as OmniMcpToolResult;
+      const unknownTool = (await client.callTool({ name: "any_eval", arguments: {} })) as AnyMcpToolResult;
       expect(unknownTool.isError).toBe(true);
     } finally {
       await close();
@@ -405,7 +405,7 @@ describe("omni-use MCP server (in-memory transport)", () => {
   });
 });
 
-describe("omni-use MCP server (Streamable HTTP)", () => {
+describe("any-use MCP server (Streamable HTTP)", () => {
   const closers: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -416,7 +416,7 @@ describe("omni-use MCP server (Streamable HTTP)", () => {
   });
 
   it("sets keepAliveTimeout=120s and headersTimeout=125s on the Node HTTP server", () => {
-    const server = createOmniHttpServer(createMockRouter());
+    const server = createAnyHttpServer(createMockRouter());
     expect(server.keepAliveTimeout).toBe(120_000);
     expect(server.headersTimeout).toBe(125_000);
     expect(HTTP_KEEP_ALIVE_TIMEOUT_MS).toBe(120_000);
@@ -430,32 +430,32 @@ describe("omni-use MCP server (Streamable HTTP)", () => {
     closers.push(() => running.close());
 
     const transport = new StreamableHTTPClientTransport(new URL(running.url));
-    const client = new Client({ name: "omni-use-http-test", version: "0.1.0" });
+    const client = new Client({ name: "any-use-http-test", version: "0.1.0" });
     await client.connect(transport);
     closers.push(async () => {
       await client.close();
     });
 
     const listed = await client.listTools();
-    expect(listed.tools.map((tool) => tool.name).sort()).toEqual([...OMNI_MCP_TOOL_NAMES].sort());
+    expect(listed.tools.map((tool) => tool.name).sort()).toEqual([...ANY_MCP_TOOL_NAMES].sort());
 
-    expectOk(parseToolResult(await client.callTool({ name: "omni_targets", arguments: {} })));
+    expectOk(parseToolResult(await client.callTool({ name: "any_targets", arguments: {} })));
 
     const snap = expectOk(parseToolResult(await client.callTool({
-      name: "omni_snapshot",
+      name: "any_snapshot",
       arguments: { target: "browser:chrome:1", interactive: true }
     })));
     expect(snap.snapshot?.text).toContain("Accept cookies");
 
     const bad = parseToolResult(await client.callTool({
-      name: "omni_snapshot",
+      name: "any_snapshot",
       arguments: { target: "not-a-target" }
     }));
     expect(bad.isError).toBe(true);
     expect(bad.envelope.ok).toBe(false);
     if (!bad.envelope.ok) expect(bad.envelope.error.code).toBe("invalid_argument");
 
-    expectOk(parseToolResult(await client.callTool({ name: "omni_session", arguments: { op: "list" } })));
+    expectOk(parseToolResult(await client.callTool({ name: "any_session", arguments: { op: "list" } })));
   });
 
   it("rejects unknown sessions and bad methods cleanly", async () => {
@@ -480,13 +480,13 @@ describe("omni-use MCP server (Streamable HTTP)", () => {
     expect(put.status).toBe(405);
   });
 
-  it("passes rootRef and x/y coordinates through omni_snapshot and omni_act", async () => {
+  it("passes rootRef and x/y coordinates through any_snapshot and any_act", async () => {
     const captured: Array<{
       verb: string;
       opts?: Record<string, unknown>;
       req?: Record<string, unknown>;
     }> = [];
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver({
       surface: "desktop",
       capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
@@ -514,7 +514,7 @@ describe("omni-use MCP server (Streamable HTTP)", () => {
     const { client, close } = await connectClient(router);
     try {
       const snap = parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: {
           target: "desktop:app/Notes",
           rootRef: "@e1",
@@ -524,7 +524,7 @@ describe("omni-use MCP server (Streamable HTTP)", () => {
       expect(expectOk(snap).ok).toBe(true);
 
       const acted = parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: {
           target: "desktop:app/Notes",
           kind: "click",

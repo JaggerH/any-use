@@ -1,16 +1,17 @@
 import {
-  OMNI_ERROR_CODES,
-  OmniError,
+  ANY_ERROR_CODES,
+  AnyError,
   formatTarget,
   parseTarget,
+  readEnvWithFallback,
   toErrorEnvelope,
   type ActRequest,
   type ActResult,
   type BatchRequest,
   type BatchResult,
-  type OmniEnvelope,
-  type OmniErrorCode,
-  type OmniErrorOptions,
+  type AnyEnvelope,
+  type AnyErrorCode,
+  type AnyErrorOptions,
   type ParsedTarget,
   type ScreenshotRequest,
   type ScreenshotResult,
@@ -23,8 +24,8 @@ import {
   type TargetsOptions,
   type WaitRequest,
   type WaitResult
-} from "@omni-use/core";
-import { RELAY_DEFAULT_PORT, RELAY_TOKEN_ENV, type RelayHealth } from "./server.js";
+} from "@any-use/core";
+import { LEGACY_RELAY_TOKEN_ENV, RELAY_DEFAULT_PORT, RELAY_TOKEN_ENV, type RelayHealth } from "./server.js";
 import { HttpKeepAlivePool, RelayWebSocketChannel } from "./transport.js";
 
 export interface RemoteRelayEndpoint {
@@ -75,11 +76,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function isOmniErrorCode(value: unknown): value is OmniErrorCode {
-  return typeof value === "string" && (OMNI_ERROR_CODES as readonly string[]).includes(value);
+export function isAnyErrorCode(value: unknown): value is AnyErrorCode {
+  return typeof value === "string" && (ANY_ERROR_CODES as readonly string[]).includes(value);
 }
 
-function isEnvelopePayload(value: unknown): value is OmniEnvelope<unknown> {
+/** @deprecated Use `isAnyErrorCode`. */
+export const isOmniErrorCode = isAnyErrorCode;
+
+function isEnvelopePayload(value: unknown): value is AnyEnvelope<unknown> {
   if (!isRecord(value)) return false;
   if (value.ok === true) return true;
   return value.ok === false && isRecord(value.error) && typeof value.error.code === "string";
@@ -95,7 +99,7 @@ function remotePrefixTarget(host: string, target: unknown): string | undefined {
  * target returned by `tab-open`) to `remote:<host>/<target>`. The relay server
  * keeps returning local URIs so direct HTTP callers stay unchanged.
  */
-function prefixActResultTargets(host: string, envelope: OmniEnvelope<ActResult>): OmniEnvelope<ActResult> {
+function prefixActResultTargets(host: string, envelope: AnyEnvelope<ActResult>): AnyEnvelope<ActResult> {
   if (!envelope.ok || !isRecord(envelope.data)) return envelope;
   const result: Record<string, unknown> = { ...envelope.data };
   let changed = false;
@@ -116,7 +120,7 @@ function prefixActResultTargets(host: string, envelope: OmniEnvelope<ActResult>)
 }
 
 /** Prefix local target strings inside every batch step result with `remote:<host>/`. */
-function prefixBatchResultTargets(host: string, envelope: OmniEnvelope<BatchResult>): OmniEnvelope<BatchResult> {
+function prefixBatchResultTargets(host: string, envelope: AnyEnvelope<BatchResult>): AnyEnvelope<BatchResult> {
   if (!envelope.ok || !envelope.data) return envelope;
   let changed = false;
   const results = envelope.data.results.map((step) => {
@@ -145,23 +149,26 @@ function prefixBatchResultTargets(host: string, envelope: OmniEnvelope<BatchResu
   };
 }
 
-/** Rebuild a structured OmniError from a failure envelope without losing fields. */
-export function envelopeToOmniError(envelope: OmniEnvelope<unknown>): OmniError | null {
+/** Rebuild a structured AnyError from a failure envelope without losing fields. */
+export function envelopeToAnyError(envelope: AnyEnvelope<unknown>): AnyError | null {
   if (envelope.ok) return null;
   const payload = envelope.error;
-  const code: OmniErrorCode = isOmniErrorCode(payload.code) ? payload.code : "internal_error";
-  const options: OmniErrorOptions = {
+  const code: AnyErrorCode = isAnyErrorCode(payload.code) ? payload.code : "internal_error";
+  const options: AnyErrorOptions = {
     retryable: payload.retryable,
     sideEffectDelivered: payload.sideEffectDelivered
   };
   if (payload.hint !== undefined) options.hint = payload.hint;
-  return new OmniError(code, payload.message, options);
+  return new AnyError(code, payload.message, options);
 }
 
+/** @deprecated Use `envelopeToAnyError`. */
+export const envelopeToOmniError = envelopeToAnyError;
+
 /**
- * HTTP client for a remote omni-use relay. Server OmniEnvelopes (including
+ * HTTP client for a remote any-use relay. Server AnyEnvelopes (including
  * failure envelopes) pass through unchanged; transport failures raise
- * `OmniError('target_offline', ...)`.
+ * `AnyError('target_offline', ...)`.
  */
 export class RemoteRelayClient {
   private options: RemoteRelayClientOptions;
@@ -189,7 +196,9 @@ export class RemoteRelayClient {
         : null;
     this.readCacheTtlMs = Math.max(0, options.readCacheTtlMs ?? 0);
     const tokenRaw =
-      options.token ?? options.env?.[RELAY_TOKEN_ENV] ?? process.env[RELAY_TOKEN_ENV];
+      options.token !== undefined
+        ? options.token
+        : readEnvWithFallback(RELAY_TOKEN_ENV, LEGACY_RELAY_TOKEN_ENV, options.env, true);
     this.defaultToken = tokenRaw !== undefined && tokenRaw !== "" ? tokenRaw : undefined;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
@@ -279,10 +288,10 @@ export class RemoteRelayClient {
         etag = response.headers.get("etag") ?? undefined;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        throw new OmniError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
+        throw new AnyError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
           retryable: true,
           sideEffectDelivered: "no",
-          hint: "Check that the remote omni-use relay is running, the host address is reachable, then retry.",
+          hint: "Check that the remote any-use relay is running, the host address is reachable, then retry.",
           cause: error
         });
       } finally {
@@ -304,12 +313,12 @@ export class RemoteRelayClient {
           ...(call?.signal !== undefined ? { signal: call.signal } : {})
         });
       } catch (error) {
-        if (error instanceof OmniError) throw error;
+        if (error instanceof AnyError) throw error;
         const message = error instanceof Error ? error.message : String(error);
-        throw new OmniError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
+        throw new AnyError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
           retryable: true,
           sideEffectDelivered: "no",
-          hint: "Check that the remote omni-use relay is running, the host address is reachable, then retry.",
+          hint: "Check that the remote any-use relay is running, the host address is reachable, then retry.",
           cause: error
         });
       }
@@ -337,22 +346,22 @@ export class RemoteRelayClient {
         payload = JSON.parse(text) as unknown;
       } catch {
         if (!ok) {
-          const code: OmniErrorCode =
+          const code: AnyErrorCode =
             status === 401 || status === 403 ? "permission_denied" : "internal_error";
-          const options: OmniErrorOptions = {
+          const options: AnyErrorOptions = {
             retryable: false,
             sideEffectDelivered: "no",
             ...(code === "permission_denied"
               ? { hint: "Configure the correct bearer token for this relay host." }
               : {})
           };
-          throw new OmniError(
+          throw new AnyError(
             code,
             `Relay host "${host}" returned HTTP ${status} with a non-JSON body.`,
             options
           );
         }
-        throw new OmniError(
+        throw new AnyError(
           "internal_error",
           `Relay host "${host}" returned invalid JSON: ${text.slice(0, 200)}`
         );
@@ -385,31 +394,31 @@ export class RemoteRelayClient {
     path: string,
     body: Record<string, unknown>,
     call?: RemoteCallOptions
-  ): Promise<OmniEnvelope<T>> {
+  ): Promise<AnyEnvelope<T>> {
     const { status, ok, payload } = await this.jsonRequest(host, "POST", path, body, call);
-    if (isEnvelopePayload(payload)) return payload as OmniEnvelope<T>;
+    if (isEnvelopePayload(payload)) return payload as AnyEnvelope<T>;
     if (!ok) {
-      const code: OmniErrorCode =
+      const code: AnyErrorCode =
         status === 401 || status === 403 ? "permission_denied" : "internal_error";
-      const options: OmniErrorOptions = {
+      const options: AnyErrorOptions = {
         retryable: false,
         sideEffectDelivered: "no",
         ...(code === "permission_denied"
           ? { hint: "Configure the correct bearer token for this relay host." }
           : {})
       };
-      throw new OmniError(code, `Relay host "${host}" returned HTTP ${status} without an OmniEnvelope.`, options);
+      throw new AnyError(code, `Relay host "${host}" returned HTTP ${status} without an AnyEnvelope.`, options);
     }
-    throw new OmniError("internal_error", `Relay host "${host}" returned a non-envelope JSON response.`);
+    throw new AnyError("internal_error", `Relay host "${host}" returned a non-envelope JSON response.`);
   }
 
   async health(host = "localhost", call?: RemoteCallOptions): Promise<RelayHealth> {
     const { ok, payload } = await this.jsonRequest(host, "GET", "/health", undefined, call);
     if (!ok || !isRecord(payload) || payload.ok !== true) {
-      throw new OmniError("target_offline", `Relay host "${host}" failed its health check.`, {
+      throw new AnyError("target_offline", `Relay host "${host}" failed its health check.`, {
         retryable: true,
         sideEffectDelivered: "no",
-        hint: "Check that the remote omni-use relay is running and healthy."
+        hint: "Check that the remote any-use relay is running and healthy."
       });
     }
     const surfaces = Array.isArray(payload.surfaces) ? (payload.surfaces as Surface[]) : [];
@@ -421,7 +430,7 @@ export class RemoteRelayClient {
     };
   }
 
-  async targets(host: string, options: TargetsOptions & RemoteCallOptions = {}): Promise<OmniEnvelope<TargetsData>> {
+  async targets(host: string, options: TargetsOptions & RemoteCallOptions = {}): Promise<AnyEnvelope<TargetsData>> {
     const body: Record<string, unknown> = {};
     if (options.surface !== undefined) body.surface = options.surface;
     if (options.includeCapabilities !== undefined) body.includeCapabilities = options.includeCapabilities;
@@ -432,7 +441,7 @@ export class RemoteRelayClient {
     host: string,
     target: string,
     options: SnapshotRequestOptions & { sessionId?: string } & RemoteCallOptions = {}
-  ): Promise<OmniEnvelope<SnapshotEnvelopeData>> {
+  ): Promise<AnyEnvelope<SnapshotEnvelopeData>> {
     return this.requestEnvelope<SnapshotEnvelopeData>(host, "/v1/snapshot", { ...options, target }, options);
   }
 
@@ -440,7 +449,7 @@ export class RemoteRelayClient {
     host: string,
     target: string,
     req: ActRequest & { sessionId?: string } & RemoteCallOptions
-  ): Promise<OmniEnvelope<ActResult>> {
+  ): Promise<AnyEnvelope<ActResult>> {
     const envelope = await this.requestEnvelope<ActResult>(host, "/v1/act", { ...req, target }, req);
     return prefixActResultTargets(host, envelope);
   }
@@ -449,7 +458,7 @@ export class RemoteRelayClient {
     host: string,
     target: string,
     req: BatchRequest & { sessionId?: string } & RemoteCallOptions
-  ): Promise<OmniEnvelope<BatchResult>> {
+  ): Promise<AnyEnvelope<BatchResult>> {
     const envelope = await this.requestEnvelope<BatchResult>(host, "/v1/batch", { ...req, target }, req);
     return prefixBatchResultTargets(host, envelope);
   }
@@ -458,7 +467,7 @@ export class RemoteRelayClient {
     host: string,
     target: string,
     req: WaitRequest & { sessionId?: string } & RemoteCallOptions
-  ): Promise<OmniEnvelope<WaitResult>> {
+  ): Promise<AnyEnvelope<WaitResult>> {
     return this.requestEnvelope<WaitResult>(host, "/v1/wait", { ...req, target }, req);
   }
 
@@ -466,11 +475,11 @@ export class RemoteRelayClient {
     host: string,
     target: string,
     req: ScreenshotRequest & { sessionId?: string } & RemoteCallOptions = {}
-  ): Promise<OmniEnvelope<ScreenshotResult>> {
+  ): Promise<AnyEnvelope<ScreenshotResult>> {
     return this.requestEnvelope<ScreenshotResult>(host, "/v1/screenshot", { ...req, target }, req);
   }
 
-  async session(host: string, req: SessionRequest & RemoteCallOptions): Promise<OmniEnvelope<SessionData>> {
+  async session(host: string, req: SessionRequest & RemoteCallOptions): Promise<AnyEnvelope<SessionData>> {
     return this.requestEnvelope<SessionData>(host, "/v1/session", { ...req }, req);
   }
 
@@ -531,7 +540,7 @@ function splitRemoteTarget(target: string | ParsedTarget): RemoteTargetParts {
   const parsed = typeof target === "string" ? parseTarget(target) : target;
   const remoteTarget = formatTarget(parsed);
   if (parsed.remote === undefined) {
-    throw new OmniError("invalid_argument", `Target "${remoteTarget}" is not remote; expected remote:<host>/<innerTarget>.`, {
+    throw new AnyError("invalid_argument", `Target "${remoteTarget}" is not remote; expected remote:<host>/<innerTarget>.`, {
       hint: `Prefix the target with remote:<host>/, e.g. remote:cortana/${remoteTarget}.`
     });
   }
@@ -552,7 +561,7 @@ function rawTargetForError(target: string | ParsedTarget): string | undefined {
 
 /**
  * Router-shaped proxy that rewrites `remote:<host>/<innerTarget>` requests to
- * the target host's relay server and preserves returned OmniEnvelopes.
+ * the target host's relay server and preserves returned AnyEnvelopes.
  */
 export class RemoteDriverProxy {
   constructor(
@@ -565,12 +574,12 @@ export class RemoteDriverProxy {
     this.client.close();
   }
 
-  async targets(options: TargetsOptions & { host?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<OmniEnvelope<TargetsData>> {
+  async targets(options: TargetsOptions & { host?: string; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<AnyEnvelope<TargetsData>> {
     const { host: explicitHost, ...rest } = options;
     const host = explicitHost ?? this.options.host;
     if (host === undefined) {
       return toErrorEnvelope(
-        new OmniError("invalid_argument", "Remote targets() requires a host.", {
+        new AnyError("invalid_argument", "Remote targets() requires a host.", {
           hint: "Pass { host } or configure RemoteDriverProxy(client, { host })."
         })
       );
@@ -585,7 +594,7 @@ export class RemoteDriverProxy {
   async snapshot(
     target: string | ParsedTarget,
     opts: SnapshotRequestOptions & { sessionId?: string } = {}
-  ): Promise<OmniEnvelope<SnapshotEnvelopeData>> {
+  ): Promise<AnyEnvelope<SnapshotEnvelopeData>> {
     let parts: RemoteTargetParts;
     try {
       parts = splitRemoteTarget(target);
@@ -602,7 +611,7 @@ export class RemoteDriverProxy {
   async act(
     target: string | ParsedTarget,
     req: ActRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<ActResult>> {
+  ): Promise<AnyEnvelope<ActResult>> {
     let parts: RemoteTargetParts;
     try {
       parts = splitRemoteTarget(target);
@@ -619,7 +628,7 @@ export class RemoteDriverProxy {
   async batch(
     target: string | ParsedTarget,
     req: BatchRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<BatchResult>> {
+  ): Promise<AnyEnvelope<BatchResult>> {
     let parts: RemoteTargetParts;
     try {
       parts = splitRemoteTarget(target);
@@ -636,7 +645,7 @@ export class RemoteDriverProxy {
   async wait(
     target: string | ParsedTarget,
     req: WaitRequest & { sessionId?: string }
-  ): Promise<OmniEnvelope<WaitResult>> {
+  ): Promise<AnyEnvelope<WaitResult>> {
     let parts: RemoteTargetParts;
     try {
       parts = splitRemoteTarget(target);
@@ -653,7 +662,7 @@ export class RemoteDriverProxy {
   async screenshot(
     target: string | ParsedTarget,
     req: ScreenshotRequest & { sessionId?: string } = {}
-  ): Promise<OmniEnvelope<ScreenshotResult>> {
+  ): Promise<AnyEnvelope<ScreenshotResult>> {
     let parts: RemoteTargetParts;
     try {
       parts = splitRemoteTarget(target);
@@ -667,7 +676,7 @@ export class RemoteDriverProxy {
     }
   }
 
-  async session(req: SessionRequest & { host?: string }): Promise<OmniEnvelope<SessionData>> {
+  async session(req: SessionRequest & { host?: string }): Promise<AnyEnvelope<SessionData>> {
     const { host: explicitHost, ...sessionReq } = req;
     let host = explicitHost ?? this.options.host;
     let targetForError: string | undefined;
@@ -685,7 +694,7 @@ export class RemoteDriverProxy {
     }
     if (host === undefined) {
       return toErrorEnvelope(
-        new OmniError("invalid_argument", "Remote session() requires a remote target or host.", {
+        new AnyError("invalid_argument", "Remote session() requires a remote target or host.", {
           hint: "Pass a remote:<host>/<innerTarget> target, { host }, or configure RemoteDriverProxy(client, { host })."
         }),
         targetForError

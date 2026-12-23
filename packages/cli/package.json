@@ -1,10 +1,19 @@
 {
-  "name": "omni-use",
+  "name": "any-use",
   "version": "0.1.0",
-  "description": "CLI + SKILL.md + 6-tool MCP entrypoint for omni-use: one unified agent execution surface for Browser, Desktop, Android and iOS.",
+  "description": "CLI + SKILL.md + 6-tool MCP entrypoint for any-use: one unified agent execution surface for Browser, Desktop, Android and iOS.",
   "license": "LicenseRef-MITNC-1.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JaggerH/any-use.git"
+  },
+  "homepage": "https://github.com/JaggerH/any-use#readme",
+  "bugs": {
+    "url": "https://github.com/JaggerH/any-use/issues"
+  },
   "type": "module",
   "bin": {
+    "any-use": "./dist/bin.js",
     "omni-use": "./dist/bin.js"
   },
   "main": "./dist/index.js",
@@ -22,13 +31,13 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@omni-use/core": "workspace:*",
-    "@omni-use/driver-android": "workspace:*",
-    "@omni-use/driver-browser": "workspace:*",
-    "@omni-use/driver-desktop": "workspace:*",
-    "@omni-use/driver-ios": "workspace:*",
-    "@omni-use/mcp": "workspace:*",
-    "@omni-use/relay": "workspace:*"
+    "@any-use/core": "workspace:*",
+    "@any-use/driver-android": "workspace:*",
+    "@any-use/driver-browser": "workspace:*",
+    "@any-use/driver-desktop": "workspace:*",
+    "@any-use/driver-ios": "workspace:*",
+    "@any-use/mcp": "workspace:*",
+    "@any-use/relay": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/copy-skill.mjs",

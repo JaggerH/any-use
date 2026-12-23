@@ -1,13 +1,13 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createMockRouter, type OmniEnvelope, type OmniSuccessEnvelope, type SnapshotView } from "@omni-use/core";
+import { createMockRouter, type AnyEnvelope, type AnySuccessEnvelope, type SnapshotView } from "@any-use/core";
 import {
   RemoteDriverProxy,
   RemoteRelayClient,
   startRelayServer,
   type RunningRelayServer
-} from "@omni-use/relay";
+} from "@any-use/relay";
 
 const TOKEN = "relay-primitives-token";
 const closers: Array<() => Promise<void>> = [];
@@ -15,7 +15,7 @@ afterEach(async () => {
   while (closers.length > 0) await closers.pop()?.();
 });
 
-function unwrap<T>(envelope: OmniEnvelope<T>): OmniSuccessEnvelope<T> {
+function unwrap<T>(envelope: AnyEnvelope<T>): AnySuccessEnvelope<T> {
   if (!envelope.ok) throw new Error(`expected ok envelope, got ${envelope.error.code}: ${envelope.error.message}`);
   return envelope;
 }

@@ -5,31 +5,32 @@ import {
   FileLeaseStore,
   FileMockStateStore,
   FileSnapshotCacheStore,
-  OmniError,
-  OmniRouter,
+  AnyError,
+  AnyRouter,
   SessionLeaseManager,
   createMockRouter,
   errorEnvelope,
+  readEnvWithFallback,
   toErrorEnvelope,
   type ActSecurityPolicy,
   type BatchRequest,
   type BatchResult,
   type BatchStep,
-  type OmniEnvelope,
-  type OmniFailureEnvelope,
+  type AnyEnvelope,
+  type AnyFailureEnvelope,
   type SessionData,
   type SessionLease,
   type Surface,
   type TargetsData,
   type WaitResult
-} from "@omni-use/core";
-import { startHttpServer, startStdioServer } from "@omni-use/mcp";
+} from "@any-use/core";
+import { startHttpServer, startStdioServer } from "@any-use/mcp";
 import {
   RELAY_DEFAULT_HOST,
   RELAY_DEFAULT_PORT,
   startRelayServer,
   type RunningRelayServer
-} from "@omni-use/relay";
+} from "@any-use/relay";
 import {
   attachRelayTargetsProvider,
   buildDoctorReport,
@@ -58,7 +59,7 @@ export interface CliIO {
   /** Test hook: capture a started `relay serve` server instead of installing process signal handlers. */
   onRelayServer?: (running: RunningRelayServer) => void;
   /** Test hook: observe routers created for CLI commands (e.g. to assert close()). */
-  onRouter?: (router: OmniRouter) => void;
+  onRouter?: (router: AnyRouter) => void;
 }
 
 type IOInput = Partial<CliIO>;
@@ -186,11 +187,11 @@ function emit(io: CliIO, line: string): void {
   io.stdout(line.endsWith("\n") ? line : `${line}\n`);
 }
 
-function emitJson(io: CliIO, envelope: OmniEnvelope<unknown>): void {
+function emitJson(io: CliIO, envelope: AnyEnvelope<unknown>): void {
   emit(io, JSON.stringify(envelope, null, 2));
 }
 
-function emitFailureHuman(io: CliIO, envelope: OmniFailureEnvelope): void {
+function emitFailureHuman(io: CliIO, envelope: AnyFailureEnvelope): void {
   const { error } = envelope;
   const target = envelope.target !== undefined ? ` [${envelope.target}]` : "";
   io.stderr(`error${target} [${error.code}]: ${error.message}\n`);
@@ -200,7 +201,7 @@ function emitFailureHuman(io: CliIO, envelope: OmniFailureEnvelope): void {
 
 function finishEnvelope(
   io: CliIO,
-  envelope: OmniEnvelope<unknown>,
+  envelope: AnyEnvelope<unknown>,
   json: boolean,
   renderSuccess: () => void
 ): number {
@@ -214,12 +215,12 @@ function finishEnvelope(
   return 1;
 }
 
-function failure(code: OmniError["code"], message: string, hint?: string, target?: string): OmniFailureEnvelope {
-  const error = new OmniError(code, message, hint !== undefined ? { hint } : {});
+function failure(code: AnyError["code"], message: string, hint?: string, target?: string): AnyFailureEnvelope {
+  const error = new AnyError(code, message, hint !== undefined ? { hint } : {});
   return errorEnvelope(error.toPayload(), target);
 }
 
-function finishError(io: CliIO, envelope: OmniFailureEnvelope, json: boolean): number {
+function finishError(io: CliIO, envelope: AnyFailureEnvelope, json: boolean): number {
   if (json) emitJson(io, envelope);
   else emitFailureHuman(io, envelope);
   return 1;
@@ -229,7 +230,7 @@ function parseInteger(value: string, name: string): number {
   const trimmed = value.trim();
   const parsed = Number(trimmed);
   if (trimmed === "" || !Number.isFinite(parsed) || !Number.isInteger(parsed)) {
-    throw new OmniError("invalid_argument", `${name} must be an integer, got "${value}"`);
+    throw new AnyError("invalid_argument", `${name} must be an integer, got "${value}"`);
   }
   return parsed;
 }
@@ -238,27 +239,27 @@ function parseCoordinate(value: string, name: string): number {
   const trimmed = value.trim();
   const parsed = Number(trimmed);
   if (trimmed === "" || !Number.isFinite(parsed) || parsed < 0) {
-    throw new OmniError("invalid_argument", `${name} must be a finite non-negative number, got "${value}"`);
+    throw new AnyError("invalid_argument", `${name} must be a finite non-negative number, got "${value}"`);
   }
   return parsed;
 }
 
 function sessionsFilePath(io: CliIO): string {
-  const override = io.env.OMNI_USE_SESSIONS_FILE;
+  const override = readEnvWithFallback("ANY_USE_SESSIONS_FILE", "OMNI_USE_SESSIONS_FILE", io.env);
   if (override !== undefined && override.trim() !== "") return override;
-  return join(io.homeDir, ".omni-use", "sessions.json");
+  return join(io.homeDir, ".any-use", "sessions.json");
 }
 
 function mockStatePath(io: CliIO): string {
-  const override = io.env.OMNI_USE_MOCK_STATE_FILE;
+  const override = readEnvWithFallback("ANY_USE_MOCK_STATE_FILE", "OMNI_USE_MOCK_STATE_FILE", io.env);
   if (override !== undefined && override.trim() !== "") return override;
-  return join(io.homeDir, ".omni-use", "mock-state.json");
+  return join(io.homeDir, ".any-use", "mock-state.json");
 }
 
 function snapshotCachePath(io: CliIO): string {
-  const override = io.env.OMNI_USE_SNAPSHOT_CACHE_FILE;
+  const override = readEnvWithFallback("ANY_USE_SNAPSHOT_CACHE_FILE", "OMNI_USE_SNAPSHOT_CACHE_FILE", io.env);
   if (override !== undefined && override.trim() !== "") return override;
-  return join(io.homeDir, ".omni-use", "snapshot-cache.json");
+  return join(io.homeDir, ".any-use", "snapshot-cache.json");
 }
 
 export interface CliRouterOptions {
@@ -279,9 +280,9 @@ function resolveCliActSecurity(
   flags: { allowEval: boolean; uploadDirs: string[] },
   defaultSafe: boolean
 ): ActSecurityPolicy | undefined {
-  const envAllow = envEvalAllowed(io.env.OMNI_USE_ALLOW_EVAL);
+  const envAllow = envEvalAllowed(readEnvWithFallback("ANY_USE_ALLOW_EVAL", "OMNI_USE_ALLOW_EVAL", io.env));
   const allowEval = flags.allowEval ? true : envAllow;
-  const envDirsRaw = io.env.OMNI_USE_UPLOAD_DIRS;
+  const envDirsRaw = readEnvWithFallback("ANY_USE_UPLOAD_DIRS", "OMNI_USE_UPLOAD_DIRS", io.env);
   const envDirs =
     envDirsRaw !== undefined
       ? envDirsRaw
@@ -300,13 +301,13 @@ function resolveCliActSecurity(
   };
 }
 
-function createBaseRouter(io: CliIO): OmniRouter {
+function createBaseRouter(io: CliIO): AnyRouter {
   const leaseManager = new SessionLeaseManager({ store: new FileLeaseStore(sessionsFilePath(io)) });
   const snapshotCacheStore = new FileSnapshotCacheStore(snapshotCachePath(io));
-  return new OmniRouter({ leaseManager, snapshotCacheStore });
+  return new AnyRouter({ leaseManager, snapshotCacheStore });
 }
 
-function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}): OmniRouter {
+function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}): AnyRouter {
   const leaseManager = new SessionLeaseManager({ store: new FileLeaseStore(sessionsFilePath(io)) });
   const snapshotCacheStore = new FileSnapshotCacheStore(snapshotCachePath(io));
   if (mock) {
@@ -326,7 +327,7 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
     io.onRouter?.(router);
     return router;
   }
-  const router = new OmniRouter({
+  const router = new AnyRouter({
     leaseManager,
     snapshotCacheStore,
     ...(options.security !== undefined ? { security: options.security } : {})
@@ -346,7 +347,7 @@ function routerFromParsed(
   json: boolean,
   target?: string,
   security?: ActSecurityPolicy
-): OmniRouter | number {
+): AnyRouter | number {
   const mock = getBool(parsed, "mock");
   const cdpUrl = getString(parsed, "cdp-url");
   const relayFlags = getStrings(parsed, "relay");
@@ -362,9 +363,9 @@ function routerFromParsed(
   }
 }
 
-const HELP_TEXT = `omni-use ${CLI_VERSION} — one execution surface for Browser, Desktop, Android and iOS
+const HELP_TEXT = `any-use ${CLI_VERSION} — one execution surface for Browser, Desktop, Android and iOS
 
-Usage: omni-use <command> [options]
+Usage: any-use <command> [options]
 
 Core loop: targets -> snapshot -> act -> wait -> snapshot
 
@@ -392,7 +393,7 @@ Commands:
       Declaratively wait for a condition. Never use sleep loops.
 
   screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
-      Capture a screenshot (saved to --out or ./omni-use-screenshot.<format>).
+      Capture a screenshot (saved to --out or ./any-use-screenshot.<format>).
 
   session <acquire|release|list|status> [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--foreground] [--json]
       Manage cross-agent session leases for targets. Acquire with --foreground to let
@@ -411,42 +412,42 @@ Commands:
       Install SKILL.md into the agent's skills directory (or an explicit directory).
 
   mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--mock]
-      Start the strict 6-tool MCP server: omni_targets, omni_snapshot, omni_act,
-      omni_wait, omni_screenshot, omni_session.
+      Start the strict 6-tool MCP server: any_targets, any_snapshot, any_act,
+      any_wait, any_screenshot, any_session.
       HTTP endpoint: http://127.0.0.1:8765/mcp
 
-      Examples: omni-use mcp           (stdio)
-                omni-use mcp --mock    (offline demo)
-                omni-use mcp --transport http --port 8765
+      Examples: any-use mcp           (stdio)
+                any-use mcp --mock    (offline demo)
+                any-use mcp --transport http --port 8765
 
 Common options:
   --json          Print the unified JSON envelope (exit 0 on ok, exit 1 on error)
   --mock          Use the offline MockDriver (browser + desktop)
   --session <id>  Pass a session lease id to target commands (snapshot/act/batch/wait/screenshot)
-  --cdp-url <url> Pass a Chrome/Edge CDP URL to the browser driver (or OMNI_USE_CDP_URL)
+  --cdp-url <url> Pass a Chrome/Edge CDP URL to the browser driver (or ANY_USE_CDP_URL)
   --relay <host=url[,token=<token>]>  Route remote:<host>/<target> via an HTTP relay
-                  (repeatable; or set OMNI_USE_RELAYS to a JSON host map)
+                  (repeatable; or set ANY_USE_RELAYS to a JSON host map)
   -h, --help      Show this help
   --version       Show the version
 
 Environment:
-  OMNI_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser   (default: chrome-devtools-mcp hot channel; agent-browser fallback)
-  OMNI_USE_CDP_URL=http://127.0.0.1:9222
-  OMNI_USE_ALLOW_EVAL=1                  Allow eval on relay/mcp (denied by default)
-  OMNI_USE_UPLOAD_DIRS=/a:/b             Allowed upload dirs on relay/mcp (empty = denied)
-  OMNI_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
-  (~/.config/omni-use/relays.json is auto-loaded when OMNI_USE_RELAYS is unset)
+  ANY_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser   (default: chrome-devtools-mcp hot channel; agent-browser fallback)
+  ANY_USE_CDP_URL=http://127.0.0.1:9222
+  ANY_USE_ALLOW_EVAL=1                  Allow eval on relay/mcp (denied by default)
+  ANY_USE_UPLOAD_DIRS=/a:/b             Allowed upload dirs on relay/mcp (empty = denied)
+  ANY_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
+  (~/.config/any-use/relays.json is auto-loaded when ANY_USE_RELAYS is unset; falls back to ~/.config/omni-use/relays.json; legacy OMNI_USE_* env vars remain supported)
 
 Examples:
-  omni-use targets --mock --json
-  omni-use doctor --json
-  omni-use relay serve --host 127.0.0.1 --port 8766 --token <secret>
-  omni-use snapshot browser:chrome:1 --mock -i --json
-  omni-use act browser:chrome:1 click --ref @e1 --mock --json
-  omni-use batch desktop:app/Notes --steps '[{"op":"snapshot","request":{}},{"op":"act","request":{"kind":"click","ref":"@e2"}}]' --mock --json
-  omni-use act desktop:app/Notes right-click --ref @e1 --mock --json
-  omni-use wait browser:chrome:1 --text "Order placed" --mock --json
-  omni-use skills install --agent claude
+  any-use targets --mock --json
+  any-use doctor --json
+  any-use relay serve --host 127.0.0.1 --port 8766 --token <secret>
+  any-use snapshot browser:chrome:1 --mock -i --json
+  any-use act browser:chrome:1 click --ref @e1 --mock --json
+  any-use batch desktop:app/Notes --steps '[{"op":"snapshot","request":{}},{"op":"act","request":{"kind":"click","ref":"@e2"}}]' --mock --json
+  any-use act desktop:app/Notes right-click --ref @e1 --mock --json
+  any-use wait browser:chrome:1 --text "Order placed" --mock --json
+  any-use skills install --agent claude
 `;
 
 const COMMON_TARGET_SPECS: OptionSpec[] = [
@@ -541,7 +542,7 @@ async function handleTargets(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const router = routerFromParsed(io, parsed, json);
   if (typeof router === "number") return router;
   try {
@@ -574,10 +575,10 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const target = parsed.positionals[0];
   if (target === undefined) {
-    return finishError(io, failure("invalid_argument", "snapshot requires a <target> URI", "Example: omni-use snapshot browser:chrome:1 --mock --json"), json);
+    return finishError(io, failure("invalid_argument", "snapshot requires a <target> URI", "Example: any-use snapshot browser:chrome:1 --mock --json"), json);
   }
   let maxNodes: number | undefined;
   const maxNodesRaw = getString(parsed, "max-nodes");
@@ -585,7 +586,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
     try {
       maxNodes = parseInteger(maxNodesRaw, "--max-nodes");
     } catch (error) {
-      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
   let maxDepth: number | undefined;
@@ -594,7 +595,7 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
     try {
       maxDepth = parseInteger(maxDepthRaw, "--max-depth");
     } catch (error) {
-      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
   const router = routerFromParsed(io, parsed, json, target);
@@ -643,13 +644,13 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const target = parsed.positionals[0];
   const kind = parsed.positionals[1];
   if (target === undefined || kind === undefined) {
     return finishError(
       io,
-      failure("invalid_argument", "act requires <target> and <kind>", "Example: omni-use act browser:chrome:1 click --ref @e1 --mock --json"),
+      failure("invalid_argument", "act requires <target> and <kind>", "Example: any-use act browser:chrome:1 click --ref @e1 --mock --json"),
       json
     );
   }
@@ -659,7 +660,7 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     try {
       amount = parseInteger(amountRaw, "--amount");
     } catch (error) {
-      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
   const direction = getString(parsed, "direction");
@@ -671,7 +672,7 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     try {
       setter(parseCoordinate(raw, `--${flagName}`));
     } catch (error) {
-      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
   const files = getStrings(parsed, "file");
@@ -721,7 +722,7 @@ function parseBatchSteps(raw: string): BatchStep[] {
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch (error) {
-    throw new OmniError("invalid_argument", `--steps must be valid JSON: ${error instanceof Error ? error.message : String(error)}`, {
+    throw new AnyError("invalid_argument", `--steps must be valid JSON: ${error instanceof Error ? error.message : String(error)}`, {
       hint: 'Example: --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\''
     });
   }
@@ -735,7 +736,7 @@ function parseBatchSteps(raw: string): BatchStep[] {
     steps = (parsed as { steps: unknown }).steps;
   }
   if (!Array.isArray(steps)) {
-    throw new OmniError("invalid_argument", '--steps must be a JSON array of batch steps (or {"steps":[...]})', {
+    throw new AnyError("invalid_argument", '--steps must be a JSON array of batch steps (or {"steps":[...]})', {
       hint: 'Example: --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\''
     });
   }
@@ -768,12 +769,12 @@ async function handleBatch(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const target = parsed.positionals[0];
   if (target === undefined) {
     return finishError(
       io,
-      failure("invalid_argument", "batch requires a <target> URI", "Example: omni-use batch browser:chrome:1 --steps '[...]' --mock --json"),
+      failure("invalid_argument", "batch requires a <target> URI", "Example: any-use batch browser:chrome:1 --steps '[...]' --mock --json"),
       json
     );
   }
@@ -784,7 +785,7 @@ async function handleBatch(io: CliIO, argv: string[]): Promise<number> {
       failure(
         "invalid_argument",
         "batch requires --steps '<json>'",
-        'Example: omni-use batch browser:chrome:1 --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\' --mock --json'
+        'Example: any-use batch browser:chrome:1 --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\' --mock --json'
       ),
       json
     );
@@ -794,7 +795,7 @@ async function handleBatch(io: CliIO, argv: string[]): Promise<number> {
     steps = parseBatchSteps(stepsRaw);
   } catch (error) {
     const envelope = errorEnvelope(
-      error instanceof OmniError ? error.toPayload() : new OmniError("invalid_argument", String(error)).toPayload(),
+      error instanceof AnyError ? error.toPayload() : new AnyError("invalid_argument", String(error)).toPayload(),
       target
     );
     return finishError(io, envelope, json);
@@ -833,10 +834,10 @@ async function handleWait(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const target = parsed.positionals[0];
   if (target === undefined) {
-    return finishError(io, failure("invalid_argument", "wait requires a <target> URI", 'Example: omni-use wait browser:chrome:1 --text "Order placed" --timeout 5000'), json);
+    return finishError(io, failure("invalid_argument", "wait requires a <target> URI", 'Example: any-use wait browser:chrome:1 --text "Order placed" --timeout 5000'), json);
   }
   let timeoutMs: number | undefined;
   const timeoutRaw = getString(parsed, "timeout");
@@ -844,7 +845,7 @@ async function handleWait(io: CliIO, argv: string[]): Promise<number> {
     try {
       timeoutMs = parseInteger(timeoutRaw, "--timeout");
     } catch (error) {
-      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
   const router = routerFromParsed(io, parsed, json, target);
@@ -874,10 +875,10 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const target = parsed.positionals[0];
   if (target === undefined) {
-    return finishError(io, failure("invalid_argument", "screenshot requires a <target> URI", "Example: omni-use screenshot browser:chrome:1 --out shot.png --mock"), json);
+    return finishError(io, failure("invalid_argument", "screenshot requires a <target> URI", "Example: any-use screenshot browser:chrome:1 --out shot.png --mock"), json);
   }
   const format = getString(parsed, "format");
   const router = routerFromParsed(io, parsed, json, target);
@@ -893,7 +894,7 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
     const outOption = getString(parsed, "out");
     const outPath = outOption !== undefined
       ? (isAbsolute(outOption) ? outOption : resolve(io.cwd, outOption))
-      : resolve(io.cwd, `omni-use-screenshot.${data.format}`);
+      : resolve(io.cwd, `any-use-screenshot.${data.format}`);
     try {
       mkdirSync(dirname(outPath), { recursive: true });
       writeFileSync(outPath, Buffer.from(data.data, "base64"));
@@ -916,7 +917,7 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
   }
 }
 
-function finishFailure(io: CliIO, envelope: OmniFailureEnvelope, json: boolean): number {
+function finishFailure(io: CliIO, envelope: AnyFailureEnvelope, json: boolean): number {
   if (json) emitJson(io, envelope);
   else emitFailureHuman(io, envelope);
   return 1;
@@ -932,7 +933,7 @@ async function handleSession(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const op = parsed.positionals[0];
   const target = parsed.positionals[1];
   if (op === undefined) {
@@ -944,7 +945,7 @@ async function handleSession(io: CliIO, argv: string[]): Promise<number> {
     try {
       ttlMs = parseInteger(ttlRaw, "--ttl");
     } catch (error) {
-      return finishError(io, errorEnvelope(new OmniError("invalid_argument", (error as Error).message).toPayload(), target), json);
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
   const router = createBaseRouter(io);
@@ -969,14 +970,14 @@ async function handleSkills(io: CliIO, argv: string[]): Promise<number> {
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   const sub = parsed.positionals[0];
   if (sub === "print") {
     try {
       io.stdout(readSkillContent());
       return 0;
     } catch (error) {
-      return finishError(io, errorEnvelope(new OmniError("internal_error", error instanceof Error ? error.message : String(error)).toPayload()), json);
+      return finishError(io, errorEnvelope(new AnyError("internal_error", error instanceof Error ? error.message : String(error)).toPayload()), json);
     }
   }
   if (sub === "install") {
@@ -998,17 +999,17 @@ async function handleSkills(io: CliIO, argv: string[]): Promise<number> {
       if (json) {
         emitJson(io, { ok: true, data: { agent: result.agent, dir: result.dir, path: result.path } });
       } else {
-        emit(io, `Installed omni-use skill to ${result.path}`);
+        emit(io, `Installed any-use skill to ${result.path}`);
       }
       return 0;
     } catch (error) {
-      const omni = error instanceof OmniError ? error : new OmniError("internal_error", error instanceof Error ? error.message : String(error));
-      return finishError(io, errorEnvelope(omni.toPayload()), json);
+      const anyErr = error instanceof AnyError ? error : new AnyError("internal_error", error instanceof Error ? error.message : String(error));
+      return finishError(io, errorEnvelope(anyErr.toPayload()), json);
     }
   }
   return finishError(
     io,
-    failure("invalid_argument", `Unknown skills subcommand "${sub ?? ""}"`, "Use: omni-use skills print | omni-use skills install [--agent claude|codex|orca|generic] [--dir <path>]"),
+    failure("invalid_argument", `Unknown skills subcommand "${sub ?? ""}"`, "Use: any-use skills print | any-use skills install [--agent claude|codex|orca|generic] [--dir <path>]"),
     json
   );
 }
@@ -1025,7 +1026,7 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     { name: "relay", type: "string" }
   ];
   const parsed = parseArgs(argv, specs);
-  if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), false);
+  if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), false);
   const transport = getString(parsed, "transport") ?? "stdio";
   if (transport !== "stdio" && transport !== "http") {
     return finishFailure(io, failure("invalid_argument", `Unknown transport "${transport}"`, "Use one of: stdio, http"), false);
@@ -1052,7 +1053,7 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
   if (typeof router === "number") return router;
   if (transport === "http") {
     const running = await startHttpServer(router, { host, port, security });
-    io.stderr(`omni-use MCP Streamable HTTP server listening on ${running.url}\n`);
+    io.stderr(`any-use MCP Streamable HTTP server listening on ${running.url}\n`);
     const shutdown = (): void => {
       void running.close().finally(() => {
         process.exit(0);
@@ -1069,7 +1070,7 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
 
 export function formatDoctorReport(data: DoctorReportData): string {
   const lines: string[] = [];
-  lines.push(`omni-use doctor ${data.version}`);
+  lines.push(`any-use doctor ${data.version}`);
   lines.push(`Node v${data.node.version} (${data.node.required} required): ${data.node.ok ? "OK" : "Unsupported"}`);
   lines.push("");
   const rows: string[][] = [
@@ -1099,7 +1100,7 @@ export function formatDoctorReport(data: DoctorReportData): string {
   lines.push("");
   const relays = Object.values(data.relays);
   if (relays.length === 0) {
-    lines.push("Relays: none configured (set OMNI_USE_RELAYS or pass --relay <host>=<url>)");
+    lines.push("Relays: none configured (set ANY_USE_RELAYS or pass --relay <host>=<url>)");
     return lines.join("\n");
   }
   lines.push("Relays:");
@@ -1120,13 +1121,13 @@ function renderDoctor(io: CliIO, data: DoctorReportData): void {
 async function handleDoctor(io: CliIO, argv: string[]): Promise<number> {
   const parsed = parseArgs(argv, [{ name: "json", type: "boolean" }]);
   const json = getBool(parsed, "json");
-  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), json);
+  if (parsed.error) return finishError(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), json);
   let drivers: DefaultDrivers | undefined;
-  let router: OmniRouter | undefined;
-  let envelope: OmniEnvelope<DoctorReportData> | undefined;
+  let router: AnyRouter | undefined;
+  let envelope: AnyEnvelope<DoctorReportData> | undefined;
   try {
     drivers = createDefaultDrivers(io, {});
-    router = new OmniRouter();
+    router = new AnyRouter();
     for (const driver of Object.values(drivers)) router.registerDriver(driver);
     envelope = await buildDoctorReport(io, { version: CLI_VERSION, drivers });
   } catch (error) {
@@ -1149,7 +1150,7 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
       failure(
         "invalid_argument",
         `Unknown relay subcommand "${sub ?? ""}"`,
-        "Use: omni-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]"
+        "Use: any-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--mock]"
       ),
       false
     );
@@ -1166,7 +1167,7 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
     { name: "relay", type: "string" }
   ];
   const parsed = parseArgs(argv.slice(1), specs);
-  if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `omni-use --help`."), false);
+  if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), false);
   let port = RELAY_DEFAULT_PORT;
   const portRaw = getString(parsed, "port");
   if (portRaw !== undefined) {
@@ -1202,7 +1203,7 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   } catch (error) {
     return finishFailure(io, toErrorEnvelope(error), false);
   }
-  emit(io, `omni-use relay server listening on ${running.url}`);
+  emit(io, `any-use relay server listening on ${running.url}`);
   emit(io, `health check: GET ${running.url}/health`);
   if (io.onRelayServer !== undefined) {
     io.onRelayServer(running);
@@ -1222,7 +1223,7 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   return 0;
 }
 
-/** Run the omni-use CLI and resolve with the process exit code (0 ok, 1 error). */
+/** Run the any-use CLI and resolve with the process exit code (0 ok, 1 error). */
 export async function runCli(argv: string[], ioInput: IOInput = {}): Promise<number> {
   const io = createIO(ioInput);
   if (argv.length === 0) {
@@ -1267,7 +1268,7 @@ export async function runCli(argv: string[], ioInput: IOInput = {}): Promise<num
     case "relay":
       return handleRelay(io, rest);
     default: {
-      io.stderr(`error [invalid_argument]: Unknown command "${first}". Run \`omni-use --help\` for usage.\n`);
+      io.stderr(`error [invalid_argument]: Unknown command "${first}". Run \`any-use --help\` for usage.\n`);
       return 1;
     }
   }

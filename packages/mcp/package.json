@@ -1,7 +1,7 @@
 {
-  "name": "@omni-use/mcp",
+  "name": "@any-use/mcp",
   "version": "0.1.0",
-  "description": "Minimal 6-tool MCP server for omni-use (stdio + Streamable HTTP).",
+  "description": "Minimal 6-tool MCP server for any-use (stdio + Streamable HTTP).",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
-    "@omni-use/core": "workspace:*",
+    "@any-use/core": "workspace:*",
     "zod": "^3.25.0"
   },
   "scripts": {

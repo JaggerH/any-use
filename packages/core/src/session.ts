@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { OmniError } from "./errors.js";
+import { AnyError } from "./errors.js";
 import { formatTarget, parseTarget, type ParsedTarget } from "./target.js";
 
 export interface SessionLease {
@@ -125,7 +125,7 @@ export class SessionLeaseManager {
     const canonical = canonicalTarget(target);
     const ttlMs = opts.ttlMs ?? this.defaultTtlMs;
     if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs <= 0) {
-      throw new OmniError("invalid_argument", `ttlMs must be a positive number, got ${String(ttlMs)}`);
+      throw new AnyError("invalid_argument", `ttlMs must be a positive number, got ${String(ttlMs)}`);
     }
     const sessionId = opts.sessionId !== undefined && opts.sessionId.trim() !== ""
       ? opts.sessionId.trim()
@@ -135,7 +135,7 @@ export class SessionLeaseManager {
     const existingTarget = leases.find((lease) => lease.target === canonical);
     if (existingTarget && existingTarget.sessionId !== sessionId) {
       const owner = existingTarget.owner !== undefined ? ` (owner: ${existingTarget.owner})` : "";
-      throw new OmniError(
+      throw new AnyError(
         "session_conflict",
         `Target "${canonical}" is already leased by session "${existingTarget.sessionId}"${owner}.`,
         {
@@ -146,7 +146,7 @@ export class SessionLeaseManager {
     }
     const existingSession = leases.find((lease) => lease.sessionId === sessionId);
     if (existingSession && existingSession.target !== canonical) {
-      throw new OmniError(
+      throw new AnyError(
         "session_conflict",
         `Session "${sessionId}" already holds a lease on "${existingSession.target}".`,
         { hint: "Release the existing lease before acquiring another target." }
@@ -171,7 +171,7 @@ export class SessionLeaseManager {
 
   release(opts: ReleaseOptions): SessionLease {
     if (opts.target === undefined && opts.sessionId === undefined) {
-      throw new OmniError("invalid_argument", "session release requires a target or a sessionId", {
+      throw new AnyError("invalid_argument", "session release requires a target or a sessionId", {
         hint: "Pass target (e.g. browser:chrome:1) or sessionId (e.g. s_ab12cd34)."
       });
     }
@@ -181,11 +181,11 @@ export class SessionLeaseManager {
     if (opts.sessionId !== undefined) {
       index = leases.findIndex((lease) => lease.sessionId === opts.sessionId);
       if (index < 0) {
-        throw new OmniError("not_found", `No active lease found for session "${opts.sessionId}".`);
+        throw new AnyError("not_found", `No active lease found for session "${opts.sessionId}".`);
       }
       const lease = leases[index] as SessionLease;
       if (target !== undefined && lease.target !== target) {
-        throw new OmniError(
+        throw new AnyError(
           "session_conflict",
           `Session "${opts.sessionId}" holds a lease on "${lease.target}", not "${target}".`
         );
@@ -193,7 +193,7 @@ export class SessionLeaseManager {
     } else if (target !== undefined) {
       index = leases.findIndex((lease) => lease.target === target);
       if (index < 0) {
-        throw new OmniError("not_found", `No active lease found for target "${target}".`);
+        throw new AnyError("not_found", `No active lease found for target "${target}".`);
       }
     }
     const removed = leases.splice(index, 1)[0] as SessionLease;
@@ -208,7 +208,7 @@ export class SessionLeaseManager {
   status(query: string | StatusOptions): SessionLease | null {
     const opts: StatusOptions = typeof query === "string" ? { target: query } : query;
     if (opts.target === undefined && opts.sessionId === undefined) {
-      throw new OmniError("invalid_argument", "session status requires a target or a sessionId");
+      throw new AnyError("invalid_argument", "session status requires a target or a sessionId");
     }
     const target = opts.target !== undefined ? canonicalTarget(opts.target) : undefined;
     const leases = this.loadActive();
@@ -230,7 +230,7 @@ export class SessionLeaseManager {
     if (!lease) return null;
     if (sessionId !== undefined && lease.sessionId === sessionId) return { ...lease };
     const owner = lease.owner !== undefined ? ` (owner: ${lease.owner})` : "";
-    throw new OmniError(
+    throw new AnyError(
       "session_conflict",
       `Target "${canonical}" is leased by session "${lease.sessionId}"${owner}.`,
       {

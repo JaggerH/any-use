@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { createMockRouter, type OmniEnvelope, type SnapshotView } from "@omni-use/core";
-import { createOmniMcpServer, type OmniMcpToolResult } from "@omni-use/mcp";
+import { createMockRouter, type AnyEnvelope, type SnapshotView } from "@any-use/core";
+import { createAnyMcpServer, type AnyMcpToolResult } from "@any-use/mcp";
 
-function parseToolResult(result: unknown): { envelope: OmniEnvelope<Record<string, unknown>>; isError: boolean } {
-  const typed = result as OmniMcpToolResult;
+function parseToolResult(result: unknown): { envelope: AnyEnvelope<Record<string, unknown>>; isError: boolean } {
+  const typed = result as AnyMcpToolResult;
   return {
-    envelope: JSON.parse(typed.content[0]?.text ?? "{}") as OmniEnvelope<Record<string, unknown>>,
+    envelope: JSON.parse(typed.content[0]?.text ?? "{}") as AnyEnvelope<Record<string, unknown>>,
     isError: typed.isError === true
   };
 }
@@ -17,7 +17,7 @@ async function connectClient(): Promise<{
   close: () => Promise<void>;
 }> {
   const router = createMockRouter({ asyncDelayMs: 1 });
-  const server = createOmniMcpServer(router);
+  const server = createAnyMcpServer(router);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   const client = new Client({ name: "omni-fast-test", version: "0.1.0" });
@@ -45,13 +45,13 @@ describe("MCP fast path schema and pass-through", () => {
     const { client, close } = await connectClient();
     try {
       const listed = await client.listTools();
-      const snapshotTool = listed.tools.find((tool) => tool.name === "omni_snapshot");
+      const snapshotTool = listed.tools.find((tool) => tool.name === "any_snapshot");
       const schema = snapshotTool?.inputSchema as { properties?: Record<string, { type?: string }> };
       expect(schema.properties?.maxDepth).toBeDefined();
       expect(schema.properties?.maxDepth?.type).toBe("integer");
 
       const prunedResult = parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "browser:chrome:1", maxDepth: 1 }
       }));
       expect(prunedResult.isError).toBe(false);
@@ -61,14 +61,14 @@ describe("MCP fast path schema and pass-through", () => {
       }
 
       const snapResult = parseToolResult(await client.callTool({
-        name: "omni_snapshot",
+        name: "any_snapshot",
         arguments: { target: "desktop:app/Notes", fullTree: true }
       }));
       if (!snapResult.envelope.ok) throw new Error("expected snapshot");
       const saveRef = refFor(snapResult.envelope.snapshot, "Save");
 
       const actedResult = parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "desktop:app/Notes", kind: "click", ref: saveRef }
       }));
       expect(actedResult.isError).toBe(false);
@@ -83,7 +83,7 @@ describe("MCP fast path schema and pass-through", () => {
 
       const nextRef = refFor(data.snapshot, "Save");
       const second = parseToolResult(await client.callTool({
-        name: "omni_act",
+        name: "any_act",
         arguments: { target: "desktop:app/Notes", kind: "click", ref: nextRef }
       }));
       expect(second.envelope.ok).toBe(true);

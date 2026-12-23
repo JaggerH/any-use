@@ -16,13 +16,13 @@
     "verbatimModuleSyntax": true,
     "baseUrl": ".",
     "paths": {
-      "@omni-use/core": ["packages/core/src/index.ts"],
-      "@omni-use/mcp": ["packages/mcp/src/index.ts"],
-      "@omni-use/driver-browser": ["packages/driver-browser/src/index.ts"],
-      "@omni-use/driver-desktop": ["packages/driver-desktop/src/index.ts"],
-      "@omni-use/driver-android": ["packages/driver-android/src/index.ts"],
-      "@omni-use/driver-ios": ["packages/driver-ios/src/index.ts"],
-      "@omni-use/relay": ["packages/relay/src/index.ts"]
+      "@any-use/core": ["packages/core/src/index.ts"],
+      "@any-use/mcp": ["packages/mcp/src/index.ts"],
+      "@any-use/driver-browser": ["packages/driver-browser/src/index.ts"],
+      "@any-use/driver-desktop": ["packages/driver-desktop/src/index.ts"],
+      "@any-use/driver-android": ["packages/driver-android/src/index.ts"],
+      "@any-use/driver-ios": ["packages/driver-ios/src/index.ts"],
+      "@any-use/relay": ["packages/relay/src/index.ts"]
     }
   }
 }

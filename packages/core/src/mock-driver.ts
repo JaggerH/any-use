@@ -6,7 +6,7 @@ import {
   type ActResult,
   type DriverCapabilities,
   type DriverTargetInfo,
-  type OmniDriver,
+  type AnyDriver,
   type ScreenshotFormat,
   type ScreenshotRequest,
   type ScreenshotResult,
@@ -14,8 +14,8 @@ import {
   type WaitRequest,
   type WaitResult
 } from "./driver.js";
-import { OmniError } from "./errors.js";
-import { OmniRouter, type SnapshotCacheStore } from "./router.js";
+import { AnyError } from "./errors.js";
+import { AnyRouter, type SnapshotCacheStore } from "./router.js";
 import { SessionLeaseManager } from "./session.js";
 import { formatTarget, type BrowserTarget, type ParsedTarget, type Surface } from "./target.js";
 import { buildSnapshot, INTERACTIVE_ROLES, type A11yNode, type SnapshotBuildResult, type SnapshotState } from "./tree.js";
@@ -87,7 +87,7 @@ export class MemoryMockStateStore implements MockStateStore {
   }
 }
 
-/** JSON file-backed mock state so `omni-use --mock` remembers state across CLI calls. */
+/** JSON file-backed mock state so `any-use --mock` remembers state across CLI calls. */
 export class FileMockStateStore implements MockStateStore {
   constructor(readonly filePath: string) {}
 
@@ -217,7 +217,7 @@ function titleForUrl(url: string): string {
   try {
     hostname = new URL(url).hostname;
   } catch {
-    throw new OmniError("invalid_argument", `Invalid URL "${url}"`, {
+    throw new AnyError("invalid_argument", `Invalid URL "${url}"`, {
       hint: "Include a scheme, e.g. https://example.com/page"
     });
   }
@@ -227,12 +227,12 @@ function titleForUrl(url: string): string {
 }
 
 /**
- * Programmable in-memory/file-backed driver used by unit tests and `omni-use --mock`.
+ * Programmable in-memory/file-backed driver used by unit tests and `any-use --mock`.
  * Simulates Browser + Desktop targets: clickable buttons, text entry with
  * write-back, a covering cookie banner, a CAPTCHA challenge, and async state
  * changes for wait (stored as due-time effects so they survive CLI invocations).
  */
-export class MockDriver implements OmniDriver {
+export class MockDriver implements AnyDriver {
   readonly surface: Surface;
   readonly name = "mock";
   private readonly asyncDelayMs: number;
@@ -349,7 +349,7 @@ export class MockDriver implements OmniDriver {
 
   private getBrowserPage(world: MockWorldData, target: ParsedTarget): BrowserPageState {
     if (target.surface !== "browser") {
-      throw new OmniError("invalid_argument", `MockDriver (browser) cannot handle ${target.surface} target`);
+      throw new AnyError("invalid_argument", `MockDriver (browser) cannot handle ${target.surface} target`);
     }
     const canonical = formatTarget(target);
     let page = world.browserPages[canonical];
@@ -375,7 +375,7 @@ export class MockDriver implements OmniDriver {
 
   private getDesktopPage(world: MockWorldData, target: ParsedTarget): DesktopPageState {
     if (target.surface !== "desktop") {
-      throw new OmniError("invalid_argument", `MockDriver (desktop) cannot handle ${target.surface} target`);
+      throw new AnyError("invalid_argument", `MockDriver (desktop) cannot handle ${target.surface} target`);
     }
     const canonical = formatTarget(target);
     let page = world.desktopPages[canonical];
@@ -530,7 +530,7 @@ export class MockDriver implements OmniDriver {
       const canonical = formatTarget(target);
       const state = world.lastSnapshots[canonical];
       if (state === undefined || !state.entries.some((item) => item.ref === normalized)) {
-        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+        throw new AnyError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
           retryable: true,
           sideEffectDelivered: "no",
           hint: "Take a fresh snapshot and pass one of its current @eN refs as rootRef."
@@ -552,7 +552,7 @@ export class MockDriver implements OmniDriver {
   private normalizeRef(ref: string): string {
     const trimmed = ref.trim();
     if (!REF_PATTERN.test(trimmed)) {
-      throw new OmniError("invalid_argument", `Invalid ref "${ref}"`, {
+      throw new AnyError("invalid_argument", `Invalid ref "${ref}"`, {
         hint: "Refs come from snapshot output and look like @e1, @e2, ..."
       });
     }
@@ -566,7 +566,7 @@ export class MockDriver implements OmniDriver {
     required: boolean): ResolvedElement | undefined {
     if (req.ref === undefined || req.ref.trim() === "") {
       if (required) {
-        throw new OmniError("invalid_argument", `"${req.kind}" requires "ref" (e.g. @e1 from snapshot)`, {
+        throw new AnyError("invalid_argument", `"${req.kind}" requires "ref" (e.g. @e1 from snapshot)`, {
           hint: "Run snapshot, then pass the [ref=@eN] of the target element."
         });
       }
@@ -576,21 +576,21 @@ export class MockDriver implements OmniDriver {
     const canonical = formatTarget(target);
     const state = world.lastSnapshots[canonical];
     if (!state) {
-      throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${ref}.`, {
+      throw new AnyError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${ref}.`, {
         retryable: true,
         hint: "Run snapshot first and use the returned @eN refs."
       });
     }
     const entry = state.entries.find((item) => item.ref === ref);
     if (!entry || entry.key === undefined) {
-      throw new OmniError("stale_ref", `Ref ${ref} is not present in the latest snapshot for ${canonical}.`, {
+      throw new AnyError("stale_ref", `Ref ${ref} is not present in the latest snapshot for ${canonical}.`, {
         retryable: true,
         hint: "Take a fresh snapshot and use its current @eN refs."
       });
     }
     const node = collectKeyed(this.treeFor(world, target)).get(entry.key);
     if (!node) {
-      throw new OmniError("stale_ref", `Element referenced by ${ref} is no longer present in the current tree.`, {
+      throw new AnyError("stale_ref", `Element referenced by ${ref} is no longer present in the current tree.`, {
         retryable: true,
         hint: "Take a fresh snapshot to see the current tree."
       });
@@ -598,8 +598,8 @@ export class MockDriver implements OmniDriver {
     return { ref, key: entry.key, node, entryId: entry.id };
   }
 
-  private challengeError(): OmniError {
-    return new OmniError("challenge_detected", "Human verification / CAPTCHA challenge detected.", {
+  private challengeError(): AnyError {
+    return new AnyError("challenge_detected", "Human verification / CAPTCHA challenge detected.", {
       retryable: false,
       sideEffectDelivered: "no",
       hint: "Do not try to bypass the challenge. Ask the user to complete it manually, then take a fresh snapshot."
@@ -612,7 +612,7 @@ export class MockDriver implements OmniDriver {
       throw this.challengeError();
     }
     if (page.kind === "browser" && page.overlayVisible && resolved.key !== "accept-cookies") {
-      throw new OmniError(
+      throw new AnyError(
         "covered",
         `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is covered by the "Cookie banner" dialog.`,
         {
@@ -623,7 +623,7 @@ export class MockDriver implements OmniDriver {
       );
     }
     if (resolved.node.disabled === true) {
-      throw new OmniError(
+      throw new AnyError(
         "disabled",
         `Element ${resolved.ref} (${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}) is disabled.`,
         {
@@ -640,7 +640,7 @@ export class MockDriver implements OmniDriver {
     const actStarted = this.now();
     const kind = req.kind;
     if (typeof kind !== "string" || !(ACT_KINDS as readonly string[]).includes(kind)) {
-      throw new OmniError("invalid_argument", `Unsupported action kind "${String(kind)}"`, {
+      throw new AnyError("invalid_argument", `Unsupported action kind "${String(kind)}"`, {
         hint: `Supported kinds: ${ACT_KINDS.join(", ")}`
       });
     }
@@ -657,11 +657,11 @@ export class MockDriver implements OmniDriver {
         req.x < 0 ||
         req.y < 0
       ) {
-        throw new OmniError("invalid_argument", 'Coordinates require finite non-negative numeric "x" and "y".');
+        throw new AnyError("invalid_argument", 'Coordinates require finite non-negative numeric "x" and "y".');
       }
       if (kind === "click" || kind === "right-click" || kind === "scroll") {
         if (req.foreground !== true) {
-          throw new OmniError(
+          throw new AnyError(
             "background_unavailable",
             "This desktop action only supports foreground coordinates/input and cannot run in the background.",
             {
@@ -714,7 +714,7 @@ export class MockDriver implements OmniDriver {
         result = this.upload(world, target, page, req);
         break;
       default:
-        throw new OmniError("invalid_argument", `Unsupported action kind "${kind}"`);
+        throw new AnyError("invalid_argument", `Unsupported action kind "${kind}"`);
     }
     const canonical = formatTarget(target);
     let snapshot: SnapshotBuildResult | undefined;
@@ -737,7 +737,7 @@ export class MockDriver implements OmniDriver {
 
   private requireBrowserTarget(target: ParsedTarget, kind: string): BrowserTarget {
     if (target.surface !== "browser") {
-      throw new OmniError("invalid_argument", `"${kind}" is only supported for browser targets`);
+      throw new AnyError("invalid_argument", `"${kind}" is only supported for browser targets`);
     }
     return target;
   }
@@ -796,7 +796,7 @@ export class MockDriver implements OmniDriver {
     const browserTarget = this.requireBrowserTarget(target, "tab-close");
     const tabId = browserTarget.tabId;
     if (tabId === undefined || tabId.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:1', {
+      throw new AnyError("invalid_argument", 'act "tab-close" requires a tab target such as browser:chrome:1', {
         hint: "Pass the tab id returned by tab-open or listed by targets."
       });
     }
@@ -816,11 +816,11 @@ export class MockDriver implements OmniDriver {
 
   private evalExpression(page: MockPageState, req: ActRequest): ActResult {
     if (page.kind !== "browser") {
-      throw new OmniError("invalid_argument", 'act "eval" is only supported for browser targets');
+      throw new AnyError("invalid_argument", 'act "eval" is only supported for browser targets');
     }
     const expression = req.expression ?? req.text;
     if (typeof expression !== "string" || expression.trim() === "") {
-      throw new OmniError("invalid_argument", 'act "eval" requires "expression"', {
+      throw new AnyError("invalid_argument", 'act "eval" requires "expression"', {
         hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
       });
     }
@@ -842,7 +842,7 @@ export class MockDriver implements OmniDriver {
       ) => unknown;
       value = fn(documentStub, windowStub);
     } catch (error) {
-      throw new OmniError(
+      throw new AnyError(
         "invalid_argument",
         `Mock eval could not evaluate expression: ${error instanceof Error ? error.message : String(error)}`,
         { hint: 'Use a JavaScript expression such as "document.title" or "1 + 1".' }
@@ -858,24 +858,24 @@ export class MockDriver implements OmniDriver {
 
   private upload(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
     if (page.kind !== "browser") {
-      throw new OmniError("invalid_argument", 'act "upload" is only supported for browser targets');
+      throw new AnyError("invalid_argument", 'act "upload" is only supported for browser targets');
     }
     if (!Array.isArray(req.paths) || req.paths.length === 0) {
-      throw new OmniError("invalid_argument", 'act "upload" requires non-empty "paths"', {
+      throw new AnyError("invalid_argument", 'act "upload" requires non-empty "paths"', {
         hint: "Pass one or more file paths (CLI: repeatable --file <path>)."
       });
     }
     const paths: string[] = [];
     for (const item of req.paths) {
       if (typeof item !== "string" || item.trim() === "") {
-        throw new OmniError("invalid_argument", 'act "upload" requires non-empty string "paths"');
+        throw new AnyError("invalid_argument", 'act "upload" requires non-empty string "paths"');
       }
       paths.push(item);
     }
     const hasRef = req.ref !== undefined && req.ref.trim() !== "";
     const hasSelector = req.selector !== undefined && req.selector.trim() !== "";
     if (!hasRef && !hasSelector) {
-      throw new OmniError("invalid_argument", 'act "upload" requires either --ref or --selector', {
+      throw new AnyError("invalid_argument", 'act "upload" requires either --ref or --selector', {
         hint: "Point at a file input with --ref @eN from snapshot or a CSS --selector."
       });
     }
@@ -958,7 +958,7 @@ export class MockDriver implements OmniDriver {
         return { kind: req.kind, ref, sideEffectDelivered: "yes", message: "Continued." };
       case "signin":
         if (page.emailValue.trim() === "") {
-          throw new OmniError("needs_login", 'Sign in requires an email address; the "Email" field is empty.', {
+          throw new AnyError("needs_login", 'Sign in requires an email address; the "Email" field is empty.', {
             retryable: false,
             sideEffectDelivered: "no",
             hint: 'Type an email into the "Email" textbox first, then click Sign in.'
@@ -1011,17 +1011,17 @@ export class MockDriver implements OmniDriver {
 
   private typeInto(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, kind: "type" | "fill"): ActResult {
     if (req.text === undefined) {
-      throw new OmniError("invalid_argument", `${kind} requires "text"`, {
+      throw new AnyError("invalid_argument", `${kind} requires "text"`, {
         hint: `Example: act <target> ${kind} --ref @e1 --text "hello"`
       });
     }
     if (kind === "type" && req.text.length === 0) {
-      throw new OmniError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
+      throw new AnyError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
     }
     const resolved = this.resolveChecked(world, target, page, req);
     const { ref, key, node } = resolved;
     if (!isTextEntryRole(node.role)) {
-      throw new OmniError(
+      throw new AnyError(
         "invalid_argument",
         `Cannot ${kind} into ${node.role} ${JSON.stringify(node.name ?? key)} (${ref}); expected a textbox.`,
         { hint: "Pass the ref of a textbox/searchbox element." }
@@ -1037,7 +1037,7 @@ export class MockDriver implements OmniDriver {
       if (updated) page.focusedKey = key;
     }
     if (!updated) {
-      throw new OmniError("invalid_argument", `Element ${ref} is not a writable text field.`);
+      throw new AnyError("invalid_argument", `Element ${ref} is not a writable text field.`);
     }
     return {
       kind,
@@ -1050,7 +1050,7 @@ export class MockDriver implements OmniDriver {
   private pressKey(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
     const keyName = (req.key ?? req.text ?? "").trim();
     if (keyName === "") {
-      throw new OmniError("invalid_argument", 'press requires "key" (e.g. Enter, Tab, Escape)', {
+      throw new AnyError("invalid_argument", 'press requires "key" (e.g. Enter, Tab, Escape)', {
         hint: "Example: act <target> press --key Enter"
       });
     }
@@ -1080,14 +1080,14 @@ export class MockDriver implements OmniDriver {
       const canonical = formatTarget(target);
       const focusedKey = page.focusedKey;
       if (focusedKey === undefined) {
-        throw new OmniError("invalid_argument", 'press without "ref" requires a focused element first', {
+        throw new AnyError("invalid_argument", 'press without "ref" requires a focused element first', {
           hint: "Click/type into a field first or pass --ref @eN."
         });
       }
       const state = world.lastSnapshots[canonical];
       const entry = state?.entries.find((item) => item.key === focusedKey);
       if (!state || !entry || entry.ref === undefined) {
-        throw new OmniError("stale_ref", `Focused element "${focusedKey}" is not in the latest snapshot.`, {
+        throw new AnyError("stale_ref", `Focused element "${focusedKey}" is not in the latest snapshot.`, {
           retryable: true,
           hint: "Take a fresh snapshot and pass --ref @eN explicitly."
         });
@@ -1101,14 +1101,14 @@ export class MockDriver implements OmniDriver {
       if (keyName === "Enter") addition = "\n";
       else if (keyName.length === 1) addition = keyName;
       else {
-        throw new OmniError("invalid_argument", `Unsupported key "${keyName}" for ${node.role}.`, {
+        throw new AnyError("invalid_argument", `Unsupported key "${keyName}" for ${node.role}.`, {
           hint: "Use single printable characters, Enter, Tab or Escape."
         });
       }
       const updated = page.kind === "browser"
         ? updateBrowserText(page, key, (current) => current + addition)
         : updateDesktopText(page, key, (current) => current + addition);
-      if (!updated) throw new OmniError("invalid_argument", `Element ${ref} is not a writable text field.`);
+      if (!updated) throw new AnyError("invalid_argument", `Element ${ref} is not a writable text field.`);
       page.focusedKey = key;
       return { kind: req.kind, ref, sideEffectDelivered: "yes", message: `Pressed ${keyName} in ${node.role} ${JSON.stringify(node.name ?? key)}.` };
     }
@@ -1122,23 +1122,23 @@ export class MockDriver implements OmniDriver {
   private scroll(req: ActRequest): ActResult {
     const direction = req.direction ?? "down";
     if (!["up", "down", "left", "right"].includes(direction)) {
-      throw new OmniError("invalid_argument", `Invalid scroll direction "${String(direction)}"`, {
+      throw new AnyError("invalid_argument", `Invalid scroll direction "${String(direction)}"`, {
         hint: "Use one of: up, down, left, right"
       });
     }
     const amount = req.amount ?? 300;
     if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
-      throw new OmniError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
+      throw new AnyError("invalid_argument", `Scroll amount must be a positive number, got ${String(amount)}`);
     }
     return { kind: req.kind, sideEffectDelivered: "no", message: `Scrolled ${direction} by ${amount}px.` };
   }
 
   private navigate(page: MockPageState, req: ActRequest): ActResult {
     if (page.kind !== "browser") {
-      throw new OmniError("invalid_argument", "navigate is only supported for browser targets");
+      throw new AnyError("invalid_argument", "navigate is only supported for browser targets");
     }
     if (typeof req.url !== "string" || req.url.trim() === "") {
-      throw new OmniError("invalid_argument", 'navigate requires "url"', {
+      throw new AnyError("invalid_argument", 'navigate requires "url"', {
         hint: "Example: act browser:chrome:1 navigate --url https://example.com"
       });
     }
@@ -1177,20 +1177,20 @@ export class MockDriver implements OmniDriver {
     const hasGone = req.gone !== undefined;
     const hasEnabled = req.enabled !== undefined;
     if (!hasText && !hasGone && !hasEnabled) {
-      throw new OmniError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
+      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
         hint: 'Example: wait browser:chrome:1 --text "Order placed" --timeout 3000'
       });
     }
-    if (hasText && req.text === "") throw new OmniError("invalid_argument", 'wait "text" must be non-empty');
-    if (hasGone && req.gone === "") throw new OmniError("invalid_argument", 'wait "gone" must be non-empty');
-    if (hasEnabled && req.enabled === "") throw new OmniError("invalid_argument", 'wait "enabled" must be non-empty');
+    if (hasText && req.text === "") throw new AnyError("invalid_argument", 'wait "text" must be non-empty');
+    if (hasGone && req.gone === "") throw new AnyError("invalid_argument", 'wait "gone" must be non-empty');
+    if (hasEnabled && req.enabled === "") throw new AnyError("invalid_argument", 'wait "enabled" must be non-empty');
     const timeoutMs = req.timeoutMs ?? 5000;
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
-      throw new OmniError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
+      throw new AnyError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
     }
     const pollIntervalMs = req.pollIntervalMs ?? 20;
     if (typeof pollIntervalMs !== "number" || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
-      throw new OmniError("invalid_argument", `pollIntervalMs must be a number > 0, got ${String(pollIntervalMs)}`);
+      throw new AnyError("invalid_argument", `pollIntervalMs must be a number > 0, got ${String(pollIntervalMs)}`);
     }
 
     const canonical = formatTarget(target);
@@ -1204,14 +1204,14 @@ export class MockDriver implements OmniDriver {
       const normalized = this.normalizeRef(req.enabled as string);
       const initialState = this.readWorld().lastSnapshots[canonical];
       if (!initialState) {
-        throw new OmniError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
+        throw new AnyError("stale_ref", `No snapshot has been taken for ${canonical}; cannot resolve ${normalized}.`, {
           retryable: true,
           hint: "Run snapshot first."
         });
       }
       const entry = initialState.entries.find((item) => item.ref === normalized);
       if (!entry || entry.key === undefined) {
-        throw new OmniError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
+        throw new AnyError("stale_ref", `Ref ${normalized} is not present in the latest snapshot for ${canonical}.`, {
           retryable: true,
           hint: "Take a fresh snapshot and retry."
         });
@@ -1277,7 +1277,7 @@ export class MockDriver implements OmniDriver {
         return { satisfied: true, elapsedMs: Math.max(0, now - started), conditions, matched };
       }
       if (now >= deadline) {
-        throw new OmniError(
+        throw new AnyError(
           "wait_timeout",
           `Timed out after ${timeoutMs}ms waiting for ${conditions.join(" and ")}.`,
           {
@@ -1295,7 +1295,7 @@ export class MockDriver implements OmniDriver {
   async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     const format: ScreenshotFormat = req.format ?? "png";
     if (format !== "png" && format !== "jpeg" && format !== "webp") {
-      throw new OmniError("invalid_argument", `Unsupported screenshot format "${String(format)}"`, {
+      throw new AnyError("invalid_argument", `Unsupported screenshot format "${String(format)}"`, {
         hint: "Use one of: png, jpeg, webp"
       });
     }
@@ -1312,8 +1312,8 @@ export class MockDriver implements OmniDriver {
 }
 
 /** Create a router wired with offline MockDriver instances for Browser + Desktop. */
-export function createMockRouter(options: CreateMockRouterOptions = {}): OmniRouter {
-  const router = new OmniRouter({
+export function createMockRouter(options: CreateMockRouterOptions = {}): AnyRouter {
+  const router = new AnyRouter({
     leaseManager: options.leaseManager,
     now: options.now,
     snapshotCacheStore: options.snapshotCacheStore,

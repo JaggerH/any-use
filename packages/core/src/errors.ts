@@ -1,5 +1,5 @@
-/** Standard machine-readable error codes emitted by every omni-use surface. */
-export const OMNI_ERROR_CODES = [
+/** Standard machine-readable error codes emitted by every any-use surface. */
+export const ANY_ERROR_CODES = [
   "invalid_argument",
   "not_found",
   "stale_ref",
@@ -19,32 +19,43 @@ export const OMNI_ERROR_CODES = [
   "internal_error"
 ] as const;
 
-export type OmniErrorCode = (typeof OMNI_ERROR_CODES)[number];
+/** @deprecated Use `ANY_ERROR_CODES`. */
+export const OMNI_ERROR_CODES = ANY_ERROR_CODES;
+
+export type AnyErrorCode = (typeof ANY_ERROR_CODES)[number];
+/** @deprecated Use `AnyErrorCode`. */
+export type OmniErrorCode = AnyErrorCode;
 
 /** Whether a side effect of a failed call may already have been applied. */
 export type SideEffectDelivered = "no" | "maybe" | "yes";
 
-export interface OmniErrorPayload {
-  code: OmniErrorCode;
+export interface AnyErrorPayload {
+  code: AnyErrorCode;
   message: string;
   retryable: boolean;
   sideEffectDelivered: SideEffectDelivered;
   hint?: string;
 }
 
-export interface OmniErrorOptions {
+/** @deprecated Use `AnyErrorPayload`. */
+export type OmniErrorPayload = AnyErrorPayload;
+
+export interface AnyErrorOptions {
   retryable?: boolean;
   sideEffectDelivered?: SideEffectDelivered;
   hint?: string;
   cause?: unknown;
 }
 
+/** @deprecated Use `AnyErrorOptions`. */
+export type OmniErrorOptions = AnyErrorOptions;
+
 interface ErrorDefaults {
   retryable: boolean;
   sideEffectDelivered: SideEffectDelivered;
 }
 
-const ERROR_DEFAULTS: Record<OmniErrorCode, ErrorDefaults> = {
+const ERROR_DEFAULTS: Record<AnyErrorCode, ErrorDefaults> = {
   invalid_argument: { retryable: false, sideEffectDelivered: "no" },
   not_found: { retryable: false, sideEffectDelivered: "no" },
   stale_ref: { retryable: true, sideEffectDelivered: "no" },
@@ -65,24 +76,24 @@ const ERROR_DEFAULTS: Record<OmniErrorCode, ErrorDefaults> = {
 };
 
 /** Structured error carrying a stable code, retryability and side-effect delivery. */
-export class OmniError extends Error {
-  readonly code: OmniErrorCode;
+export class AnyError extends Error {
+  readonly code: AnyErrorCode;
   readonly retryable: boolean;
   readonly sideEffectDelivered: SideEffectDelivered;
   readonly hint?: string;
 
-  constructor(code: OmniErrorCode, message: string, options: OmniErrorOptions = {}) {
+  constructor(code: AnyErrorCode, message: string, options: AnyErrorOptions = {}) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
     const defaults = ERROR_DEFAULTS[code] ?? ERROR_DEFAULTS.internal_error;
-    this.name = "OmniError";
+    this.name = "AnyError";
     this.code = code;
     this.retryable = options.retryable ?? defaults.retryable;
     this.sideEffectDelivered = options.sideEffectDelivered ?? defaults.sideEffectDelivered;
     if (options.hint !== undefined) this.hint = options.hint;
   }
 
-  toPayload(): OmniErrorPayload {
-    const payload: OmniErrorPayload = {
+  toPayload(): AnyErrorPayload {
+    const payload: AnyErrorPayload = {
       code: this.code,
       message: this.message,
       retryable: this.retryable,
@@ -92,34 +103,47 @@ export class OmniError extends Error {
     return payload;
   }
 
-  static isOmniError(value: unknown): value is OmniError {
-    return value instanceof OmniError;
+  static isAnyError(value: unknown): value is AnyError {
+    return value instanceof AnyError;
+  }
+
+  /** @deprecated Use `AnyError.isAnyError`. */
+  static isOmniError(value: unknown): value is AnyError {
+    return value instanceof AnyError;
   }
 }
 
-export function isOmniError(value: unknown): value is OmniError {
-  return value instanceof OmniError;
+/** @deprecated Use `AnyError`. */
+export const OmniError = AnyError;
+/** @deprecated Use `AnyError`. */
+export type OmniError = AnyError;
+
+export function isAnyError(value: unknown): value is AnyError {
+  return value instanceof AnyError;
 }
 
-/** Normalize any thrown value into an OmniError (unknown failures become internal_error). */
-export function normalizeError(error: unknown): OmniError {
-  if (error instanceof OmniError) return error;
+/** @deprecated Use `isAnyError`. */
+export const isOmniError = isAnyError;
+
+/** Normalize any thrown value into an AnyError (unknown failures become internal_error). */
+export function normalizeError(error: unknown): AnyError {
+  if (error instanceof AnyError) return error;
   if (error instanceof Error) {
-    return new OmniError("internal_error", error.message || error.name, { cause: error });
+    return new AnyError("internal_error", error.message || error.name, { cause: error });
   }
   if (typeof error === "string" && error.length > 0) {
-    return new OmniError("internal_error", error);
+    return new AnyError("internal_error", error);
   }
-  return new OmniError("internal_error", "Unknown internal error");
+  return new AnyError("internal_error", "Unknown internal error");
 }
 
 export interface ErrorEnvelopeShape {
   ok: false;
   target?: string;
-  error: OmniErrorPayload;
+  error: AnyErrorPayload;
 }
 
-/** Convert any thrown value into the failure half of an OmniEnvelope. */
+/** Convert any thrown value into the failure half of an AnyEnvelope. */
 export function toErrorEnvelope(error: unknown, target?: string): ErrorEnvelopeShape {
   const normalized = normalizeError(error);
   const envelope: ErrorEnvelopeShape = { ok: false, error: normalized.toPayload() };

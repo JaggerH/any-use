@@ -1,7 +1,8 @@
 import {
   ACT_KINDS,
-  OmniError,
+  AnyError,
   buildSnapshot,
+  readEnvWithFallback,
   resolveBundledNodeBin,
   type A11yNode,
   type ActRequest,
@@ -11,7 +12,7 @@ import {
   type DriverTargetInfo,
   type HandlePinInput,
   type HandlePinTableStats,
-  type OmniDriver,
+  type AnyDriver,
   HandlePinTable,
   type ParsedTarget,
   type ScreenshotRequest,
@@ -21,7 +22,7 @@ import {
   type SnapshotState,
   type WaitRequest,
   type WaitResult
-} from "@omni-use/core";
+} from "@any-use/core";
 import { isAbsolute, resolve } from "node:path";
 import { AgentBrowserUpstream } from "./agent-browser.js";
 import { ChromeDevtoolsMcpUpstream } from "./chrome-devtools-mcp.js";
@@ -69,16 +70,25 @@ export interface BrowserDriverOptions {
 }
 
 export const BROWSER_INSTALL_HINT =
-  "Official upstream engines (Vercel `agent-browser` CLI and Google `chrome-devtools-mcp`) are bundled inside omni-use, so no separate global install is required. " +
+  "Official upstream engines (Vercel `agent-browser` CLI and Google `chrome-devtools-mcp`) are bundled inside any-use, so no separate global install is required. " +
   "Enable remote debugging in Chrome/Edge at chrome://inspect/#remote-debugging (or pass cdpUrl / --cdp <url>). " +
   "Optional PATH overrides/fallbacks: install `npm i -g agent-browser` or run `npx -y chrome-devtools-mcp@latest --autoConnect`.";
 
 const DEFAULT_MCP_ARGS = ["-y", "chrome-devtools-mcp@latest", "--autoConnect"];
-const AGENT_BROWSER_BIN_ENV = "OMNI_USE_AGENT_BROWSER_BIN";
-const CHROME_DEVTOOLS_MCP_BIN_ENV = "OMNI_USE_CHROME_DEVTOOLS_MCP_BIN";
+const AGENT_BROWSER_BIN_ENV = "ANY_USE_AGENT_BROWSER_BIN";
+const LEGACY_AGENT_BROWSER_BIN_ENV = "OMNI_USE_AGENT_BROWSER_BIN";
+const CHROME_DEVTOOLS_MCP_BIN_ENV = "ANY_USE_CHROME_DEVTOOLS_MCP_BIN";
+const LEGACY_CHROME_DEVTOOLS_MCP_BIN_ENV = "OMNI_USE_CHROME_DEVTOOLS_MCP_BIN";
+const BROWSER_ENGINE_ENV = "ANY_USE_BROWSER_ENGINE";
+const LEGACY_BROWSER_ENGINE_ENV = "OMNI_USE_BROWSER_ENGINE";
 
-function envOverride(env: NodeJS.ProcessEnv | undefined, name: string): string | undefined {
-  const raw = env?.[name];
+function envOverride(
+  env: NodeJS.ProcessEnv | undefined,
+  primary: string,
+  fallback: string,
+  fallbackToProcessEnv = false
+): string | undefined {
+  const raw = readEnvWithFallback(primary, fallback, env, fallbackToProcessEnv);
   return typeof raw === "string" && raw.trim() !== "" ? raw.trim() : undefined;
 }
 
@@ -106,7 +116,7 @@ export function resolveAgentBrowserBin(
   if (options.agentBrowserBin !== undefined) {
     return { bin: options.agentBrowserBin, prefixArgs: options.agentBrowserPrefixArgs ?? [], bundled: false };
   }
-  const envBin = envOverride(options.env ?? process.env, AGENT_BROWSER_BIN_ENV);
+  const envBin = envOverride(options.env, AGENT_BROWSER_BIN_ENV, LEGACY_AGENT_BROWSER_BIN_ENV, true);
   if (envBin !== undefined) {
     const spec = commandSpec(envBin, []);
     return { bin: spec.command, prefixArgs: spec.prefixArgs, bundled: false };
@@ -138,7 +148,7 @@ export function resolveChromeDevtoolsMcpBin(
       bundled: false
     };
   }
-  const envBin = envOverride(options.env ?? process.env, CHROME_DEVTOOLS_MCP_BIN_ENV);
+  const envBin = envOverride(options.env, CHROME_DEVTOOLS_MCP_BIN_ENV, LEGACY_CHROME_DEVTOOLS_MCP_BIN_ENV, true);
   if (envBin !== undefined) {
     const spec = commandSpec(envBin, ["--autoConnect"]);
     return { command: spec.command, args: spec.args, prefixArgs: spec.prefixArgs, bundled: false };
@@ -237,11 +247,11 @@ function handlePinsFor(result: SnapshotBuildResult, nodes: A11yNode[]): HandlePi
 }
 
 /**
- * Thin OmniDriver for the browser surface. It owns no CDP/AX engine: every
+ * Thin AnyDriver for the browser surface. It owns no CDP/AX engine: every
  * observation and action is delegated to an official upstream (`agent-browser`
- * CLI or Google `chrome-devtools-mcp`), then normalized into omni-use types.
+ * CLI or Google `chrome-devtools-mcp`), then normalized into any-use types.
  */
-export class BrowserDriver implements OmniDriver {
+export class BrowserDriver implements AnyDriver {
   readonly surface = "browser" as const;
   readonly name = "browser";
   private readonly browser: "chrome" | "edge";
@@ -268,7 +278,7 @@ export class BrowserDriver implements OmniDriver {
       browser: this.browser,
       ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}),
       autoConnect: options.autoConnect !== false,
-      session: options.session ?? "omni-use",
+      session: options.session ?? "any-use",
       timeoutMs
     });
     this.mcp = new ChromeDevtoolsMcpUpstream({
@@ -298,7 +308,7 @@ export class BrowserDriver implements OmniDriver {
 
   private selectUpstream(detection: BrowserUpstreamDetection): BrowserUpstreamKind {
     if (this.opts.upstream !== undefined) return this.opts.upstream;
-    const envEngine = envOverride(this.opts.env, "OMNI_USE_BROWSER_ENGINE");
+    const envEngine = envOverride(this.opts.env, BROWSER_ENGINE_ENV, LEGACY_BROWSER_ENGINE_ENV);
     if (envEngine === "agent-browser" || envEngine === "chrome-devtools-mcp") return envEngine;
     if (this.opts.mcpToolCaller !== undefined) return "chrome-devtools-mcp";
     // Hot-path default: prefer the persistent chrome-devtools-mcp stdio MCP
@@ -314,7 +324,7 @@ export class BrowserDriver implements OmniDriver {
     const kind = this.selectUpstream(detection);
     const installed = kind === "agent-browser" ? detection.agentBrowser : detection.chromeDevtoolsMcp;
     if (!installed) {
-      throw new OmniError("unsupported_capability", `Browser upstream "${kind}" is not available on this machine.`, {
+      throw new AnyError("unsupported_capability", `Browser upstream "${kind}" is not available on this machine.`, {
         hint: BROWSER_INSTALL_HINT
       });
     }
@@ -337,7 +347,7 @@ export class BrowserDriver implements OmniDriver {
       installed,
       upstream,
       notes: installed
-        ? `Thin official wrapper around ${label} (bundled inside omni-use); no self-built CDP/AX engine.`
+        ? `Thin official wrapper around ${label} (bundled inside any-use); no self-built CDP/AX engine.`
         : `No official browser upstream installed. ${BROWSER_INSTALL_HINT}`
     };
   }
@@ -387,7 +397,7 @@ export class BrowserDriver implements OmniDriver {
 
   private requireTarget(target: ParsedTarget): BrowserTarget {
     if (target.surface !== "browser") {
-      throw new OmniError("invalid_argument", `BrowserDriver only supports browser targets, got surface "${target.surface}".`);
+      throw new AnyError("invalid_argument", `BrowserDriver only supports browser targets, got surface "${target.surface}".`);
     }
     return target;
   }
@@ -484,7 +494,7 @@ export class BrowserDriver implements OmniDriver {
     }
     const found = this.snapshots.get(key)?.refMap.get(ref);
     if (found === undefined) {
-      throw new OmniError("stale_ref", `Ref ${ref} is not in the latest snapshot for ${key}.`, {
+      throw new AnyError("stale_ref", `Ref ${ref} is not in the latest snapshot for ${key}.`, {
         hint: "Take a fresh snapshot and use a current @eN ref."
       });
     }
@@ -533,7 +543,7 @@ export class BrowserDriver implements OmniDriver {
     req: ActRequest;
     recovery: NonNullable<ActResult["recovery"]>;
   } | null> {
-    if (!(error instanceof OmniError)) return null;
+    if (!(error instanceof AnyError)) return null;
     if (error.code !== "stale_ref" && error.code !== "not_found") return null;
     if (error.sideEffectDelivered !== "no") return null;
     if (!req.ref || !SAFE_STALE_REF_RECOVERY_KINDS.has(req.kind)) return null;

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { SnapshotView } from "@omni-use/core";
+import type { SnapshotView } from "@any-use/core";
 import { runCli, type CliIO } from "../src/index.js";
 
 const cleanups: Array<() => void> = [];
@@ -20,12 +20,15 @@ function context(): { io: CliIO; stdout: () => string; stderr: () => string; run
     cwd: dir,
     env: {
       ...process.env,
-      OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json"),
-      OMNI_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
-      OMNI_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
+      ANY_USE_SESSIONS_FILE: join(dir, "sessions.json"),
+      ANY_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
+      ANY_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
     },
     homeDir: dir
   };
+  delete io.env.ANY_USE_RELAYS;
+  delete io.env.ANY_USE_CDP_URL;
+  delete io.env.ANY_USE_BROWSER_ENGINE;
   delete io.env.OMNI_USE_RELAYS;
   delete io.env.OMNI_USE_CDP_URL;
   delete io.env.OMNI_USE_BROWSER_ENGINE;

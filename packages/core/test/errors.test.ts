@@ -1,16 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
-  OMNI_ERROR_CODES,
-  OmniError,
+  ANY_ERROR_CODES,
+  AnyError,
   errorEnvelope,
-  isOmniError,
+  isAnyError,
   normalizeError,
   toErrorEnvelope
-} from "@omni-use/core";
+} from "@any-use/core";
 
 describe("errors and envelopes", () => {
   it("exposes the 17 standard error codes", () => {
-    expect(OMNI_ERROR_CODES).toEqual([
+    expect(ANY_ERROR_CODES).toEqual([
       "invalid_argument",
       "not_found",
       "stale_ref",
@@ -32,11 +32,11 @@ describe("errors and envelopes", () => {
   });
 
   it("defines background_unavailable and window_not_focused metadata", () => {
-    const background = new OmniError("background_unavailable", "needs foreground");
+    const background = new AnyError("background_unavailable", "needs foreground");
     expect(background.retryable).toBe(true);
     expect(background.sideEffectDelivered).toBe("no");
 
-    const unfocused = new OmniError("window_not_focused", "target window is not focused");
+    const unfocused = new AnyError("window_not_focused", "target window is not focused");
     expect(unfocused.retryable).toBe(false);
     expect(unfocused.sideEffectDelivered).toBe("no");
     expect(unfocused.toPayload()).toEqual({
@@ -48,9 +48,9 @@ describe("errors and envelopes", () => {
   });
 
   it("constructs every code with defaults and serializes to a payload", () => {
-    for (const code of OMNI_ERROR_CODES) {
-      const error = new OmniError(code, `boom:${code}`);
-      expect(error.name).toBe("OmniError");
+    for (const code of ANY_ERROR_CODES) {
+      const error = new AnyError(code, `boom:${code}`);
+      expect(error.name).toBe("AnyError");
       expect(error.code).toBe(code);
       expect(typeof error.retryable).toBe("boolean");
       expect(["no", "maybe", "yes"]).toContain(error.sideEffectDelivered);
@@ -64,12 +64,12 @@ describe("errors and envelopes", () => {
   });
 
   it("applies sensible defaults per code and honors overrides", () => {
-    expect(new OmniError("invalid_argument", "x").retryable).toBe(false);
-    expect(new OmniError("wait_timeout", "x").retryable).toBe(true);
-    expect(new OmniError("covered", "x").sideEffectDelivered).toBe("no");
-    expect(new OmniError("internal_error", "x").sideEffectDelivered).toBe("maybe");
+    expect(new AnyError("invalid_argument", "x").retryable).toBe(false);
+    expect(new AnyError("wait_timeout", "x").retryable).toBe(true);
+    expect(new AnyError("covered", "x").sideEffectDelivered).toBe("no");
+    expect(new AnyError("internal_error", "x").sideEffectDelivered).toBe("maybe");
 
-    const custom = new OmniError("covered", "overlay", {
+    const custom = new AnyError("covered", "overlay", {
       retryable: true,
       sideEffectDelivered: "yes",
       hint: "dismiss overlay"
@@ -84,9 +84,9 @@ describe("errors and envelopes", () => {
   });
 
   it("normalizes unknown errors and builds error envelopes", () => {
-    const omni = new OmniError("needs_login", "sign in first");
-    expect(isOmniError(omni)).toBe(true);
-    expect(isOmniError(new Error("x"))).toBe(false);
+    const omni = new AnyError("needs_login", "sign in first");
+    expect(isAnyError(omni)).toBe(true);
+    expect(isAnyError(new Error("x"))).toBe(false);
     expect(normalizeError(omni)).toBe(omni);
 
     const fromError = normalizeError(new Error("kaboom"));

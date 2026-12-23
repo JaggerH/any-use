@@ -1,7 +1,7 @@
 {
-  "name": "@omni-use/core",
+  "name": "@any-use/core",
   "version": "0.1.0",
-  "description": "Core protocol kernel for omni-use: targets, envelopes, tree snapshots, drivers and session leases.",
+  "description": "Core protocol kernel for any-use: targets, envelopes, tree snapshots, drivers and session leases.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",

@@ -3,13 +3,13 @@ import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  OmniError,
-  OmniRouter,
+  AnyError,
+  AnyRouter,
   createMockRouter,
   type DriverCapabilities,
-  type OmniDriver,
-  type OmniEnvelope,
-  type OmniSuccessEnvelope
+  type AnyDriver,
+  type AnyEnvelope,
+  type AnySuccessEnvelope
 } from "../src/index.js";
 
 const cleanups: Array<() => void> = [];
@@ -17,7 +17,7 @@ afterEach(() => {
   while (cleanups.length > 0) cleanups.pop()?.();
 });
 
-function unwrap<T>(envelope: OmniEnvelope<T>): OmniSuccessEnvelope<T> {
+function unwrap<T>(envelope: AnyEnvelope<T>): AnySuccessEnvelope<T> {
   if (!envelope.ok) throw new Error(`expected ok envelope, got ${envelope.error.code}: ${envelope.error.message}`);
   return envelope;
 }
@@ -30,13 +30,13 @@ const CAPS: DriverCapabilities = {
   targets: true
 };
 
-function fakeDriver(surface: "browser" | "ios", impl: Partial<OmniDriver> = {}): OmniDriver {
+function fakeDriver(surface: "browser" | "ios", impl: Partial<AnyDriver> = {}): AnyDriver {
   return {
     surface,
     capabilities: () => CAPS,
     targets: () => [{ target: surface === "browser" ? "browser:chrome" : "ios:sim/udid", surface }],
     snapshot: async () => {
-      throw new OmniError("unsupported_capability", "unused");
+      throw new AnyError("unsupported_capability", "unused");
     },
     act: async () => ({ kind: "click", sideEffectDelivered: "no" }),
     wait: async () => ({ satisfied: true, elapsedMs: 0, conditions: [] }),
@@ -47,12 +47,12 @@ function fakeDriver(surface: "browser" | "ios", impl: Partial<OmniDriver> = {}):
 
 describe("router.targets partial-surface tolerance", () => {
   it("returns ready surfaces plus data.unavailable when another surface fails", async () => {
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(fakeDriver("browser"));
     router.registerDriver(
       fakeDriver("ios", {
         capabilities: () => {
-          throw new OmniError("unsupported_capability", "iOS device bridge unavailable", {
+          throw new AnyError("unsupported_capability", "iOS device bridge unavailable", {
             hint: "Connect a booted simulator or paired device."
           });
         }
@@ -80,7 +80,7 @@ describe("router.targets partial-surface tolerance", () => {
   });
 
   it("omits unavailable when all registered surfaces are healthy", async () => {
-    const router = new OmniRouter();
+    const router = new AnyRouter();
     router.registerDriver(fakeDriver("browser"));
     const envelope = unwrap(await router.targets({}));
     expect(envelope.data?.unavailable).toBeUndefined();
@@ -106,7 +106,7 @@ describe("router act security policy", () => {
         code: "permission_denied",
         message: "In-page JS evaluation (eval) is disabled by default.",
         sideEffectDelivered: "no",
-        hint: "Start relay/mcp with --allow-eval or set OMNI_USE_ALLOW_EVAL=1."
+        hint: "Start relay/mcp with --allow-eval or set ANY_USE_ALLOW_EVAL=1."
       });
     }
     const upload = await router.act("browser:chrome:1", {
@@ -185,13 +185,13 @@ describe("router act security policy", () => {
         code: "permission_denied",
         message: "File upload requires an explicit allowed directory.",
         sideEffectDelivered: "no",
-        hint: "Pass --upload-dir <dir> or set OMNI_USE_UPLOAD_DIRS."
+        hint: "Pass --upload-dir <dir> or set ANY_USE_UPLOAD_DIRS."
       });
     }
   });
 
   it("still validates per-path errors when uploadDirs is allowed", async () => {
-    const router = new OmniRouter({ security: { allowEval: false, uploadDirs: [] } });
+    const router = new AnyRouter({ security: { allowEval: false, uploadDirs: [] } });
     router.registerDriver(fakeDriver("browser"));
     const denied = await router.act("browser:chrome", { kind: "eval", expression: "1+1" });
     expect(denied.ok).toBe(false);

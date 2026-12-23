@@ -1,7 +1,7 @@
 {
-  "name": "@omni-use/relay",
+  "name": "@any-use/relay",
   "version": "0.1.0",
-  "description": "Thin cross-machine HTTP relay for omni-use: forwards remote:<host>/<innerTarget> verbs as OmniEnvelopes.",
+  "description": "Thin cross-machine HTTP relay for any-use: forwards remote:<host>/<innerTarget> verbs as AnyEnvelopes.",
   "license": "LicenseRef-MITNC-1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,7 +19,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@omni-use/core": "workspace:*"
+    "@any-use/core": "workspace:*"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

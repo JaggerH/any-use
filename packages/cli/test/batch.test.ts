@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { OmniRouter, createMockRouter, type BatchResult, type OmniEnvelope } from "@omni-use/core";
-import { startRelayServer } from "@omni-use/relay";
+import { AnyRouter, createMockRouter, type BatchResult, type AnyEnvelope } from "@any-use/core";
+import { startRelayServer } from "@any-use/relay";
 import { runCli, type CliIO } from "../src/index.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -32,12 +32,18 @@ function createContext(): Ctx {
     cwd: dir,
     env: {
       ...process.env,
-      OMNI_USE_SESSIONS_FILE: join(dir, "sessions.json"),
-      OMNI_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
-      OMNI_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
+      ANY_USE_SESSIONS_FILE: join(dir, "sessions.json"),
+      ANY_USE_MOCK_STATE_FILE: join(dir, "mock-state.json"),
+      ANY_USE_SNAPSHOT_CACHE_FILE: join(dir, "snapshot-cache.json")
     },
     homeDir
   };
+  delete io.env.ANY_USE_RELAY_TOKEN;
+  delete io.env.ANY_USE_RELAYS;
+  delete io.env.ANY_USE_CDP_URL;
+  delete io.env.ANY_USE_BROWSER_ENGINE;
+  delete io.env.ANY_USE_ALLOW_EVAL;
+  delete io.env.ANY_USE_UPLOAD_DIRS;
   delete io.env.OMNI_USE_RELAY_TOKEN;
   delete io.env.OMNI_USE_RELAYS;
   delete io.env.OMNI_USE_CDP_URL;
@@ -58,11 +64,11 @@ function createContext(): Ctx {
   };
 }
 
-function parse<T = Record<string, unknown>>(text: string): OmniEnvelope<T> {
-  return JSON.parse(text) as OmniEnvelope<T>;
+function parse<T = Record<string, unknown>>(text: string): AnyEnvelope<T> {
+  return JSON.parse(text) as AnyEnvelope<T>;
 }
 
-describe("omni-use batch CLI", () => {
+describe("any-use batch CLI", () => {
   it("runs ordered act/wait/snapshot steps with --mock and returns BatchResult JSON", async () => {
     const ctx = createContext();
     const steps = [
@@ -233,7 +239,7 @@ describe("omni-use batch CLI", () => {
     });
 
     const ctx = createContext();
-    const relayDir = join(ctx.homeDir, ".config", "omni-use");
+    const relayDir = join(ctx.homeDir, ".config", "any-use");
     mkdirSync(relayDir, { recursive: true });
     writeFileSync(
       join(relayDir, "relays.json"),

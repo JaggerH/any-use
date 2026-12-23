@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { OmniRouter, parseTarget } from "@omni-use/core";
+import { AnyRouter, parseTarget } from "@any-use/core";
 import {
   BrowserDriver,
   type ExecCommandFn,
@@ -160,12 +160,12 @@ describe("BrowserDriver default hot channel selection", () => {
     await driver.close();
   });
 
-  it("honors OMNI_USE_BROWSER_ENGINE=agent-browser even when MCP is available", async () => {
+  it("honors ANY_USE_BROWSER_ENGINE=agent-browser even when MCP is available", async () => {
     const calls: string[][] = [];
     let mcpFactoryCalls = 0;
     const driver = new BrowserDriver({
       exec: agentBrowserExec(calls),
-      env: { OMNI_USE_BROWSER_ENGINE: "agent-browser" },
+      env: { ANY_USE_BROWSER_ENGINE: "agent-browser" },
       detect: () => ({ agentBrowser: true, chromeDevtoolsMcp: true }),
       mcpCallerFactory: async () => {
         mcpFactoryCalls += 1;
@@ -184,7 +184,7 @@ describe("BrowserDriver default hot channel selection", () => {
   it("fails clearly when chrome-devtools-mcp is explicitly selected but unavailable", async () => {
     const driver = new BrowserDriver({
       exec: agentBrowserExec([]),
-      env: { OMNI_USE_BROWSER_ENGINE: "chrome-devtools-mcp" },
+      env: { ANY_USE_BROWSER_ENGINE: "chrome-devtools-mcp" },
       detect: () => ({ agentBrowser: true, chromeDevtoolsMcp: false })
     });
     await expect(driver.targets()).rejects.toMatchObject({
@@ -257,7 +257,7 @@ describe("chrome-devtools-mcp primitive parity and security gates", () => {
     const driver = new BrowserDriver({ mcpToolCaller: mcp.caller, browser: "chrome" });
     const target = "browser:chrome:1";
 
-    const deniedRouter = new OmniRouter({ security: { allowEval: false, uploadDirs: [] } });
+    const deniedRouter = new AnyRouter({ security: { allowEval: false, uploadDirs: [] } });
     deniedRouter.registerDriver(driver);
     try {
       const deniedEval = await deniedRouter.act(target, { kind: "eval", expression: "document.title" });
@@ -284,7 +284,7 @@ describe("chrome-devtools-mcp primitive parity and security gates", () => {
     writeFileSync(file, "ok");
 
     const allowedDriver = new BrowserDriver({ mcpToolCaller: mcp.caller, browser: "chrome" });
-    const allowedRouter = new OmniRouter({ security: { allowEval: true, uploadDirs: [allowedDir] } });
+    const allowedRouter = new AnyRouter({ security: { allowEval: true, uploadDirs: [allowedDir] } });
     allowedRouter.registerDriver(allowedDriver);
     try {
       await allowedRouter.snapshot(target, {});

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createMockRouter, type BatchResult, type OmniEnvelope } from "@omni-use/core";
+import { createMockRouter, type BatchResult, type AnyEnvelope } from "@any-use/core";
 import {
   RemoteDriverProxy,
   RemoteRelayClient,
@@ -11,7 +11,7 @@ import {
 } from "../src/index.js";
 
 const TOKEN = "relay-batch-token";
-const EMPTY_ENV: NodeJS.ProcessEnv = { OMNI_USE_RELAY_TOKEN: "" };
+const EMPTY_ENV: NodeJS.ProcessEnv = { ANY_USE_RELAY_TOKEN: "" };
 const closers: Array<() => Promise<void> | void> = [];
 
 afterEach(async () => {
@@ -107,7 +107,7 @@ describe("relay POST /v1/batch", () => {
       })
     });
     expect(unauthorized.status).toBe(401);
-    const denied = (await unauthorized.json()) as OmniEnvelope<unknown>;
+    const denied = (await unauthorized.json()) as AnyEnvelope<unknown>;
     expect(denied.ok).toBe(false);
     if (!denied.ok) expect(denied.error.code).toBe("permission_denied");
 

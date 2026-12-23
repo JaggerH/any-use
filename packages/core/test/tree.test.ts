@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { OmniError, buildSnapshot, type A11yNode } from "@omni-use/core";
+import { AnyError, buildSnapshot, type A11yNode } from "@any-use/core";
 
 function sampleTree(): A11yNode[] {
   return [
@@ -150,8 +150,8 @@ describe("buildSnapshot", () => {
         buildSnapshot(sampleTree(), opts);
         expect.unreachable("expected invalid_argument");
       } catch (error) {
-        expect(error).toBeInstanceOf(OmniError);
-        expect((error as OmniError).code).toBe("invalid_argument");
+        expect(error).toBeInstanceOf(AnyError);
+        expect((error as AnyError).code).toBe("invalid_argument");
       }
     }
   });

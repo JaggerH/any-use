@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { OmniError, canonicalizeTarget, formatTarget, parseTarget } from "@omni-use/core";
+import { AnyError, canonicalizeTarget, formatTarget, parseTarget } from "@any-use/core";
 
 describe("target URIs", () => {
   it("parses and formats every supported target form", () => {
@@ -72,8 +72,8 @@ describe("target URIs", () => {
       parseTarget(raw);
       expect.unreachable(`expected ${raw} to be rejected`);
     } catch (error) {
-      expect(error).toBeInstanceOf(OmniError);
-      const omni = error as OmniError;
+      expect(error).toBeInstanceOf(AnyError);
+      const omni = error as AnyError;
       expect(omni.code).toBe("invalid_argument");
       expect(omni.retryable).toBe(false);
       expect(omni.hint).toContain("browser:chrome");

@@ -1,4 +1,4 @@
-import type { OmniErrorPayload } from "./errors.js";
+import type { AnyErrorPayload } from "./errors.js";
 import type { A11yRect } from "./tree.js";
 
 /** Lightweight description of a snapshot ref exposed to clients. */
@@ -24,36 +24,43 @@ export interface SnapshotView {
   truncated: boolean;
 }
 
-export interface OmniSuccessEnvelope<T = unknown> {
+export interface AnySuccessEnvelope<T = unknown> {
   ok: true;
   target?: string;
   data?: T;
   snapshot?: SnapshotView;
 }
 
-export interface OmniFailureEnvelope {
+export interface AnyFailureEnvelope {
   ok: false;
   target?: string;
-  error: OmniErrorPayload;
+  error: AnyErrorPayload;
 }
 
 /** Unified machine-readable response envelope used by CLI --json and all MCP tools. */
-export type OmniEnvelope<T = unknown> = OmniSuccessEnvelope<T> | OmniFailureEnvelope;
+export type AnyEnvelope<T = unknown> = AnySuccessEnvelope<T> | AnyFailureEnvelope;
 
-export function okEnvelope<T>(data?: T, extra: { target?: string; snapshot?: SnapshotView } = {}): OmniSuccessEnvelope<T> {
-  const envelope: OmniSuccessEnvelope<T> = { ok: true };
+/** @deprecated Use `AnySuccessEnvelope`. */
+export type OmniSuccessEnvelope<T = unknown> = AnySuccessEnvelope<T>;
+/** @deprecated Use `AnyFailureEnvelope`. */
+export type OmniFailureEnvelope = AnyFailureEnvelope;
+/** @deprecated Use `AnyEnvelope`. */
+export type OmniEnvelope<T = unknown> = AnyEnvelope<T>;
+
+export function okEnvelope<T>(data?: T, extra: { target?: string; snapshot?: SnapshotView } = {}): AnySuccessEnvelope<T> {
+  const envelope: AnySuccessEnvelope<T> = { ok: true };
   if (extra.target !== undefined) envelope.target = extra.target;
   if (data !== undefined) envelope.data = data;
   if (extra.snapshot !== undefined) envelope.snapshot = extra.snapshot;
   return envelope;
 }
 
-export function errorEnvelope(error: OmniErrorPayload, target?: string): OmniFailureEnvelope {
-  const envelope: OmniFailureEnvelope = { ok: false, error };
+export function errorEnvelope(error: AnyErrorPayload, target?: string): AnyFailureEnvelope {
+  const envelope: AnyFailureEnvelope = { ok: false, error };
   if (target !== undefined) envelope.target = target;
   return envelope;
 }
 
-export function isSuccessEnvelope<T>(envelope: OmniEnvelope<T>): envelope is OmniSuccessEnvelope<T> {
+export function isSuccessEnvelope<T>(envelope: AnyEnvelope<T>): envelope is AnySuccessEnvelope<T> {
   return envelope.ok === true;
 }
