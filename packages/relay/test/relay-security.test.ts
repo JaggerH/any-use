@@ -120,5 +120,23 @@ describe("relay default-safe eval/upload security", () => {
         expect(denied.error.sideEffectDelivered).toBe("no");
       }
     }
+
+    const batchDenied = await client.batch("localhost", target, {
+      steps: [
+        {
+          op: "act",
+          request: {
+            kind: "upload",
+            selector: "#file-input",
+            paths: [outsideFile]
+          }
+        }
+      ]
+    });
+    expect(batchDenied.ok).toBe(false);
+    if (!batchDenied.ok) {
+      expect(batchDenied.error.code).toBe("permission_denied");
+      expect(batchDenied.error.sideEffectDelivered).toBe("no");
+    }
   });
 });

@@ -334,7 +334,8 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
   });
   registerDefaultDrivers(router, io, {
     ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}),
-    ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {})
+    ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {}),
+    ...(options.security?.uploadDirs !== undefined ? { uploadDirs: options.security.uploadDirs } : {})
   });
   io.onRouter?.(router);
   return router;

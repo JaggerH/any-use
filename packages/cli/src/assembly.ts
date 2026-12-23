@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import {
   AnyError,
   readEnvWithFallback,
@@ -68,6 +68,7 @@ export interface AssemblyOptions {
   browserEngine?: string;
   relayFlags?: string[];
   relays?: RelayConfig;
+  uploadDirs?: readonly string[];
 }
 
 export interface RelayEndpointConfig {
@@ -281,9 +282,20 @@ export function resolveBrowserDriverOptions(
   const cdpUrl =
     options.cdpUrl?.trim() ||
     readEnvWithFallback("ANY_USE_CDP_URL", "OMNI_USE_CDP_URL", io.env)?.trim();
+  const envUploadDirsRaw = readEnvWithFallback("ANY_USE_UPLOAD_DIRS", "OMNI_USE_UPLOAD_DIRS", io.env);
+  const rawUploadDirs =
+    options.uploadDirs !== undefined
+      ? options.uploadDirs
+      : envUploadDirsRaw !== undefined
+        ? envUploadDirsRaw.split(delimiter)
+        : [];
+  const uploadDirs = rawUploadDirs
+    .map((dir) => dir.trim())
+    .filter((dir) => dir.length > 0);
   return {
     ...(engine === "agent-browser" || engine === "chrome-devtools-mcp" ? { upstream: engine } : {}),
-    ...(cdpUrl !== undefined && cdpUrl !== "" ? { cdpUrl } : {})
+    ...(cdpUrl !== undefined && cdpUrl !== "" ? { cdpUrl } : {}),
+    ...(options.uploadDirs !== undefined || uploadDirs.length > 0 ? { uploadDirs } : {})
   };
 }
 

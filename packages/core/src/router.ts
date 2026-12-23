@@ -607,7 +607,7 @@ export class AnyRouter {
         req.foreground === undefined && lease?.foreground === true
           ? { ...req, foreground: true }
           : req;
-      assertActSecurity(this.security, effectiveReq);
+      assertActSecurity(this.security, effectiveReq, { remoteTarget: parsed.remote !== undefined });
       dispatched = true;
       const result = await driver.act(parsed, effectiveReq);
       this.applyActToSnapshotCache(canonical, effectiveReq.kind, result);
@@ -699,8 +699,11 @@ export class AnyRouter {
       const canonical = formatTarget(parsed);
       this.validateBatchRequest(req);
       this.sessions.checkAccess(canonical, req.sessionId);
+      const remoteTarget = parsed.remote !== undefined;
       for (const step of req.steps) {
-        if (step.op === "act") assertActSecurity(this.security, step.request as ActRequest);
+        if (step.op === "act") {
+          assertActSecurity(this.security, step.request as ActRequest, { remoteTarget });
+        }
       }
       if (
         parsed.remote !== undefined &&

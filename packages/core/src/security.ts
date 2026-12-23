@@ -65,16 +65,31 @@ function isContainedPath(allowedDir: string, candidatePath: string): boolean {
   return true;
 }
 
+/** Optional context passed to `assertActSecurity`. */
+export interface AssertActSecurityOptions {
+  /**
+   * When `true`, the target is a `remote:<host>/...` target that will be
+   * forwarded to a remote relay host. Local `allowEval` policy is still
+   * enforced fail-closed, while `uploadDirs` path validation is delegated to
+   * the remote relay host (which enforces its own fail-closed whitelist
+   * against the remote host's filesystem).
+   */
+  remoteTarget?: boolean;
+}
+
 /**
  * Enforce an optional act security policy before invoking any driver.
  *
- * - `security.allowEval === false` rejects `eval`.
- * - `security.uploadDirs !== undefined` requires every upload path to live
+ * - `security.allowEval === false` rejects `eval` (for both local and remote targets).
+ * - `security.uploadDirs !== undefined` requires every local upload path to live
  *   inside one of the allowed directories after resolving symlinks and `..`.
+ *   For `remote:<host>/...` targets (`remoteTarget: true`), upload path validation
+ *   is delegated to the remote relay host.
  */
 export function assertActSecurity(
   policy: ActSecurityPolicy | undefined,
-  req: Pick<ActRequest, "kind" | "paths">
+  req: Pick<ActRequest, "kind" | "paths">,
+  options?: AssertActSecurityOptions
 ): void {
   if (policy === undefined) return;
   if (req.kind === "eval" && policy.allowEval === false) {
@@ -89,6 +104,7 @@ export function assertActSecurity(
     );
   }
   if (req.kind === "upload" && policy.uploadDirs !== undefined) {
+    if (options?.remoteTarget === true) return;
     if (policy.uploadDirs.length === 0) {
       throw new AnyError(
         "permission_denied",

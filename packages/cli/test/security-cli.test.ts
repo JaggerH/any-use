@@ -1,9 +1,15 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { BrowserDriver } from "@any-use/driver-browser";
 import type { RunningRelayServer } from "@any-use/relay";
-import { runCli, type CliIO } from "../src/index.js";
+import {
+  createDefaultDrivers,
+  resolveBrowserDriverOptions,
+  runCli,
+  type CliIO
+} from "../src/index.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -260,5 +266,117 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
       ])
     ).toBe(1);
     expect(ctx.stdout()).toContain("permission_denied");
+  });
+
+  it("threads uploadDirs from assembly options and ANY_USE_UPLOAD_DIRS into BrowserDriver", () => {
+    const root = mkdtempSync(join(os.tmpdir(), "any-use-assembly-upload-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const dirA = join(root, "dir-a");
+    const dirB = join(root, "dir-b");
+
+    // Default (no option, no env): no uploadDirs / no --filesystem-root.
+    const defaultOpts = resolveBrowserDriverOptions({ env: {} });
+    expect(defaultOpts.uploadDirs).toBeUndefined();
+    const defaultDrivers = createDefaultDrivers({ env: {} });
+    const defaultBrowser = defaultDrivers.browser as BrowserDriver;
+    expect(defaultBrowser.configuredUploadDirs()).toEqual([]);
+    expect(defaultBrowser.mcpSpawnArgs()).not.toContain("--filesystem-root");
+
+    // Explicit assembly option uploadDirs threads cleanly into BrowserDriver.
+    const explicitDrivers = createDefaultDrivers({ env: {} }, { uploadDirs: [dirA, dirB] });
+    const explicitBrowser = explicitDrivers.browser as BrowserDriver;
+    expect(explicitBrowser.configuredUploadDirs()).toEqual([resolve(dirA), resolve(dirB)]);
+    expect(explicitBrowser.mcpSpawnArgs()).toContain("--filesystem-root");
+    expect(explicitBrowser.mcpSpawnArgs()).toContain(resolve(dirA));
+    expect(explicitBrowser.mcpSpawnArgs()).toContain(resolve(dirB));
+
+    // ANY_USE_UPLOAD_DIRS env var threads cleanly when option is omitted.
+    const envDrivers = createDefaultDrivers({
+      env: { ANY_USE_UPLOAD_DIRS: [dirA, dirB].join(delimiter) }
+    });
+    const envBrowser = envDrivers.browser as BrowserDriver;
+    expect(envBrowser.configuredUploadDirs()).toEqual([resolve(dirA), resolve(dirB)]);
+
+    // Explicit uploadDirs: [] overrides env to preserve fail-closed behavior.
+    const emptyOverrideDrivers = createDefaultDrivers(
+      { env: { ANY_USE_UPLOAD_DIRS: dirA } },
+      { uploadDirs: [] }
+    );
+    const emptyOverrideBrowser = emptyOverrideDrivers.browser as BrowserDriver;
+    expect(emptyOverrideBrowser.configuredUploadDirs()).toEqual([]);
+    expect(emptyOverrideBrowser.mcpSpawnArgs()).not.toContain("--filesystem-root");
+  });
+
+  it("forwards remote:* upload from CLI even when local ANY_USE_UPLOAD_DIRS is empty and lets remote relay enforce its whitelist", async () => {
+    const root = mkdtempSync(join(os.tmpdir(), "any-use-cli-remote-upload-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const allowed = join(root, "allowed");
+    mkdirSync(allowed);
+    const insideFile = join(allowed, "cover.png");
+    const outsideFile = join(root, "secret.png");
+    writeFileSync(insideFile, "ok");
+    writeFileSync(outsideFile, "secret");
+
+    let relayServer: RunningRelayServer | undefined;
+    cleanups.push(async () => {
+      await relayServer?.close();
+    });
+    const relayCtx = createContext();
+    relayCtx.io.onRelayServer = (running) => {
+      relayServer = running;
+    };
+    expect(
+      await relayCtx.run([
+        "relay",
+        "serve",
+        "--mock",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--allow-insecure-localhost",
+        "--upload-dir",
+        allowed
+      ])
+    ).toBe(0);
+    expect(relayServer).toBeDefined();
+
+    // Local client has ANY_USE_UPLOAD_DIRS="" (empty) and forwards remote:cortana/browser:chrome:1 upload.
+    const clientCtx = createContext({ ANY_USE_UPLOAD_DIRS: "" });
+    expect(
+      await clientCtx.run([
+        "act",
+        "remote:cortana/browser:chrome:1",
+        "upload",
+        "--selector",
+        "#file",
+        "--file",
+        insideFile,
+        "--relay",
+        `cortana=${relayServer!.url}`,
+        "--json"
+      ])
+    ).toBe(0);
+    expect(JSON.parse(clientCtx.stdout())).toMatchObject({ ok: true });
+
+    // Outside file is STILL denied by the remote relay.
+    expect(
+      await clientCtx.run([
+        "act",
+        "remote:cortana/browser:chrome:1",
+        "upload",
+        "--selector",
+        "#file",
+        "--file",
+        outsideFile,
+        "--relay",
+        `cortana=${relayServer!.url}`,
+        "--json"
+      ])
+    ).toBe(1);
+    expect(JSON.parse(clientCtx.stdout())).toMatchObject({
+      ok: false,
+      error: { code: "permission_denied" }
+    });
   });
 });

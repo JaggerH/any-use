@@ -7,6 +7,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import {
   assertActSecurity,
+  parseTarget,
   resolveServerActSecurity,
   toErrorEnvelope,
   type ActSecurityPolicy,
@@ -190,8 +191,14 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         foreground: args.foreground,
         sessionId: args.sessionId
       };
+      let remoteTarget = false;
       try {
-        assertActSecurity(actSecurity, req);
+        remoteTarget = parseTarget(args.target).remote !== undefined;
+      } catch {
+        // Malformed targets keep remoteTarget=false so security fails closed.
+      }
+      try {
+        assertActSecurity(actSecurity, req, { remoteTarget });
       } catch (error) {
         return envelopeToToolResult(toErrorEnvelope(error, args.target));
       }

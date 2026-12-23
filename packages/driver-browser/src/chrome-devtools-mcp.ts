@@ -1,8 +1,10 @@
 import { readFileSync, unlinkSync } from "node:fs";
 import os from "node:os";
-import { resolve as resolvePath, sep as pathSep } from "node:path";
+import { basename, resolve as resolvePath, sep as pathSep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   closeStdioClient,
   buildSnapshot,
@@ -45,10 +47,89 @@ export interface ChromeDevtoolsMcpCallerOptions {
   command?: string;
   args?: string[];
   prefixArgs?: string[];
+  /**
+   * Explicitly allowed upload directories forwarded to chrome-devtools-mcp via
+   * repeatable `--filesystem-root` flags and the MCP `roots/list` capability.
+   * Empty/omitted preserves chrome-devtools-mcp's default temp-dir restriction.
+   */
+  uploadDirs?: readonly string[];
   /** Default per-tool MCP request timeout in ms (bounded under relay's 30s HTTP timeout). */
   timeoutMs?: number;
   /** Optional upstream notification sink (e.g. MCP notifications/resources/updated). */
   onNotification?: (method: string, params?: unknown) => void;
+}
+
+export interface McpFilesystemRoot {
+  uri: string;
+  name: string;
+}
+
+/** Trim, resolve, and deduplicate configured upload directories. */
+export function normalizeUploadDirs(uploadDirs?: readonly string[]): string[] {
+  if (!Array.isArray(uploadDirs) || uploadDirs.length === 0) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of uploadDirs) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed === "") continue;
+    const resolved = resolvePath(trimmed);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(resolved);
+  }
+  return normalized;
+}
+
+/**
+ * Append repeatable `--filesystem-root <dir>` flags for configured uploadDirs.
+ * When `uploadDirs` is empty, returns `baseArgs` unchanged so default filesystem
+ * access is never widened.
+ */
+export function buildChromeDevtoolsMcpArgs(
+  baseArgs: readonly string[],
+  uploadDirs?: readonly string[]
+): string[] {
+  const normalized = normalizeUploadDirs(uploadDirs);
+  if (normalized.length === 0) return [...baseArgs];
+  const existing = new Set<string>();
+  const keyFor = (dir: string): string => {
+    const resolved = resolvePath(dir);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  for (let i = 0; i < baseArgs.length; i += 1) {
+    const arg = baseArgs[i];
+    if (arg === "--filesystem-root" || arg === "--filesystemRoot" || arg === "--workspace") {
+      const next = baseArgs[i + 1];
+      if (typeof next === "string" && next.trim() !== "") {
+        existing.add(keyFor(next));
+        i += 1;
+      }
+    } else if (
+      typeof arg === "string" &&
+      (arg.startsWith("--filesystem-root=") ||
+        arg.startsWith("--filesystemRoot=") ||
+        arg.startsWith("--workspace="))
+    ) {
+      const value = arg.slice(arg.indexOf("=") + 1).trim();
+      if (value !== "") existing.add(keyFor(value));
+    }
+  }
+  const out = [...baseArgs];
+  for (const dir of normalized) {
+    if (existing.has(keyFor(dir))) continue;
+    out.push("--filesystem-root", dir);
+  }
+  return out;
+}
+
+/** Convert configured uploadDirs into MCP `roots/list` entries (`file://` URIs). */
+export function buildMcpRoots(uploadDirs?: readonly string[]): McpFilesystemRoot[] {
+  return normalizeUploadDirs(uploadDirs).map((dir) => ({
+    uri: pathToFileURL(dir).href,
+    name: basename(dir) || dir
+  }));
 }
 
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
@@ -145,11 +226,13 @@ export async function createChromeDevtoolsMcpCaller(
   options: ChromeDevtoolsMcpCallerOptions = {}
 ): Promise<McpToolCaller & { close(): Promise<void> }> {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_MCP_TOOL_TIMEOUT_MS;
+  const uploadDirs = normalizeUploadDirs(options.uploadDirs);
+  const baseArgs = options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"];
   const transport = new StdioClientTransport({
     command: options.command ?? "npx",
     args: [
       ...(options.prefixArgs ?? []),
-      ...(options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"])
+      ...buildChromeDevtoolsMcpArgs(baseArgs, uploadDirs)
     ],
     // Pipe child stderr so upstream startup logs never bleed onto any-use
     // stdout/stderr; keep a small tail for startup failure diagnostics.
@@ -159,7 +242,12 @@ export async function createChromeDevtoolsMcpCaller(
   transport.stderr?.on("data", (chunk: unknown) => {
     stderrTail = `${stderrTail}${String(chunk)}`.slice(-4096);
   });
-  const client = new Client({ name: "any-use-driver-browser", version: "0.1.0" });
+  const roots = buildMcpRoots(uploadDirs);
+  const client = new Client(
+    { name: "any-use-driver-browser", version: "0.1.0" },
+    { capabilities: { roots: { listChanged: false } } }
+  );
+  client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots }));
   if (options.onNotification !== undefined) {
     client.fallbackNotificationHandler = async (notification): Promise<void> => {
       try {
@@ -205,6 +293,8 @@ export interface ChromeDevtoolsMcpOptions {
   command: string;
   args: string[];
   prefixArgs?: string[];
+  /** Explicitly allowed upload directories forwarded to chrome-devtools-mcp. */
+  uploadDirs?: readonly string[];
   exec: ExecCommandFn;
   timeoutMs: number;
   /** Receives invalidation hints when upstream pushes resource updates or URL/title changes. */
@@ -373,11 +463,26 @@ export class ChromeDevtoolsMcpUpstream {
   private ownedCaller: (McpToolCaller & { close(): Promise<void> }) | undefined;
   private connectingPromise: Promise<McpToolCaller> | undefined;
   private readonly pageIdByTab = new Map<string, number>();
+  private readonly uploadDirs: readonly string[];
   private lastSelectedPageId?: number;
   private pageMeta = new Map<string, string>();
 
   constructor(private readonly opts: ChromeDevtoolsMcpOptions) {
     this.caller = opts.caller;
+    this.uploadDirs = normalizeUploadDirs(opts.uploadDirs);
+  }
+
+  /** Normalized upload directories forwarded to chrome-devtools-mcp. */
+  configuredUploadDirs(): readonly string[] {
+    return this.uploadDirs;
+  }
+
+  /** Full argument list used when spawning chrome-devtools-mcp over stdio. */
+  resolvedSpawnArgs(): string[] {
+    return [
+      ...(this.opts.prefixArgs ?? []),
+      ...buildChromeDevtoolsMcpArgs(this.opts.args, this.uploadDirs)
+    ];
   }
 
   async available(): Promise<boolean> {
@@ -407,6 +512,7 @@ export class ChromeDevtoolsMcpUpstream {
       command: this.opts.command,
       args: this.opts.args,
       ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {}),
+      ...(this.uploadDirs.length > 0 ? { uploadDirs: this.uploadDirs } : {}),
       timeoutMs: this.callTimeoutFor("take_snapshot"),
       onNotification: (method, params) => this.handleNotification(method, params)
     }));
