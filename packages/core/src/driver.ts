@@ -52,7 +52,16 @@ export type ActKind = (typeof ACT_KINDS)[number];
 export interface ActRequest {
   kind: ActKind | string;
   ref?: string;
+  /** Input text for type/fill/select, or visible-text locator for click/dblclick/hover/focus/check/uncheck/upload. */
   text?: string;
+  /** Explicit visible-text locator usable on all browser actions (including fill/type/select without colliding with input `text`). */
+  matchText?: string;
+  /** Semantic label locator (<label>, aria-label, aria-labelledby, or visual proximity for unlinked SPA labels). */
+  label?: string;
+  /** Semantic placeholder locator ([placeholder], [data-placeholder], or custom SPA dropdown placeholder text). */
+  placeholder?: string;
+  /** Proximity anchor text to locate the nearest interactive control or disambiguate multiple matches. */
+  near?: string;
   url?: string;
   key?: string;
   direction?: "up" | "down" | "left" | "right";

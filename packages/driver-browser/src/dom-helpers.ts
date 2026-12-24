@@ -4,35 +4,636 @@
  *
  * SECURITY INVARIANT:
  * These builders NEVER evaluate arbitrary caller-supplied JavaScript. Every
- * dynamic input (`selector`, `value`, `mode`, `action`, `checked`, `marker`)
- * is serialized strictly via `JSON.stringify` as a data literal inside a fixed
- * helper function body. User-facing `act eval` remains separately gated by
- * `assertActSecurity` (`allowEval`, denied by default on relay/MCP).
+ * dynamic input (`selector`, `text`, `label`, `placeholder`, `near`, `value`,
+ * `mode`, `action`, `checked`, `marker`, `maxNodes`) is serialized strictly via
+ * `JSON.stringify` as a data literal inside a fixed helper function body.
+ * User-facing `act eval` remains separately gated by `assertActSecurity`
+ * (`allowEval`, denied by default on relay/MCP).
  */
 
-const FIND_ELEMENT_SNIPPET = `
-  const isVisibleElement = (el) => {
-    if (!el || !el.isConnected) return false;
-    const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
-    if (style && (style.display === "none" || style.visibility === "hidden")) return false;
-    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-    return !!(rect && rect.width > 0 && rect.height > 0);
+export interface DomTargetLocator {
+  selector?: string;
+  text?: string;
+  label?: string;
+  placeholder?: string;
+  near?: string;
+}
+
+export interface DomInteractiveCandidate {
+  refId: string;
+  role: string;
+  name?: string;
+  editable?: boolean;
+  hidden?: boolean;
+  rect?: { x: number; y: number; width: number; height: number };
+  tagName?: string;
+}
+
+export type DomActionHint =
+  | "click"
+  | "dblclick"
+  | "hover"
+  | "focus"
+  | "fill"
+  | "type"
+  | "select"
+  | "check"
+  | "uncheck"
+  | "upload";
+
+function normalizeTargetLocator(target: string | DomTargetLocator): DomTargetLocator {
+  if (typeof target === "string") return { selector: target };
+  return {
+    ...(typeof target.selector === "string" && target.selector.trim() !== "" ? { selector: target.selector.trim() } : {}),
+    ...(typeof target.text === "string" && target.text.trim() !== "" ? { text: target.text.trim() } : {}),
+    ...(typeof target.label === "string" && target.label.trim() !== "" ? { label: target.label.trim() } : {}),
+    ...(typeof target.placeholder === "string" && target.placeholder.trim() !== "" ? { placeholder: target.placeholder.trim() } : {}),
+    ...(typeof target.near === "string" && target.near.trim() !== "" ? { near: target.near.trim() } : {})
   };
-  const findBySelector = (sel) => {
-    let list;
+}
+
+const RESOLVE_TARGET_SNIPPET = `
+  const normText = (raw) => String(raw || "").replace(/\\s+/g, " ").trim();
+  const normLower = (raw) => normText(raw).toLowerCase();
+  const stripLabelDecor = (raw) =>
+    normLower(raw).replace(/^[\\*•·\\s]+/, "").replace(/[\\s:：*]+$/, "").trim();
+  const getBox = (el) => {
+    const r = el && typeof el.getBoundingClientRect === "function"
+      ? el.getBoundingClientRect()
+      : null;
+    if (!r) return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, cx: 0, cy: 0 };
+    const right = typeof r.right === "number" ? r.right : r.left + r.width;
+    const bottom = typeof r.bottom === "number" ? r.bottom : r.top + r.height;
+    return {
+      left: r.left,
+      top: r.top,
+      right,
+      bottom,
+      width: r.width,
+      height: r.height,
+      cx: r.left + r.width / 2,
+      cy: r.top + r.height / 2
+    };
+  };
+  const isVisibleElement = (el) => {
+    if (!el || el.isConnected === false) return false;
+    if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) return false;
+    const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+    if (style) {
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const op = parseFloat(style.opacity || "1");
+      if (!Number.isNaN(op) && op <= 0) return false;
+    }
+    const rect = getBox(el);
+    return rect.width > 0 && rect.height > 0;
+  };
+  const getParent = (el) => {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    if (typeof el.getRootNode === "function") {
+      const root = el.getRootNode();
+      if (root && root.host) return root.host;
+    }
+    return null;
+  };
+  const getChildren = (node) => {
+    if (!node) return [];
+    if (node.children && typeof node.children.length === "number") return Array.from(node.children);
+    if (node.childNodes && typeof node.childNodes.length === "number") {
+      return Array.from(node.childNodes).filter((c) => c && c.nodeType === 1);
+    }
+    return [];
+  };
+  const collectAllElements = (maxVisit = 12000) => {
+    const root = document.body || document.documentElement;
+    if (!root) return [];
+    const out = [];
+    const stack = [root];
+    while (stack.length > 0 && out.length < maxVisit) {
+      const cur = stack.pop();
+      if (!cur || cur.nodeType !== 1) continue;
+      out.push(cur);
+      if (cur.shadowRoot) {
+        const sKids = getChildren(cur.shadowRoot);
+        for (let i = sKids.length - 1; i >= 0; i -= 1) stack.push(sKids[i]);
+      }
+      const kids = getChildren(cur);
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+    return out;
+  };
+  const queryAllDeep = (sel) => {
+    let direct;
     try {
-      list = document.querySelectorAll(sel);
+      direct = typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll(sel)) : [];
     } catch (err) {
       return {
         invalidSelector: true,
         message: err && typeof err.message === "string" ? err.message : String(err)
       };
     }
+    const seen = new Set(direct);
+    const results = [...direct];
+    const all = collectAllElements();
+    for (let i = 0; i < all.length; i += 1) {
+      const el = all[i];
+      if (el && el.shadowRoot && typeof el.shadowRoot.querySelectorAll === "function") {
+        try {
+          const found = el.shadowRoot.querySelectorAll(sel);
+          for (let j = 0; j < found.length; j += 1) {
+            if (!seen.has(found[j])) {
+              seen.add(found[j]);
+              results.push(found[j]);
+            }
+          }
+        } catch {}
+      }
+    }
+    return { list: results };
+  };
+  const findBySelector = (sel) => {
+    let list;
+    try {
+      list = typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll(sel)) : [];
+    } catch (err) {
+      return {
+        invalidSelector: true,
+        message: err && typeof err.message === "string" ? err.message : String(err)
+      };
+    }
+    if (list.length === 0) {
+      const deep = queryAllDeep(sel);
+      if (deep.invalidSelector) return deep;
+      list = deep.list || [];
+    }
     if (!list || list.length === 0) return { el: null };
     for (let i = 0; i < list.length; i += 1) {
       if (isVisibleElement(list[i])) return { el: list[i] };
     }
     return { el: list[0] };
+  };
+  const isContentEditableNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.isContentEditable === true) return true;
+    const attr = typeof node.getAttribute === "function" ? node.getAttribute("contenteditable") : null;
+    return attr === "" || attr === "true" || attr === "plaintext-only";
+  };
+  const isFileInputNode = (node) =>
+    !!(node && (node.tagName || "").toUpperCase() === "INPUT" && String(node.type || "").toLowerCase() === "file");
+  const isEditableControl = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (isContentEditableNode(node)) return true;
+    const tag = (node.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA") return true;
+    if (tag === "INPUT") {
+      const t = String(node.type || "text").toLowerCase();
+      return !["hidden", "file", "checkbox", "radio", "submit", "button", "reset", "image"].includes(t);
+    }
+    return false;
+  };
+  const isCheckboxLike = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const tag = (node.tagName || "").toUpperCase();
+    if (tag === "INPUT") {
+      const t = String(node.type || "").toLowerCase();
+      return t === "checkbox" || t === "radio";
+    }
+    const role = typeof node.getAttribute === "function" ? String(node.getAttribute("role") || "").toLowerCase() : "";
+    if (role === "checkbox" || role === "radio" || role === "switch") return true;
+    const cls = typeof node.className === "string" ? node.className.toLowerCase() : "";
+    return /(?:^|[\\s_-])(checkbox|check-box|switch|radio)(?:$|[\\s_-])/.test(cls);
+  };
+  const INTERACTIVE_ROLE_SET = new Set([
+    "button", "link", "textbox", "searchbox", "checkbox", "radio", "switch",
+    "slider", "spinbutton", "combobox", "listbox", "option", "menuitem",
+    "menuitemcheckbox", "menuitemradio", "tab", "treeitem"
+  ]);
+  const isInteractiveEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "OPTION" || tag === "SUMMARY") {
+      return true;
+    }
+    if (tag === "A" && typeof el.hasAttribute === "function" && el.hasAttribute("href")) return true;
+    if (isContentEditableNode(el)) return true;
+    const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+    if (role !== "" && INTERACTIVE_ROLE_SET.has(role)) return true;
+    if (typeof el.hasAttribute === "function" && el.hasAttribute("onclick")) return true;
+    if (typeof el.hasAttribute === "function" && el.hasAttribute("tabindex")) {
+      const ti = parseInt(el.getAttribute("tabindex") || "", 10);
+      if (!Number.isNaN(ti) && ti >= 0) return true;
+    }
+    const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+    if (style && style.cursor === "pointer") {
+      const parent = getParent(el);
+      const pStyle = parent && typeof window.getComputedStyle === "function" ? window.getComputedStyle(parent) : null;
+      if (!pStyle || pStyle.cursor !== "pointer") return true;
+    }
+    return false;
+  };
+  const elementText = (el) => {
+    if (!el) return "";
+    const inner = typeof el.innerText === "string" ? el.innerText : "";
+    const content = typeof el.textContent === "string" ? el.textContent : "";
+    return normText(inner.length > 0 ? inner : content);
+  };
+  const ariaLabelledText = (el) => {
+    const ids = typeof el.getAttribute === "function" ? el.getAttribute("aria-labelledby") : null;
+    if (!ids) return "";
+    const root = typeof el.getRootNode === "function" ? el.getRootNode() : document;
+    const parts = [];
+    for (const id of ids.trim().split(/\\s+/)) {
+      const refEl = (root && typeof root.getElementById === "function" ? root.getElementById(id) : null) ||
+        (typeof document.getElementById === "function" ? document.getElementById(id) : null);
+      if (refEl) {
+        const t = elementText(refEl);
+        if (t) parts.push(t);
+      }
+    }
+    return normText(parts.join(" "));
+  };
+  const isDescendantOf = (child, ancestor) => {
+    if (!child || !ancestor || child === ancestor) return false;
+    let cur = getParent(child);
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = getParent(cur);
+    }
+    return false;
+  };
+  const rectDist = (a, b) => {
+    const dx = Math.max(0, a.left - b.right, b.left - a.right);
+    const dy = Math.max(0, a.top - b.bottom, b.top - a.bottom);
+    return Math.hypot(dx, dy);
+  };
+  const centerDist = (a, b) => Math.hypot(a.cx - b.cx, a.cy - b.cy);
+  const promoteToClickable = (el) => {
+    if (!el) return el;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || tag === "OPTION" || isContentEditableNode(el)) {
+      return el;
+    }
+    const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+    if (role !== "" && INTERACTIVE_ROLE_SET.has(role)) return el;
+    let cur = el;
+    for (let depth = 0; depth < 6 && cur; depth += 1) {
+      const cTag = (cur.tagName || "").toUpperCase();
+      if (cTag === "BODY" || cTag === "HTML") break;
+      if (cTag === "BUTTON" || cTag === "OPTION" || (cTag === "A" && typeof cur.hasAttribute === "function" && cur.hasAttribute("href"))) {
+        return cur;
+      }
+      const cRole = typeof cur.getAttribute === "function" ? String(cur.getAttribute("role") || "").trim().toLowerCase() : "";
+      if (cRole !== "" && INTERACTIVE_ROLE_SET.has(cRole)) return cur;
+      if (typeof cur.hasAttribute === "function" && (cur.hasAttribute("onclick") || (cur.hasAttribute("tabindex") && parseInt(cur.getAttribute("tabindex") || "", 10) >= 0))) {
+        return cur;
+      }
+      const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(cur) : null;
+      if (style && style.cursor === "pointer") {
+        let topPtr = cur;
+        let p = getParent(topPtr);
+        let hops = 0;
+        while (p && hops < 4) {
+          const pTag = (p.tagName || "").toUpperCase();
+          if (pTag === "BODY" || pTag === "HTML") break;
+          const pStyle = typeof window.getComputedStyle === "function" ? window.getComputedStyle(p) : null;
+          if (!pStyle || pStyle.cursor !== "pointer") break;
+          topPtr = p;
+          p = getParent(topPtr);
+          hops += 1;
+        }
+        return topPtr;
+      }
+      cur = getParent(cur);
+    }
+    return el;
+  };
+  const findDeepestTextMatches = (all, needle, stripDecor = false) => {
+    const target = stripDecor ? stripLabelDecor(needle) : normLower(needle);
+    if (!target) return { exact: [], partial: [] };
+    const exactAll = [];
+    const partialAll = [];
+    for (let i = 0; i < all.length; i += 1) {
+      const el = all[i];
+      const tag = (el.tagName || "").toUpperCase();
+      if (tag === "HTML" || tag === "BODY" || tag === "HEAD" || tag === "SCRIPT" || tag === "STYLE") continue;
+      if (!isVisibleElement(el)) continue;
+      const rawText = elementText(el);
+      const val = stripDecor ? stripLabelDecor(rawText) : normLower(rawText);
+      const aria = typeof el.getAttribute === "function" ? el.getAttribute("aria-label") || "" : "";
+      const ariaVal = stripDecor ? stripLabelDecor(aria) : normLower(aria);
+      const inputVal = tag === "INPUT" && (el.type === "submit" || el.type === "button") ? normLower(el.value || "") : "";
+      if (val === target || ariaVal === target || inputVal === target) {
+        exactAll.push(el);
+      } else if ((val && val.includes(target)) || (ariaVal && ariaVal.includes(target)) || (inputVal && inputVal.includes(target))) {
+        partialAll.push(el);
+      }
+    }
+    const keepDeepest = (list) =>
+      list.filter((el, idx) => !list.some((other, oIdx) => oIdx !== idx && isDescendantOf(other, el)));
+    return { exact: keepDeepest(exactAll), partial: keepDeepest(partialAll) };
+  };
+  const controlBox = (el) => {
+    if (isVisibleElement(el)) return getBox(el);
+    let p = getParent(el);
+    for (let d = 0; d < 4 && p; d += 1) {
+      if (isVisibleElement(p)) return getBox(p);
+      p = getParent(p);
+    }
+    return getBox(el);
+  };
+  const pickClosestToAnchors = (candidates, anchors) => {
+    if (candidates.length === 0) return null;
+    if (!anchors || anchors.length === 0) return candidates[0];
+    let best = candidates[0];
+    let bestScore = Infinity;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const cand = candidates[i];
+      const cb = controlBox(cand);
+      for (let j = 0; j < anchors.length; j += 1) {
+        const ab = getBox(anchors[j]);
+        const d = rectDist(cb, ab);
+        const cd = centerDist(cb, ab);
+        const score = d * 1000 + cd;
+        if (score < bestScore) {
+          bestScore = score;
+          best = cand;
+        }
+      }
+    }
+    return best;
+  };
+  const shareTightContainer = (a, b) => {
+    const ancestorsA = new Set();
+    let cur = getParent(a);
+    for (let d = 0; d < 3 && cur; d += 1) {
+      const tag = (cur.tagName || "").toUpperCase();
+      if (tag === "BODY" || tag === "HTML" || tag === "FORM") break;
+      ancestorsA.add(cur);
+      cur = getParent(cur);
+    }
+    let curB = getParent(b);
+    for (let d = 0; d < 3 && curB; d += 1) {
+      if (ancestorsA.has(curB)) return true;
+      curB = getParent(curB);
+    }
+    return false;
+  };
+  const collectCandidateControls = (all, actionHint) => {
+    const out = [];
+    for (let i = 0; i < all.length; i += 1) {
+      const el = all[i];
+      const tag = (el.tagName || "").toUpperCase();
+      if (tag === "HTML" || tag === "BODY" || tag === "HEAD" || tag === "SCRIPT" || tag === "STYLE") continue;
+      if (actionHint === "upload" && isFileInputNode(el)) {
+        out.push(el);
+        continue;
+      }
+      if (!isVisibleElement(el)) continue;
+      if (isInteractiveEl(el)) out.push(el);
+    }
+    return out;
+  };
+  const resolveTarget = (locator, actionHint) => {
+    const hasSel = typeof locator.selector === "string" && locator.selector.length > 0;
+    const hasText = typeof locator.text === "string" && locator.text.length > 0;
+    const hasLabel = typeof locator.label === "string" && locator.label.length > 0;
+    const hasPlaceholder = typeof locator.placeholder === "string" && locator.placeholder.length > 0;
+    const hasNear = typeof locator.near === "string" && locator.near.length > 0;
+
+    // Fast path: plain CSS selector without any semantic/proximity locator.
+    if (hasSel && !hasText && !hasLabel && !hasPlaceholder && !hasNear) {
+      return findBySelector(locator.selector);
+    }
+
+    const all = collectAllElements();
+    let nearAnchors = null;
+    if (hasNear) {
+      const foundNear = findDeepestTextMatches(all, locator.near, false);
+      nearAnchors = foundNear.exact.length > 0 ? foundNear.exact : foundNear.partial;
+      if (nearAnchors.length === 0) return { el: null, detail: "near_not_found" };
+    }
+
+    // Mode 1: CSS selector (+ optional near disambiguator)
+    if (hasSel) {
+      const deep = queryAllDeep(locator.selector);
+      if (deep.invalidSelector) return deep;
+      const list = deep.list || [];
+      if (list.length === 0) return { el: null };
+      const visible = actionHint === "upload" ? list : list.filter((el) => isVisibleElement(el));
+      const pool = visible.length > 0 ? visible : list;
+      return { el: pickClosestToAnchors(pool, nearAnchors) };
+    }
+
+    // Mode 2: Semantic label (<label>, aria-label, aria-labelledby, or visual proximity <= 120px)
+    if (hasLabel) {
+      const needle = stripLabelDecor(locator.label);
+      const exactDirect = [];
+      const partialDirect = [];
+      const seenDirect = new Set();
+      const pushDirect = (el, exact) => {
+        if (!el || seenDirect.has(el)) return;
+        if (actionHint !== "upload" && !isVisibleElement(el)) return;
+        seenDirect.add(el);
+        if (exact) exactDirect.push(el);
+        else partialDirect.push(el);
+      };
+      for (let i = 0; i < all.length; i += 1) {
+        const el = all[i];
+        const tag = (el.tagName || "").toUpperCase();
+        const aria = typeof el.getAttribute === "function" ? el.getAttribute("aria-label") || "" : "";
+        const ariaClean = stripLabelDecor(aria);
+        if (ariaClean) {
+          if (ariaClean === needle) pushDirect(el, true);
+          else if (ariaClean.includes(needle)) pushDirect(el, false);
+        }
+        const labelled = stripLabelDecor(ariaLabelledText(el));
+        if (labelled) {
+          if (labelled === needle) pushDirect(el, true);
+          else if (labelled.includes(needle)) pushDirect(el, false);
+        }
+        if (tag === "LABEL" && isVisibleElement(el)) {
+          const lText = stripLabelDecor(elementText(el));
+          const isExact = lText === needle;
+          const isPartial = !isExact && lText.includes(needle);
+          if (isExact || isPartial) {
+            const forId = typeof el.getAttribute === "function" ? el.getAttribute("for") : null;
+            let associated = null;
+            if (forId) {
+              const root = typeof el.getRootNode === "function" ? el.getRootNode() : document;
+              associated = (root && typeof root.getElementById === "function" ? root.getElementById(forId) : null) ||
+                (typeof document.getElementById === "function" ? document.getElementById(forId) : null);
+            }
+            if (!associated && typeof el.querySelector === "function") {
+              associated = el.querySelector('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role]');
+            }
+            if (associated) pushDirect(associated, isExact);
+          }
+        }
+      }
+      const directPool = exactDirect.length > 0 ? exactDirect : partialDirect;
+      if (directPool.length > 0) {
+        return { el: pickClosestToAnchors(directPool, nearAnchors) };
+      }
+
+      // Visual proximity fallback for unlinked Vue/React form labels:
+      const labelMatches = findDeepestTextMatches(all, locator.label, true);
+      const labelAnchors = (labelMatches.exact.length > 0 ? labelMatches.exact : labelMatches.partial)
+        .filter((el) => !isEditableControl(el));
+      if (labelAnchors.length > 0) {
+        const controls = collectCandidateControls(all, actionHint);
+        let bestEl = null;
+        let bestScore = Infinity;
+        for (let i = 0; i < labelAnchors.length; i += 1) {
+          const anchor = labelAnchors[i];
+          const lb = getBox(anchor);
+          for (let j = 0; j < controls.length; j += 1) {
+            const ctrl = controls[j];
+            if (ctrl === anchor) continue;
+            if (isDescendantOf(anchor, ctrl)) {
+              const cb = controlBox(ctrl);
+              if (cb.width * cb.height > 200000) continue;
+            }
+            const cb = controlBox(ctrl);
+            if (cb.width <= 0 || cb.height <= 0) continue;
+            const toRight =
+              cb.left >= lb.left - 8 &&
+              Math.max(0, cb.left - lb.right) <= 120 &&
+              Math.abs(cb.cy - lb.cy) <= Math.max(36, lb.height * 1.6, cb.height * 0.8);
+            const below =
+              cb.top >= lb.bottom - 8 &&
+              (cb.top - lb.bottom) <= 120 &&
+              cb.right >= lb.left - 40 &&
+              cb.left <= lb.right + 160;
+            if (!toRight && !below) continue;
+            let score = rectDist(cb, lb);
+            if (below && !toRight) score += 15;
+            if (shareTightContainer(anchor, ctrl)) score -= 40;
+            if ((actionHint === "fill" || actionHint === "type") && !isEditableControl(ctrl)) score += 200;
+            if ((actionHint === "check" || actionHint === "uncheck") && !isCheckboxLike(ctrl)) score += 120;
+            if (actionHint === "upload" && isFileInputNode(ctrl)) score -= 80;
+            if (nearAnchors) {
+              let minNear = Infinity;
+              for (let k = 0; k < nearAnchors.length; k += 1) {
+                const d = rectDist(cb, getBox(nearAnchors[k]));
+                if (d < minNear) minNear = d;
+              }
+              score += minNear * 0.5;
+            }
+            if (score < bestScore) {
+              bestScore = score;
+              bestEl = ctrl;
+            }
+          }
+        }
+        if (bestEl) return { el: bestEl };
+      }
+      return { el: null };
+    }
+
+    // Mode 3: Semantic placeholder ([placeholder], [data-placeholder], or custom SPA placeholder text)
+    if (hasPlaceholder) {
+      const needle = normLower(locator.placeholder);
+      const exactAttr = [];
+      const partialAttr = [];
+      for (let i = 0; i < all.length; i += 1) {
+        const el = all[i];
+        if (!isVisibleElement(el)) continue;
+        const ph = typeof el.getAttribute === "function"
+          ? normLower(el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || "")
+          : "";
+        if (!ph) continue;
+        if (ph === needle) exactAttr.push(el);
+        else if (ph.includes(needle)) partialAttr.push(el);
+      }
+      const attrPool = exactAttr.length > 0 ? exactAttr : partialAttr;
+      if (attrPool.length > 0) {
+        return { el: pickClosestToAnchors(attrPool, nearAnchors) };
+      }
+      const textFound = findDeepestTextMatches(all, locator.placeholder, false);
+      const rawPool = textFound.exact.length > 0 ? textFound.exact : textFound.partial;
+      if (rawPool.length > 0) {
+        const promoted = [];
+        const seen = new Set();
+        for (let i = 0; i < rawPool.length; i += 1) {
+          const target = promoteToClickable(rawPool[i]);
+          if (target && !seen.has(target)) {
+            seen.add(target);
+            promoted.push(target);
+          }
+        }
+        if (actionHint === "fill" || actionHint === "type") {
+          const editables = promoted.filter((el) => isEditableControl(el));
+          if (editables.length > 0) return { el: pickClosestToAnchors(editables, nearAnchors) };
+        }
+        return { el: pickClosestToAnchors(promoted, nearAnchors) };
+      }
+      return { el: null };
+    }
+
+    // Mode 4: Visible text match (exact preferred over substring; prefers clickable/interactive)
+    if (hasText) {
+      const found = findDeepestTextMatches(all, locator.text, false);
+      const rankPool = (list) => {
+        const interactive = [];
+        const fallback = [];
+        const seen = new Set();
+        for (let i = 0; i < list.length; i += 1) {
+          const target = promoteToClickable(list[i]);
+          if (!target || seen.has(target)) continue;
+          seen.add(target);
+          if (isInteractiveEl(target)) interactive.push(target);
+          else fallback.push(target);
+        }
+        return interactive.length > 0 ? interactive : fallback;
+      };
+      const exactPool = rankPool(found.exact);
+      if (exactPool.length > 0) return { el: pickClosestToAnchors(exactPool, nearAnchors) };
+      const partialPool = rankPool(found.partial);
+      if (partialPool.length > 0) return { el: pickClosestToAnchors(partialPool, nearAnchors) };
+      return { el: null };
+    }
+
+    // Mode 5: Proximity anchor only (--near "<text>")
+    if (hasNear && nearAnchors) {
+      const controls = collectCandidateControls(all, actionHint);
+      let bestEl = null;
+      let bestScore = Infinity;
+      for (let i = 0; i < nearAnchors.length; i += 1) {
+        const anchor = nearAnchors[i];
+        const ab = getBox(anchor);
+        for (let j = 0; j < controls.length; j += 1) {
+          const ctrl = controls[j];
+          const cb = controlBox(ctrl);
+          if (cb.width <= 0 || cb.height <= 0) continue;
+          // Avoid matching a huge outer container wrapping the anchor + whole form.
+          if (isDescendantOf(anchor, ctrl) && cb.width > Math.max(ab.width * 3, 400) && cb.height > 120) {
+            continue;
+          }
+          const d = rectDist(cb, ab);
+          if (d > 240) continue;
+          let score = d;
+          const sameRow = Math.abs(cb.cy - ab.cy) <= Math.max(30, ab.height * 1.4, cb.height * 0.9);
+          if (sameRow) score -= 25;
+          if (shareTightContainer(anchor, ctrl)) score -= 35;
+          if ((actionHint === "check" || actionHint === "uncheck") && isCheckboxLike(ctrl)) score -= 45;
+          if ((actionHint === "fill" || actionHint === "type") && !isEditableControl(ctrl)) score += 200;
+          if (actionHint === "upload" && isFileInputNode(ctrl)) score -= 80;
+          if (score < bestScore) {
+            bestScore = score;
+            bestEl = ctrl;
+          }
+        }
+      }
+      if (bestEl) return { el: bestEl };
+      // Fallback: if the anchor itself is inside a clickable container, promote it.
+      for (let i = 0; i < nearAnchors.length; i += 1) {
+        const promoted = promoteToClickable(nearAnchors[i]);
+        if (promoted && isInteractiveEl(promoted)) return { el: promoted };
+      }
+      return { el: null };
+    }
+
+    return { el: null };
   };
 `;
 
@@ -57,14 +658,356 @@ const SCROLL_AND_CENTER_SNIPPET = `
   };
 `;
 
-export function buildSelectorLocateScript(selector: string): string {
-  return `() => {
-  const selector = ${JSON.stringify(selector)};
-  ${FIND_ELEMENT_SNIPPET}
-  ${SCROLL_AND_CENTER_SNIPPET}
-  const found = findBySelector(selector);
+function buildLocatorPreamble(target: string | DomTargetLocator, actionHint: DomActionHint): string {
+  const locator = normalizeTargetLocator(target);
+  const selectorLine =
+    locator.selector !== undefined ? `  const selector = ${JSON.stringify(locator.selector)};\n` : "";
+  return `${selectorLine}  const locator = ${JSON.stringify(locator)};
+  const actionHint = ${JSON.stringify(actionHint)};
+  ${RESOLVE_TARGET_SNIPPET}
+  const found = resolveTarget(locator, actionHint);
   if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };
-  if (!found.el) return { ok: false, reason: "not_found" };
+  if (!found.el) return { ok: false, reason: "not_found" };`;
+}
+
+/**
+ * Fast, fixed, bounded DOM scan executed alongside `take_snapshot` to discover
+ * non-ARIA interactive SPA controls (cursor:pointer widgets, contenteditable
+ * editors, tabindex>=0, explicit onclick) and hidden/visible `<input type="file">`.
+ *
+ * Prunes redundant inner wrappers via 99% parent-bounds containment deduplication
+ * and caps output to `maxNodes` (default 200). Stamps `data-any-ref="dom-N"` on
+ * each surviving element so `act --ref @eN` routes directly via `[data-any-ref]`.
+ */
+export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {}): string {
+  const rawMax = options.maxNodes ?? 200;
+  const maxNodes = Number.isFinite(rawMax) ? Math.max(1, Math.min(500, Math.trunc(rawMax))) : 200;
+  return `() => {
+  const maxNodes = ${JSON.stringify(maxNodes)};
+  const SKIP_TAGS = new Set([
+    "HTML", "BODY", "HEAD", "SCRIPT", "STYLE", "META", "LINK", "NOSCRIPT", "TEMPLATE", "BR", "HR"
+  ]);
+  const SVG_CHILD_TAGS = new Set([
+    "PATH", "G", "CIRCLE", "RECT", "LINE", "POLYGON", "POLYLINE", "ELLIPSE", "USE", "DEFS", "SYMBOL", "STOP"
+  ]);
+  const NATIVE_INTERACTIVE_TAGS = new Set([
+    "BUTTON", "SELECT", "TEXTAREA", "OPTION"
+  ]);
+  const KNOWN_INTERACTIVE_ROLES = new Set([
+    "button", "link", "textbox", "searchbox", "checkbox", "radio", "switch",
+    "slider", "spinbutton", "combobox", "listbox", "option", "menuitem",
+    "menuitemcheckbox", "menuitemradio", "tab", "treeitem"
+  ]);
+  const norm = (raw) => String(raw || "").replace(/\\s+/g, " ").trim();
+  const clip = (raw, limit = 120) => {
+    const s = norm(raw);
+    return s.length > limit ? s.slice(0, limit - 1) + "…" : s;
+  };
+  const getParent = (el) => {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    if (typeof el.getRootNode === "function") {
+      const root = el.getRootNode();
+      if (root && root.host) return root.host;
+    }
+    return null;
+  };
+  const getChildren = (node) => {
+    if (!node) return [];
+    if (node.children && typeof node.children.length === "number") return Array.from(node.children);
+    if (node.childNodes && typeof node.childNodes.length === "number") {
+      return Array.from(node.childNodes).filter((c) => c && c.nodeType === 1);
+    }
+    return [];
+  };
+  const styleCache = new WeakMap();
+  const getStyle = (el) => {
+    if (!el || typeof window.getComputedStyle !== "function") return null;
+    if (styleCache.has(el)) return styleCache.get(el);
+    const s = window.getComputedStyle(el);
+    styleCache.set(el, s);
+    return s;
+  };
+  const isContentEditableEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable === true) return true;
+    const attr = typeof el.getAttribute === "function" ? el.getAttribute("contenteditable") : null;
+    return attr === "" || attr === "true" || attr === "plaintext-only";
+  };
+  const isHiddenEl = (el, style, rect) => {
+    if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) return true;
+    if (style) {
+      if (style.display === "none" || style.visibility === "hidden") return true;
+      const op = parseFloat(style.opacity || "1");
+      if (!Number.isNaN(op) && op <= 0) return true;
+    }
+    if (!rect || rect.width <= 0 || rect.height <= 0) return true;
+    return false;
+  };
+  const readAriaLabelledBy = (el) => {
+    const ids = typeof el.getAttribute === "function" ? el.getAttribute("aria-labelledby") : null;
+    if (!ids) return "";
+    const root = typeof el.getRootNode === "function" ? el.getRootNode() : document;
+    const parts = [];
+    for (const id of ids.trim().split(/\\s+/)) {
+      const refEl = (root && typeof root.getElementById === "function" ? root.getElementById(id) : null) ||
+        (typeof document.getElementById === "function" ? document.getElementById(id) : null);
+      if (refEl) {
+        const t = norm(refEl.innerText || refEl.textContent || "");
+        if (t) parts.push(t);
+      }
+    }
+    return parts.join(" ");
+  };
+  const readOwnText = (el) => {
+    const elRect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    const kids = getChildren(el);
+    if (elRect && elRect.width > 0 && elRect.height > 0 && kids.length > 0) {
+      const elRight = typeof elRect.right === "number" ? elRect.right : elRect.left + elRect.width;
+      const elBottom = typeof elRect.bottom === "number" ? elRect.bottom : elRect.top + elRect.height;
+      const isOutside = (kid) => {
+        const kr = typeof kid.getBoundingClientRect === "function" ? kid.getBoundingClientRect() : null;
+        if (!kr || kr.width <= 0 || kr.height <= 0) return false;
+        const krRight = typeof kr.right === "number" ? kr.right : kr.left + kr.width;
+        const krBottom = typeof kr.bottom === "number" ? kr.bottom : kr.top + kr.height;
+        const iw = Math.max(0, Math.min(elRight, krRight) - Math.max(elRect.left, kr.left));
+        const ih = Math.max(0, Math.min(elBottom, krBottom) - Math.max(elRect.top, kr.top));
+        return iw * ih === 0;
+      };
+      if (kids.some(isOutside)) {
+        const parts = [];
+        for (let i = 0; i < kids.length; i += 1) {
+          if (isOutside(kids[i])) continue;
+          const t = norm(kids[i].innerText || kids[i].textContent || "");
+          if (t) parts.push(t);
+        }
+        if (parts.length > 0) return norm(parts.join(" "));
+      }
+    }
+    const inner = typeof el.innerText === "string" ? el.innerText : "";
+    const content = typeof el.textContent === "string" ? el.textContent : "";
+    return norm(inner.length > 0 ? inner : content);
+  };
+  const readNearbyLabel = (el, isFile) => {
+    if (typeof el.getAttribute === "function") {
+      const id = el.getAttribute("id");
+      if (id && typeof document.querySelector === "function") {
+        try {
+          const lbl = document.querySelector('label[for="' + id.replace(/"/g, '\\\\"') + '"]');
+          if (lbl) {
+            const t = readOwnText(lbl);
+            if (t) return t;
+          }
+        } catch {}
+      }
+    }
+    if (typeof el.closest === "function") {
+      const wrapLabel = el.closest("label");
+      if (wrapLabel && wrapLabel !== el) {
+        const t = readOwnText(wrapLabel);
+        if (t && t.length <= 100) return t;
+      }
+      if (isFile) {
+        const uploadBox = el.closest('.el-upload, .ant-upload, [class*="upload"]');
+        if (uploadBox && uploadBox !== el) {
+          const t = readOwnText(uploadBox);
+          if (t && t.length <= 80) return t;
+        }
+      }
+    }
+    const siblings = [el.nextElementSibling, el.previousElementSibling];
+    for (let i = 0; i < siblings.length; i += 1) {
+      const sib = siblings[i];
+      if (!sib || sib.nodeType !== 1) continue;
+      const sTag = (sib.tagName || "").toUpperCase();
+      if (sTag === "INPUT" || sTag === "BUTTON" || sTag === "SELECT" || sTag === "TEXTAREA") continue;
+      const sStyle = getStyle(sib);
+      if (sStyle && sStyle.cursor === "pointer") continue;
+      const t = readOwnText(sib);
+      if (t && t.length <= 80) return t;
+    }
+    return "";
+  };
+  const extractName = (el, isFile, hidden) => {
+    const aria = typeof el.getAttribute === "function" ? norm(el.getAttribute("aria-label") || "") : "";
+    const labelled = norm(readAriaLabelledBy(el));
+    const placeholder = typeof el.getAttribute === "function"
+      ? norm(el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || "")
+      : "";
+    const title = typeof el.getAttribute === "function" ? norm(el.getAttribute("title") || "") : "";
+    const ownText = isFile ? "" : readOwnText(el);
+    let base = aria || labelled || placeholder || title || ownText;
+    if (!base) {
+      base = readNearbyLabel(el, isFile);
+    }
+    if (!base && isFile && typeof el.getAttribute === "function") {
+      base = norm(el.getAttribute("name") || el.getAttribute("accept") || "");
+    }
+    if (isFile) {
+      const label = clip(base || "file", 100);
+      return hidden ? (label + " (hidden)") : label;
+    }
+    return clip(base, 120);
+  };
+
+  const root = document.body || document.documentElement;
+  if (!root) return { ok: true, items: [] };
+
+  const all = [];
+  const stack = [root];
+  const MAX_VISIT = 10000;
+  while (stack.length > 0 && all.length < MAX_VISIT) {
+    const cur = stack.pop();
+    if (!cur || cur.nodeType !== 1) continue;
+    all.push(cur);
+    if (cur.shadowRoot) {
+      const sKids = getChildren(cur.shadowRoot);
+      for (let i = sKids.length - 1; i >= 0; i -= 1) stack.push(sKids[i]);
+    }
+    const kids = getChildren(cur);
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+
+  // Clear stale data-any-ref markers so refs map 1:1 to this snapshot.
+  for (let i = 0; i < all.length; i += 1) {
+    const el = all[i];
+    if (typeof el.hasAttribute === "function" && el.hasAttribute("data-any-ref")) {
+      try { el.removeAttribute("data-any-ref"); } catch {}
+    }
+  }
+
+  const selectedRects = new WeakMap();
+  const items = [];
+  let seq = 0;
+
+  for (let i = 0; i < all.length && items.length < maxNodes; i += 1) {
+    const el = all[i];
+    const tag = (el.tagName || "").toUpperCase();
+    if (SKIP_TAGS.has(tag)) continue;
+
+    const isFileInput = tag === "INPUT" && String(el.type || "").toLowerCase() === "file";
+    const style = getStyle(el);
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+
+    if (isFileInput) {
+      const hidden = isHiddenEl(el, style, rect);
+      const refId = "dom-" + (++seq);
+      try { el.setAttribute("data-any-ref", refId); } catch {}
+      const name = extractName(el, true, hidden);
+      const entry = {
+        refId,
+        role: "file-input",
+        name,
+        hidden,
+        tagName: tag
+      };
+      if (rect && rect.width > 0 && rect.height > 0) {
+        entry.rect = {
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height)
+        };
+      }
+      items.push(entry);
+      continue;
+    }
+
+    if (isHiddenEl(el, style, rect)) continue;
+
+    // Skip standard visible native controls that CDP AXTree already exposes cleanly.
+    if (NATIVE_INTERACTIVE_TAGS.has(tag)) continue;
+    if (tag === "INPUT") continue;
+    if (tag === "A" && typeof el.hasAttribute === "function" && el.hasAttribute("href")) continue;
+
+    const explicitRole = typeof el.getAttribute === "function"
+      ? String(el.getAttribute("role") || "").trim().toLowerCase()
+      : "";
+    const hasExplicitOnClick = typeof el.hasAttribute === "function" && el.hasAttribute("onclick");
+    if (SVG_CHILD_TAGS.has(tag) && !hasExplicitOnClick && explicitRole === "") continue;
+
+    const parent = getParent(el);
+    const editableSelf = isContentEditableEl(el);
+    const editableRoot = editableSelf && !(parent && isContentEditableEl(parent));
+    const hasTabIndex = typeof el.hasAttribute === "function" && el.hasAttribute("tabindex")
+      && parseInt(el.getAttribute("tabindex") || "", 10) >= 0;
+    const parentStyle = parent ? getStyle(parent) : null;
+    const hasNonInheritedPointer = !!(style && style.cursor === "pointer" && (!parentStyle || parentStyle.cursor !== "pointer"));
+
+    if (!editableRoot && !hasNonInheritedPointer && !hasTabIndex && !hasExplicitOnClick) continue;
+
+    const box = {
+      left: rect.left,
+      top: rect.top,
+      right: typeof rect.right === "number" ? rect.right : rect.left + rect.width,
+      bottom: typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height,
+      width: rect.width,
+      height: rect.height
+    };
+    const isDistinctControl = editableRoot || explicitRole !== "";
+
+    // 99% parent-bounds containment deduplication: prune redundant clickable
+    // wrappers nested >=99% inside an already-selected clickable ancestor.
+    if (!isDistinctControl) {
+      const cArea = box.width * box.height;
+      let redundant = false;
+      let anc = parent;
+      while (anc) {
+        const pBox = selectedRects.get(anc);
+        if (pBox && cArea > 0) {
+          const ix1 = Math.max(box.left, pBox.left);
+          const iy1 = Math.max(box.top, pBox.top);
+          const ix2 = Math.min(box.right, pBox.right);
+          const iy2 = Math.min(box.bottom, pBox.bottom);
+          const interW = Math.max(0, ix2 - ix1);
+          const interH = Math.max(0, iy2 - iy1);
+          if ((interW * interH) / cArea >= 0.99) {
+            redundant = true;
+            break;
+          }
+        }
+        anc = getParent(anc);
+      }
+      if (redundant) continue;
+    }
+
+    const refId = "dom-" + (++seq);
+    try { el.setAttribute("data-any-ref", refId); } catch {}
+    selectedRects.set(el, box);
+
+    let role = "clickable";
+    if (editableRoot) role = "textbox";
+    else if (explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole)) role = explicitRole;
+    else if (typeof el.getAttribute === "function" && el.getAttribute("aria-checked") !== null) role = "checkbox";
+
+    const name = extractName(el, false, false);
+    const entry = {
+      refId,
+      role,
+      ...(name !== "" ? { name } : {}),
+      ...(editableRoot ? { editable: true } : {}),
+      rect: {
+        x: Math.round(box.left),
+        y: Math.round(box.top),
+        width: Math.round(box.width),
+        height: Math.round(box.height)
+      },
+      tagName: tag
+    };
+    items.push(entry);
+  }
+
+  return { ok: true, items };
+}`;
+}
+
+export function buildSelectorLocateScript(
+  target: string | DomTargetLocator,
+  actionHint: DomActionHint = "click"
+): string {
+  return `() => {
+${buildLocatorPreamble(target, actionHint)}
+  ${SCROLL_AND_CENTER_SNIPPET}
   const box = scrollAndCenter(found.el);
   return {
     ok: true,
@@ -77,17 +1020,13 @@ export function buildSelectorLocateScript(selector: string): string {
 }
 
 export function buildSelectorPointerActionScript(
-  selector: string,
+  target: string | DomTargetLocator,
   action: "click" | "dblclick" | "hover" | "focus"
 ): string {
   return `() => {
-  const selector = ${JSON.stringify(selector)};
   const action = ${JSON.stringify(action)};
-  ${FIND_ELEMENT_SNIPPET}
+${buildLocatorPreamble(target, action)}
   ${SCROLL_AND_CENTER_SNIPPET}
-  const found = findBySelector(selector);
-  if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };
-  if (!found.el) return { ok: false, reason: "not_found" };
   const el = found.el;
   const box = scrollAndCenter(el);
   const commonInit = { bubbles: true, cancelable: true, composed: true, clientX: box.x, clientY: box.y };
@@ -151,13 +1090,13 @@ export function buildElementFocusScript(): string {
 }
 
 export function buildDomFillScript(
-  selector: string | null,
+  target: string | DomTargetLocator | null,
   value: string,
   mode: "fill" | "type"
 ): string {
-  const header = selector === null
+  const header = target === null
     ? `(rootEl) => {\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
-    : `() => {\n  const selector = ${JSON.stringify(selector)};\n  ${FIND_ELEMENT_SNIPPET}\n  const found = findBySelector(selector);\n  if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };\n  if (!found.el) return { ok: false, reason: "not_found" };\n  const el = found.el;`;
+    : `() => {\n${buildLocatorPreamble(target, mode)}\n  const el = found.el;`;
 
   return `${header}
   const value = ${JSON.stringify(value)};
@@ -331,10 +1270,13 @@ export function buildDomFillScript(
 }`;
 }
 
-export function buildDomSelectScript(selector: string | null, value: string): string {
-  const header = selector === null
+export function buildDomSelectScript(
+  target: string | DomTargetLocator | null,
+  value: string
+): string {
+  const header = target === null
     ? `(rootEl) => {\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
-    : `() => {\n  const selector = ${JSON.stringify(selector)};\n  ${FIND_ELEMENT_SNIPPET}\n  const found = findBySelector(selector);\n  if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };\n  if (!found.el) return { ok: false, reason: "not_found" };\n  const el = found.el;`;
+    : `() => {\n${buildLocatorPreamble(target, "select")}\n  const el = found.el;`;
 
   return `${header}
   const desired = ${JSON.stringify(value)};
@@ -373,7 +1315,7 @@ export function buildDomSelectScript(selector: string | null, value: string): st
   if (desired.trim() !== "" && typeof el.querySelectorAll === "function") {
     const wanted = desired.trim();
     const wantedLower = wanted.toLowerCase();
-    const items = Array.from(el.querySelectorAll('[role="option"], option, li, .el-select-dropdown__item, .ant-select-item-option'));
+    const items = Array.from(el.querySelectorAll('[role="option"], option, li, .option, .el-select-dropdown__item, .ant-select-item-option'));
     const match =
       items.find((item) => (item.textContent || "").trim() === wanted) ||
       items.find((item) => (item.textContent || "").trim().toLowerCase() === wantedLower);
@@ -388,10 +1330,13 @@ export function buildDomSelectScript(selector: string | null, value: string): st
 }`;
 }
 
-export function buildDomToggleScript(selector: string | null, desired: boolean): string {
-  const header = selector === null
+export function buildDomToggleScript(
+  target: string | DomTargetLocator | null,
+  desired: boolean
+): string {
+  const header = target === null
     ? `(rootEl) => {\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
-    : `() => {\n  const selector = ${JSON.stringify(selector)};\n  ${FIND_ELEMENT_SNIPPET}\n  const found = findBySelector(selector);\n  if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };\n  if (!found.el) return { ok: false, reason: "not_found" };\n  const el = found.el;`;
+    : `() => {\n${buildLocatorPreamble(target, desired ? "check" : "uncheck")}\n  const el = found.el;`;
 
   return `${header}
   const desired = ${JSON.stringify(desired)};
@@ -430,8 +1375,11 @@ export function buildDomToggleScript(selector: string | null, desired: boolean):
 }`;
 }
 
-export function buildPrepareUploadScript(selector: string | null, marker: string): string {
-  const resolveSnippet = selector === null
+export function buildPrepareUploadScript(
+  target: string | DomTargetLocator | null,
+  marker: string
+): string {
+  const resolveSnippet = target === null
     ? `(rootEl) => {
   if (!rootEl) return { ok: false, reason: "not_found" };
   const findFileInput = (start) => {
@@ -462,11 +1410,7 @@ export function buildPrepareUploadScript(selector: string | null, marker: string
   const el = findFileInput(rootEl);
   if (!el) return { ok: false, reason: "no_file_input" };`
     : `() => {
-  const selector = ${JSON.stringify(selector)};
-  ${FIND_ELEMENT_SNIPPET}
-  const found = findBySelector(selector);
-  if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };
-  if (!found.el) return { ok: false, reason: "not_found" };
+${buildLocatorPreamble(target, "upload")}
   let el = found.el;
   const isDirectFile = el.tagName && el.tagName.toUpperCase() === "INPUT" && String(el.type || "").toLowerCase() === "file";
   if (!isDirectFile && typeof el.querySelector === "function") {

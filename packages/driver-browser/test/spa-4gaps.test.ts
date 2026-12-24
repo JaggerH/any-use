@@ -452,7 +452,7 @@ describe("Fix 2: Reliable background fill on [contenteditable='true'] rich-text 
     expect(r1.sideEffectDelivered).toBe("yes");
     expect(r1.data).toMatchObject({ tool: "evaluate_script", fieldKind: "contenteditable", verified: true });
     expect(calls.filter((c) => c.name === "fill")).toHaveLength(0);
-    expect(calls.find((c) => c.name === "evaluate_script")?.args).toMatchObject({ pageId: 7, args: ["1_1"] });
+    expect(calls.filter((c) => c.name === "evaluate_script").at(-1)?.args).toMatchObject({ pageId: 7, args: ["1_1"] });
 
     // @e2 is textbox -> tries native fill, gets non-input error, automatically falls back to evaluate_script with args: ["1_2"].
     const r2 = await driver.act(target, { kind: "fill", ref: "@e2", text: "Fallback text" });

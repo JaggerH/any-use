@@ -160,7 +160,26 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
           .string()
           .describe("Action kind: click, dblclick, type, fill, select, check, uncheck, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload"),
         ref: z.string().optional().describe("@eN ref from the latest any_snapshot"),
-        text: z.string().optional().describe("Text to type/fill"),
+        text: z
+          .string()
+          .optional()
+          .describe("Text to type/fill/select, or visible-text locator for click/dblclick/hover/focus/check/uncheck/upload"),
+        matchText: z
+          .string()
+          .optional()
+          .describe("Explicit visible-text locator (usable on all browser actions including fill/type/select without colliding with input text)"),
+        label: z
+          .string()
+          .optional()
+          .describe("Semantic label locator (<label>, aria-label, aria-labelledby, or visual proximity for unlinked SPA labels)"),
+        placeholder: z
+          .string()
+          .optional()
+          .describe("Semantic placeholder locator ([placeholder], [data-placeholder], or custom SPA dropdown placeholder text)"),
+        near: z
+          .string()
+          .optional()
+          .describe("Proximity anchor text to locate the nearest interactive control or disambiguate multiple matches"),
         url: z.string().optional().describe("URL for navigate/goto/open"),
         key: z.string().optional().describe("Key name for press (Enter, Tab, Escape, ...)"),
         direction: z.enum(["up", "down", "left", "right"]).optional().describe("Scroll direction"),
@@ -179,6 +198,10 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         kind: args.kind,
         ref: args.ref,
         text: args.text,
+        matchText: args.matchText,
+        label: args.label,
+        placeholder: args.placeholder,
+        near: args.near,
         url: args.url,
         key: args.key,
         direction: args.direction,

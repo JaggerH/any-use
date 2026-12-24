@@ -379,11 +379,13 @@ Commands:
   snapshot <target> [-i|--interactive] [--compact] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--no-cache] [--json] [--mock]
       Print the accessibility tree with @eN refs; --root limits to one subtree; --max-depth prunes deep subtrees; incremental treeDiff on repeat calls.
 
-  act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--url <url>] [--key <key>]
+  act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--value <text>] [--match-text <text>]
+      [--label <label>] [--placeholder <text>] [--near <text>] [--url <url>] [--key <key>]
       [--direction up|down|left|right] [--amount <px>] [--expression <js>] [--file <path>]...
       [--selector <css>] [--allow-eval] [--upload-dir <dir>]... [--foreground] [--json] [--mock]
       Atomic action: click, dblclick, right-click, type, fill, select, check, uncheck, press, key, scroll,
       navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload.
+      Semantic locators (browser): --label, --placeholder, --near, --match-text (and --text on click/dblclick/hover/focus/check/uncheck/upload; on fill/type/select --text is input value, or pass --text <locator> --value <input>).
 
   batch <target> --steps '<json>' [--session <id>] [--foreground] [--continue-on-error]
       [--allow-eval] [--upload-dir <dir>]... [--json] [--mock]
@@ -630,6 +632,11 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     ...COMMON_TARGET_SPECS,
     { name: "ref", type: "string" },
     { name: "text", type: "string" },
+    { name: "value", type: "string" },
+    { name: "match-text", type: "string" },
+    { name: "label", type: "string" },
+    { name: "placeholder", type: "string" },
+    { name: "near", type: "string" },
     { name: "url", type: "string" },
     { name: "key", type: "string" },
     { name: "direction", type: "string" },
@@ -687,10 +694,29 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   try {
     const expression = getString(parsed, "expression");
     const selector = getString(parsed, "selector");
+    const rawText = getString(parsed, "text");
+    const rawValue = getString(parsed, "value");
+    const rawMatchText = getString(parsed, "match-text");
+    const label = getString(parsed, "label");
+    const placeholder = getString(parsed, "placeholder");
+    const near = getString(parsed, "near");
+    const isValueCarryingKind = kind === "fill" || kind === "type" || kind === "select";
+    let text = rawText;
+    let matchText = rawMatchText;
+    if (isValueCarryingKind && rawValue !== undefined) {
+      if (rawText !== undefined && matchText === undefined) {
+        matchText = rawText;
+      }
+      text = rawValue;
+    }
     const envelope = await router.act(target, {
       kind,
       ref: getString(parsed, "ref"),
-      text: getString(parsed, "text"),
+      text,
+      ...(matchText !== undefined ? { matchText } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(placeholder !== undefined ? { placeholder } : {}),
+      ...(near !== undefined ? { near } : {}),
       url: getString(parsed, "url"),
       key: getString(parsed, "key"),
       ...(direction !== undefined ? { direction: direction as "up" | "down" | "left" | "right" } : {}),

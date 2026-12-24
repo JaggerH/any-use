@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { SnapshotView } from "@any-use/core";
-import { runCli, type CliIO } from "../src/index.js";
+import { AnyRouter, createMockRouter, type SnapshotView } from "@any-use/core";
+import { createBrowserDriver } from "@any-use/driver-browser";
+import { RemoteDriverProxy, RemoteRelayClient, startRelayServer } from "@any-use/relay";
+import { RemoteAwareDriver, attachRelayTargetsProvider, runCli, type CliIO } from "../src/index.js";
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -191,5 +193,115 @@ describe("CLI act browser primitives (--expression, --file, --selector)", () => 
     ).toBe(1);
     const missingFiles = parse(uploadCtx.stdout());
     expect(missingFiles.error?.code).toBe("invalid_argument");
+  });
+
+  it("supports semantic locators (--text, --match-text, --value, --label, --placeholder, --near) without breaking fill/type --text", async () => {
+    const ctx = context();
+
+    // Pointer/toggle actions use --text, --placeholder, --near, --label directly as locators
+    expect(await ctx.run(["act", "browser:chrome:1", "click", "--text", "提交", "--mock", "--json"])).toBe(0);
+    expect(parse<{ data?: { text?: string } }>(ctx.stdout()).data?.data).toMatchObject({ text: "提交" });
+
+    expect(
+      await ctx.run(["act", "browser:chrome:1", "click", "--placeholder", "请选择业务名称", "--mock", "--json"])
+    ).toBe(0);
+    expect(parse<{ data?: { placeholder?: string } }>(ctx.stdout()).data?.data).toMatchObject({
+      placeholder: "请选择业务名称"
+    });
+
+    expect(
+      await ctx.run(["act", "browser:chrome:1", "check", "--near", "已阅读并同意遵守", "--mock", "--json"])
+    ).toBe(0);
+    expect(parse<{ data?: { near?: string; checked?: boolean } }>(ctx.stdout()).data?.data).toMatchObject({
+      near: "已阅读并同意遵守",
+      checked: true
+    });
+
+    // fill/type/select keep --text as input value when paired with --label/--placeholder/--near/--match-text
+    expect(
+      await ctx.run(["act", "browser:chrome:1", "fill", "--label", "漏洞标题", "--text", "越权读取", "--mock", "--json"])
+    ).toBe(0);
+    expect(parse<{ data?: { label?: string; text?: string } }>(ctx.stdout()).data?.data).toMatchObject({
+      label: "漏洞标题",
+      text: "越权读取"
+    });
+
+    expect(
+      await ctx.run(["act", "browser:chrome:1", "fill", "--match-text", "请输入内容", "--text", "复现步骤", "--mock", "--json"])
+    ).toBe(0);
+    expect(parse<{ data?: { matchText?: string; text?: string } }>(ctx.stdout()).data?.data).toMatchObject({
+      matchText: "请输入内容",
+      text: "复现步骤"
+    });
+
+    // Passing BOTH --text and --value on fill/type/select disambiguates --text as locator and --value as input
+    expect(
+      await ctx.run(["act", "browser:chrome:1", "fill", "--text", "请输入内容", "--value", "Hello Value", "--mock", "--json"])
+    ).toBe(0);
+    expect(parse<{ data?: { matchText?: string; text?: string } }>(ctx.stdout()).data?.data).toMatchObject({
+      matchText: "请输入内容",
+      text: "Hello Value"
+    });
+
+    expect(
+      await ctx.run(["act", "browser:chrome:1", "select", "--label", "危害等级", "--text", "高危", "--mock", "--json"])
+    ).toBe(0);
+    expect(parse<{ data?: { label?: string; value?: string } }>(ctx.stdout()).data?.data).toMatchObject({
+      label: "危害等级",
+      value: "高危"
+    });
+
+    expect(
+      await ctx.run(["act", "browser:chrome:1", "upload", "--label", "附件", "--file", "/tmp/poc.png", "--mock", "--json"])
+    ).toBe(0);
+    expect(parse<{ data?: { label?: string; paths?: string[] } }>(ctx.stdout()).data?.data).toMatchObject({
+      label: "附件",
+      paths: ["/tmp/poc.png"]
+    });
+
+    // fill with ONLY --text (no locator) still fails with invalid_argument!
+    expect(await ctx.run(["act", "browser:chrome:1", "fill", "--text", "orphan-value", "--mock", "--json"])).toBe(1);
+    expect(parse(ctx.stdout()).error?.code).toBe("invalid_argument");
+  });
+
+  it("never invokes local BrowserDriver.detect() / capabilities() on remote:* snapshot, act, or batch", async () => {
+    const running = await startRelayServer(createMockRouter({ asyncDelayMs: 1 }), {
+      token: "phase-a-remote-token",
+      host: "127.0.0.1",
+      port: 0,
+      env: {}
+    });
+    cleanups.push(() => {
+      void running.close();
+    });
+
+    let detectCalls = 0;
+    const localBrowser = createBrowserDriver({
+      detect: async () => {
+        detectCalls += 1;
+        return { agentBrowser: false, chromeDevtoolsMcp: false };
+      }
+    });
+    const client = new RemoteRelayClient({
+      hosts: { cortana: { baseUrl: running.url, token: "phase-a-remote-token" } }
+    });
+    const proxy = new RemoteDriverProxy(client);
+    const router = new AnyRouter();
+    attachRelayTargetsProvider(router, { env: {} }, { cortana: { url: running.url, token: "phase-a-remote-token" } }, proxy);
+    router.registerDriver(new RemoteAwareDriver(localBrowser, proxy));
+    cleanups.push(() => {
+      void router.close();
+    });
+
+    const remote = "remote:cortana/browser:chrome:1";
+    const snap = await router.snapshot(remote, { fullTree: true });
+    expect(snap.ok).toBe(true);
+    const act = await router.act(remote, { kind: "click", text: "Accept cookies" });
+    expect(act.ok).toBe(true);
+    const batch = await router.batch(remote, {
+      steps: [{ op: "act", request: { kind: "click", label: "Submit order" } }]
+    });
+    expect(batch.ok).toBe(true);
+    expect(detectCalls).toBe(0);
   });
 });

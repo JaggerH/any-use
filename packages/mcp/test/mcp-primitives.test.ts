@@ -56,7 +56,49 @@ describe("any_act browser primitive parameters (MCP)", () => {
     const properties = (act?.inputSchema as { properties?: Record<string, { type?: string }> }).properties;
     expect(properties?.expression?.type).toBe("string");
     expect(properties?.selector?.type).toBe("string");
+    expect(properties?.matchText?.type).toBe("string");
+    expect(properties?.label?.type).toBe("string");
+    expect(properties?.placeholder?.type).toBe("string");
+    expect(properties?.near?.type).toBe("string");
     expect(properties?.paths?.type).toBe("array");
+  });
+
+  it("forwards semantic locators (text/matchText/label/placeholder/near) on any_act", async () => {
+    const client = await connect();
+    const target = "browser:chrome:1";
+
+    const clickText = parseToolResult(
+      await client.callTool({ name: "any_act", arguments: { target, kind: "click", text: "提交" } })
+    );
+    expect(clickText.ok).toBe(true);
+    expect(clickText.data?.data).toMatchObject({ text: "提交" });
+
+    const fillLabel = parseToolResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: { target, kind: "fill", label: "漏洞标题", text: "越权读取" }
+      })
+    );
+    expect(fillLabel.ok).toBe(true);
+    expect(fillLabel.data?.data).toMatchObject({ label: "漏洞标题", text: "越权读取" });
+
+    const clickPlaceholder = parseToolResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: { target, kind: "click", placeholder: "请选择业务名称" }
+      })
+    );
+    expect(clickPlaceholder.ok).toBe(true);
+    expect(clickPlaceholder.data?.data).toMatchObject({ placeholder: "请选择业务名称" });
+
+    const checkNear = parseToolResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: { target, kind: "check", near: "已阅读并同意遵守", matchText: "同意" }
+      })
+    );
+    expect(checkNear.ok).toBe(true);
+    expect(checkNear.data?.data).toMatchObject({ near: "已阅读并同意遵守", matchText: "同意" });
   });
 
   it("forwards tab-open, eval, upload and tab-close end-to-end", async () => {

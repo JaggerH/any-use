@@ -180,3 +180,11 @@ export function formatTarget(target: ParsedTarget): string {
 export function canonicalizeTarget(raw: string): string {
   return formatTarget(parseTarget(raw));
 }
+
+/** Return true when a raw or parsed target addresses a remote relay (`remote:<host>/...`). */
+export function isRemoteTarget(target: string | ParsedTarget): boolean {
+  if (typeof target === "string") {
+    return target.trim().startsWith("remote:");
+  }
+  return target.remote !== undefined;
+}

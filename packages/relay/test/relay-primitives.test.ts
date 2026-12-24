@@ -125,11 +125,24 @@ describe("relay forwarding of browser primitives", () => {
       await proxy.batch(remoteTarget, {
         steps: [
           { op: "act", request: { kind: "click", selector: ".vue-dropdown" } },
-          { op: "act", request: { kind: "fill", selector: '[contenteditable="true"]', text: "batch body" } }
+          { op: "act", request: { kind: "fill", selector: '[contenteditable="true"]', text: "batch body" } },
+          { op: "act", request: { kind: "click", placeholder: "请选择业务名称" } },
+          { op: "act", request: { kind: "fill", label: "漏洞标题", text: "Relay Semantic Title" } },
+          { op: "act", request: { kind: "check", near: "已阅读并同意遵守" } }
         ]
       })
     );
-    expect(selectorBatch.data?.completed).toBe(2);
+    expect(selectorBatch.data?.completed).toBe(5);
+
+    const semanticAct = unwrap(
+      await proxy.act(remoteTarget, { kind: "click", text: "确定", near: "删除确认" })
+    );
+    expect(semanticAct.data?.data).toMatchObject({ text: "确定", near: "删除确认" });
+
+    const semanticMatchText = unwrap(
+      await proxy.act(remoteTarget, { kind: "fill", matchText: "请输入详情", text: "内容" })
+    );
+    expect(semanticMatchText.data?.data).toMatchObject({ matchText: "请输入详情", text: "内容" });
   });
 
   it("gives /v1/screenshot a generous 40s default timeout and classifies HTTP timeouts as wait_timeout instead of target_offline", async () => {
