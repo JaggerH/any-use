@@ -197,6 +197,7 @@ const DESTRUCTIVE_CONTROL_NAME_RE = /\b(delete|remove|erase|drop|clear|reset|uni
 
 const SAFE_STALE_REF_RECOVERY_KINDS: ReadonlySet<string> = new Set([
   "click",
+  "dblclick",
   "right-click",
   "fill",
   "type",
@@ -618,6 +619,15 @@ export class BrowserDriver implements AnyDriver {
     const stored = this.snapshots.get(key);
     const started = this.clock.now();
     const upstreamRef = req.ref !== undefined ? this.resolveRef(browserTarget, req.ref) : undefined;
+    const targetNode =
+      req.ref !== undefined && stored !== undefined
+        ? indexInteractiveRefs(stored.nodes).get(req.ref.startsWith("@") ? req.ref : `@${req.ref}`)
+        : undefined;
+    const actContext = {
+      ...(stored?.rawText !== undefined ? { previousText: stored.rawText } : {}),
+      ...(targetNode?.editable === true ? { targetNodeEditable: true } : {}),
+      ...(targetNode?.role !== undefined ? { targetNodeRole: targetNode.role } : {})
+    };
     let activeReq = req;
     let activeUpstreamRef = upstreamRef;
     let rawResult: ActResult & BrowserActInternal;
@@ -627,7 +637,7 @@ export class BrowserDriver implements AnyDriver {
         browserTarget,
         activeReq,
         activeUpstreamRef,
-        stored?.rawText !== undefined ? { previousText: stored.rawText } : undefined,
+        Object.keys(actContext).length > 0 ? actContext : undefined,
       )) as ActResult & BrowserActInternal;
     } catch (error) {
       const recovered = await this.recoverStaleRef(adapter, browserTarget, activeReq, activeUpstreamRef, error, stored);

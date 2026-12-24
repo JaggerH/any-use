@@ -487,7 +487,7 @@ describe("BrowserDriver new primitives: chrome-devtools-mcp upstream", () => {
     });
 
     await expect(
-      driver.act(target, { kind: "upload", selector: "#file", paths: ["/tmp/a.pdf"] })
+      driver.act(target, { kind: "upload", paths: ["/tmp/a.pdf"] })
     ).rejects.toMatchObject({ code: "invalid_argument" });
     await expect(driver.act(target, { kind: "upload", ref: "@e1" })).rejects.toMatchObject({
       code: "invalid_argument"

@@ -2,6 +2,14 @@ import http from "node:http";
 import https from "node:https";
 import { AnyError } from "@any-use/core";
 
+export class RelayRequestTimeoutError extends Error {
+  readonly code = "ETIMEDOUT";
+  constructor(readonly timeoutMs: number) {
+    super(`Request timed out after ${timeoutMs}ms`);
+    this.name = "RelayRequestTimeoutError";
+  }
+}
+
 export interface KeepAlivePoolOptions {
   keepAliveMsecs?: number;
   maxSockets?: number;
@@ -122,7 +130,7 @@ export class HttpKeepAlivePool {
       const timeoutMs = options.timeoutMs ?? 0;
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
-          req.destroy(new Error("Request timed out"));
+          req.destroy(new RelayRequestTimeoutError(timeoutMs));
         }, timeoutMs);
         timer.unref?.();
       }
@@ -427,11 +435,21 @@ export class RelayWebSocketChannel {
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
           if (this.pending.delete(id)) {
+            const isHealth = path === "/health";
             settleReject(
-              new AnyError("target_offline", `Relay WebSocket request timed out after ${timeoutMs}ms.`, {
-                retryable: true,
-                sideEffectDelivered
-              })
+              new AnyError(
+                isHealth ? "target_offline" : "wait_timeout",
+                `Relay WebSocket request ${path} timed out after ${timeoutMs}ms.`,
+                {
+                  retryable: true,
+                  sideEffectDelivered,
+                  ...(isHealth
+                    ? {}
+                    : {
+                        hint: "The relay host may still be online while the remote operation stalled; retry or check relay health."
+                      })
+                }
+              )
             );
           }
         }, timeoutMs);

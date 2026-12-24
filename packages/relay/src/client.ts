@@ -26,7 +26,7 @@ import {
   type WaitResult
 } from "@any-use/core";
 import { LEGACY_RELAY_TOKEN_ENV, RELAY_DEFAULT_PORT, RELAY_TOKEN_ENV, type RelayHealth } from "./server.js";
-import { HttpKeepAlivePool, RelayWebSocketChannel } from "./transport.js";
+import { HttpKeepAlivePool, RelayRequestTimeoutError, RelayWebSocketChannel } from "./transport.js";
 
 export interface RemoteRelayEndpoint {
   baseUrl: string;
@@ -71,6 +71,20 @@ export interface RemoteDriverProxyOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** Generous HTTP timeout for /v1/screenshot so server-side capture caps (~20s) return structured wait_timeout before client abort. */
+export const RELAY_SCREENSHOT_TIMEOUT_MS = 40_000;
+
+function isRequestTimeoutError(error: unknown, timedOut: boolean): boolean {
+  if (timedOut) return true;
+  if (error instanceof RelayRequestTimeoutError) return true;
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ETIMEDOUT" || code === "ABORT_ERR") return true;
+    return /\b(?:request timed out|timed?\s*out)\b/i.test(error.message);
+  }
+  return false;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -175,6 +189,7 @@ export class RemoteRelayClient {
   private fetchImpl: typeof fetch;
   private defaultToken: string | undefined;
   private timeoutMs: number;
+  private screenshotTimeoutMs: number;
   private useCustomFetch: boolean;
   private pool: HttpKeepAlivePool | null;
   private channels = new Map<string, RelayWebSocketChannel>();
@@ -201,6 +216,7 @@ export class RemoteRelayClient {
         : readEnvWithFallback(RELAY_TOKEN_ENV, LEGACY_RELAY_TOKEN_ENV, options.env, true);
     this.defaultToken = tokenRaw !== undefined && tokenRaw !== "" ? tokenRaw : undefined;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.screenshotTimeoutMs = options.timeoutMs ?? RELAY_SCREENSHOT_TIMEOUT_MS;
   }
 
   private endpointFor(host: string, call?: RemoteCallOptions): RemoteRelayEndpoint {
@@ -269,7 +285,13 @@ export class RemoteRelayClient {
     if (this.useCustomFetch) {
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      if (timeoutMs > 0) timer = setTimeout(() => controller.abort(), timeoutMs);
+      let timedOut = false;
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs);
+      }
       const onExternalAbort = (): void => controller.abort();
       if (call?.signal !== undefined) {
         if (call.signal.aborted) controller.abort();
@@ -288,6 +310,18 @@ export class RemoteRelayClient {
         etag = response.headers.get("etag") ?? undefined;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (path !== "/health" && isRequestTimeoutError(error, timedOut)) {
+          throw new AnyError(
+            "wait_timeout",
+            `Relay request ${path} on host "${host}" timed out after ${timeoutMs}ms: ${message}`,
+            {
+              retryable: true,
+              sideEffectDelivered: path === "/v1/act" || path === "/v1/batch" ? "maybe" : "no",
+              hint: "The relay host may still be online while the remote operation stalled; retry or check relay health.",
+              cause: error
+            }
+          );
+        }
         throw new AnyError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
           retryable: true,
           sideEffectDelivered: "no",
@@ -315,6 +349,18 @@ export class RemoteRelayClient {
       } catch (error) {
         if (error instanceof AnyError) throw error;
         const message = error instanceof Error ? error.message : String(error);
+        if (path !== "/health" && isRequestTimeoutError(error, false)) {
+          throw new AnyError(
+            "wait_timeout",
+            `Relay request ${path} on host "${host}" timed out after ${timeoutMs}ms: ${message}`,
+            {
+              retryable: true,
+              sideEffectDelivered: path === "/v1/act" || path === "/v1/batch" ? "maybe" : "no",
+              hint: "The relay host may still be online while the remote operation stalled; retry or check relay health.",
+              cause: error
+            }
+          );
+        }
         throw new AnyError("target_offline", `Relay host "${host}" is unreachable at ${endpoint.baseUrl}: ${message}`, {
           retryable: true,
           sideEffectDelivered: "no",
@@ -476,7 +522,11 @@ export class RemoteRelayClient {
     target: string,
     req: ScreenshotRequest & { sessionId?: string } & RemoteCallOptions = {}
   ): Promise<AnyEnvelope<ScreenshotResult>> {
-    return this.requestEnvelope<ScreenshotResult>(host, "/v1/screenshot", { ...req, target }, req);
+    const call: RemoteCallOptions = {
+      ...req,
+      timeoutMs: req.timeoutMs ?? this.screenshotTimeoutMs
+    };
+    return this.requestEnvelope<ScreenshotResult>(host, "/v1/screenshot", { ...req, target }, call);
   }
 
   async session(host: string, req: SessionRequest & RemoteCallOptions): Promise<AnyEnvelope<SessionData>> {

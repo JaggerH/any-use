@@ -42,6 +42,16 @@ import {
   type McpToolResult,
   type WaitClock
 } from "./common.js";
+import {
+  buildDomFillScript,
+  buildDomSelectScript,
+  buildDomToggleScript,
+  buildElementFocusScript,
+  buildPrepareUploadScript,
+  buildRestoreUploadScript,
+  buildSelectorLocateScript,
+  buildSelectorPointerActionScript
+} from "./dom-helpers.js";
 
 export interface ChromeDevtoolsMcpCallerOptions {
   command?: string;
@@ -133,7 +143,8 @@ export function buildMcpRoots(uploadDirs?: readonly string[]): McpFilesystemRoot
 }
 
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
-const DEFAULT_SCREENSHOT_TIMEOUT_MS = 20_000;
+const DEFAULT_SELECT_PAGE_TIMEOUT_MS = 5_000;
+const DEFAULT_SCREENSHOT_TIMEOUT_MS = 15_000;
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000;
 const READ_ONLY_CDT_TOOLS: ReadonlySet<string> = new Set([
   "list_pages",
@@ -458,6 +469,69 @@ function extractCdtSnapshotNodes(result: McpToolResult): A11yNode[] | undefined 
  * returns numeric IDs, `select_page` takes `{ pageId, bringToFront? }`,
  * `wait_for` takes `text: string[]`, and `click` has no `button` property.
  */
+function findUidByMarker(nodes: A11yNode[], marker: string): string | undefined {
+  const walk = (list: A11yNode[], exact: boolean): string | undefined => {
+    for (const node of list) {
+      if (node.key !== undefined && node.name !== undefined) {
+        if (exact ? node.name === marker : node.name.includes(marker)) return node.key;
+      }
+      if (node.children !== undefined) {
+        const found = walk(node.children, exact);
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
+  };
+  return walk(nodes, true) ?? walk(nodes, false);
+}
+
+function isClickAtUnavailableError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /unknown tool|tool .*not found|not registered|experimentalvision|not enabled|method not found|unsupported/i.test(
+    msg
+  );
+}
+
+function isUploadProxyFailure(error: unknown): boolean {
+  if (error instanceof AnyError) {
+    if (
+      error.code === "permission_denied" ||
+      error.code === "challenge_detected" ||
+      error.code === "wait_timeout" ||
+      error.code === "target_offline"
+    ) {
+      return false;
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  return /failed to upload file|file chooser|could not accept the file|not a file input|element is not an <input>/i.test(
+    msg
+  );
+}
+
+function isNonNativeFillError(error: unknown): boolean {
+  if (error instanceof AnyError) {
+    if (
+      error.code === "stale_ref" ||
+      error.code === "not_found" ||
+      error.code === "permission_denied" ||
+      error.code === "challenge_detected" ||
+      error.code === "wait_timeout" ||
+      error.code === "target_offline"
+    ) {
+      return false;
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  return /not an <input>|not editable|cannot fill|failed to interact|element is not|non-input|contenteditable|cannot type/i.test(
+    msg
+  );
+}
+
+function normalizedSelector(req: ActRequest): string | undefined {
+  return typeof req.selector === "string" && req.selector.trim() !== "" ? req.selector.trim() : undefined;
+}
+
 export class ChromeDevtoolsMcpUpstream {
   private caller: McpToolCaller | undefined;
   private ownedCaller: (McpToolCaller & { close(): Promise<void> }) | undefined;
@@ -466,6 +540,8 @@ export class ChromeDevtoolsMcpUpstream {
   private readonly uploadDirs: readonly string[];
   private lastSelectedPageId?: number;
   private pageMeta = new Map<string, string>();
+  private clickAtAvailable: boolean | undefined;
+  private uploadMarkerSeq = 0;
 
   constructor(private readonly opts: ChromeDevtoolsMcpOptions) {
     this.caller = opts.caller;
@@ -535,6 +611,7 @@ export class ChromeDevtoolsMcpUpstream {
     this.ownedCaller = undefined;
     if (this.caller === owned) this.caller = undefined;
     this.lastSelectedPageId = undefined;
+    this.clickAtAvailable = undefined;
     this.pageMeta.clear();
     if (owned !== undefined) {
       try { await owned.close(); } catch { /* already gone */ }
@@ -586,7 +663,12 @@ export class ChromeDevtoolsMcpUpstream {
     const base = Number.isFinite(this.opts.timeoutMs) && this.opts.timeoutMs > 0
       ? this.opts.timeoutMs
       : DEFAULT_MCP_TOOL_TIMEOUT_MS;
-    const cap = name === "take_screenshot" ? DEFAULT_SCREENSHOT_TIMEOUT_MS : DEFAULT_MCP_TOOL_TIMEOUT_MS;
+    const cap =
+      name === "take_screenshot"
+        ? DEFAULT_SCREENSHOT_TIMEOUT_MS
+        : name === "select_page"
+          ? DEFAULT_SELECT_PAGE_TIMEOUT_MS
+          : DEFAULT_MCP_TOOL_TIMEOUT_MS;
     return Math.max(1, Math.trunc(Math.min(base, cap)));
   }
 
@@ -1007,40 +1089,299 @@ export class ChromeDevtoolsMcpUpstream {
     };
   }
 
+  private async runInternalDomHelper(
+    pageId: number,
+    fnSource: string,
+    options: { args?: string[]; waitForStableDom?: boolean; selector?: string; actionLabel?: string } = {}
+  ): Promise<Record<string, unknown>> {
+    const result = await this.tool("evaluate_script", {
+      pageId,
+      format: "function",
+      function: fnSource,
+      ...(options.args !== undefined && options.args.length > 0 ? { args: options.args } : {}),
+      ...(options.waitForStableDom !== undefined ? { waitForStableDom: options.waitForStableDom } : {})
+    });
+    const value = parseEvaluateScriptResult(result);
+    if (!isRecord(value)) {
+      throw new AnyError(
+        "internal_error",
+        `chrome-devtools-mcp internal helper returned unexpected result for ${options.actionLabel ?? "DOM action"}.`
+      );
+    }
+    if (value.ok === false) {
+      const reason = str(value.reason) ?? "";
+      if (reason === "invalid_selector") {
+        throw new AnyError(
+          "invalid_argument",
+          `Invalid CSS selector "${options.selector ?? ""}": ${str(value.message) ?? "syntax error"}`,
+          { hint: "Pass a valid CSS selector for --selector." }
+        );
+      }
+      if (reason === "not_found") {
+        const detail = options.selector !== undefined
+          ? `No element matched CSS selector "${options.selector}" (element_not_found).`
+          : "Target element was not found on the page (element_not_found).";
+        throw new AnyError("not_found", detail, {
+          hint: "Verify the selector or take a fresh snapshot."
+        });
+      }
+      if (reason === "option_not_found") {
+        throw new AnyError(
+          "not_found",
+          `No option matching "${str(value.desired) ?? ""}" was found for select.`,
+          { hint: "Check the option value or visible text label." }
+        );
+      }
+      if (reason === "not_editable") {
+        throw new AnyError(
+          "invalid_argument",
+          `Matched element <${str(value.tagName) ?? "unknown"}> is not an editable input, textarea, or contenteditable element.`,
+          { hint: "Target an <input>, <textarea>, or [contenteditable='true'] element." }
+        );
+      }
+      return value;
+    }
+    return value;
+  }
+
+  private async clickBySelector(
+    pageId: number,
+    req: ActRequest,
+    selector: string,
+    dblClick: boolean
+  ): Promise<ChromeDevtoolsActResult> {
+    const action = dblClick ? "dblclick" : "click";
+    if (this.clickAtAvailable !== false) {
+      const located = await this.runInternalDomHelper(pageId, buildSelectorLocateScript(selector), {
+        waitForStableDom: false,
+        selector,
+        actionLabel: action
+      });
+      const x = num(located.x);
+      const y = num(located.y);
+      const inViewport = located.inViewport === true;
+      if (inViewport && x !== undefined && y !== undefined) {
+        try {
+          const clickResult = await this.tool("click_at", {
+            pageId,
+            x,
+            y,
+            ...(dblClick ? { dblClick: true } : {}),
+            includeSnapshot: true
+          });
+          this.clickAtAvailable = true;
+          assertNoChallenge(mcpText(clickResult));
+          this.observePageResult(pageId, clickResult);
+          const out: ChromeDevtoolsActResult = {
+            kind: req.kind,
+            sideEffectDelivered: "yes",
+            message: `chrome-devtools-mcp click_at completed for selector ${JSON.stringify(selector)}`,
+            data: { upstream: "chrome-devtools-mcp", tool: "click_at", selector, x, y }
+          };
+          const postNodes = extractCdtSnapshotNodes(clickResult);
+          if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+          return out;
+        } catch (error) {
+          if (!isClickAtUnavailableError(error)) throw error;
+          this.clickAtAvailable = false;
+        }
+      }
+    }
+    const clicked = await this.runInternalDomHelper(
+      pageId,
+      buildSelectorPointerActionScript(selector, action),
+      { waitForStableDom: true, selector, actionLabel: action }
+    );
+    return {
+      kind: req.kind,
+      sideEffectDelivered: "yes",
+      message: `chrome-devtools-mcp DOM ${action} completed for selector ${JSON.stringify(selector)}`,
+      data: {
+        upstream: "chrome-devtools-mcp",
+        tool: "evaluate_script",
+        action,
+        selector,
+        ...(num(clicked.x) !== undefined ? { x: num(clicked.x) } : {}),
+        ...(num(clicked.y) !== undefined ? { y: num(clicked.y) } : {})
+      }
+    };
+  }
+
+  private async domFill(
+    pageId: number,
+    req: ActRequest,
+    uid: string | undefined,
+    selector: string | undefined
+  ): Promise<ChromeDevtoolsActResult> {
+    const mode = req.kind === "type" ? "type" : "fill";
+    const value = req.text ?? "";
+    const filled = await this.runInternalDomHelper(
+      pageId,
+      buildDomFillScript(uid !== undefined ? null : (selector ?? ""), value, mode),
+      {
+        ...(uid !== undefined ? { args: [uid] } : {}),
+        waitForStableDom: true,
+        ...(selector !== undefined ? { selector } : {}),
+        actionLabel: mode
+      }
+    );
+    return {
+      kind: req.kind,
+      ...(req.ref !== undefined ? { ref: req.ref } : {}),
+      sideEffectDelivered: "yes",
+      message: `chrome-devtools-mcp DOM ${mode} completed`,
+      data: {
+        upstream: "chrome-devtools-mcp",
+        tool: "evaluate_script",
+        mode,
+        fieldKind: str(filled.kind) ?? "input",
+        verified: filled.verified === true,
+        ...(num(filled.length) !== undefined ? { length: num(filled.length) } : {}),
+        ...(filled.usedFallback === true ? { usedFallback: true } : {}),
+        ...(selector !== undefined ? { selector } : {})
+      }
+    };
+  }
+
+  private async uploadViaPreparedTarget(
+    pageId: number,
+    req: ActRequest,
+    paths: string[],
+    selector: string | null,
+    uid: string | undefined
+  ): Promise<ChromeDevtoolsActResult | null> {
+    const marker = `__any_use_upload_${++this.uploadMarkerSeq}_${Date.now().toString(36)}`;
+    const prepared = await this.runInternalDomHelper(
+      pageId,
+      buildPrepareUploadScript(selector, marker),
+      {
+        ...(uid !== undefined ? { args: [uid] } : {}),
+        waitForStableDom: false,
+        ...(selector !== null ? { selector } : {}),
+        actionLabel: "upload"
+      }
+    );
+    if (prepared.ok === false && str(prepared.reason) === "no_file_input") {
+      return null;
+    }
+    const wasHidden = prepared.wasHidden === true;
+    try {
+      const snapResult = await this.tool("take_snapshot", { pageId, verbose: true });
+      const data = mcpData(snapResult);
+      const text = mcpText(snapResult);
+      const source =
+        data !== undefined && typeof data !== "string"
+          ? data
+          : extractSnapshotSection(typeof data === "string" ? data : text);
+      const nodes = nodesFromAny(source);
+      const targetUid = findUidByMarker(nodes, marker);
+      if (targetUid === undefined) {
+        throw new AnyError(
+          "not_found",
+          selector !== null
+            ? `Matched element for CSS selector "${selector}" did not appear in the accessibility snapshot for upload.`
+            : "Associated <input type='file'> did not appear in the accessibility snapshot for upload.",
+          { hint: "Ensure the file input is attached to the document and not inside a closed shadow root." }
+        );
+      }
+      const uploadResult = await this.tool("upload_file", {
+        pageId,
+        uid: targetUid,
+        filePaths: paths,
+        includeSnapshot: true
+      });
+      assertNoChallenge(mcpText(uploadResult));
+      const postNodes = extractCdtSnapshotNodes(uploadResult);
+      const out: ChromeDevtoolsActResult = {
+        kind: req.kind,
+        ...(req.ref !== undefined ? { ref: req.ref } : {}),
+        sideEffectDelivered: "yes",
+        message: "chrome-devtools-mcp upload_file completed",
+        data: {
+          upstream: "chrome-devtools-mcp",
+          tool: "upload_file",
+          paths,
+          uid: targetUid,
+          ...(selector !== null ? { selector } : {}),
+          ...(wasHidden ? { unhidden: true } : {})
+        }
+      };
+      if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+      return out;
+    } finally {
+      try {
+        await this.tool("evaluate_script", {
+          pageId,
+          format: "function",
+          function: buildRestoreUploadScript(marker),
+          waitForStableDom: false
+        });
+      } catch {
+        // Best-effort style/attribute restoration must never mask upload result or error.
+      }
+    }
+  }
+
   private async uploadFiles(
     target: BrowserTarget,
     req: ActRequest,
     upstreamRef: string | undefined,
     paths: string[],
     pageId: number
-  ): Promise<ActResult> {
+  ): Promise<ChromeDevtoolsActResult> {
     const uid = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
-    if (uid === undefined) {
-      throw new AnyError("invalid_argument", 'act "upload" requires --ref from the latest snapshot.', {
-        hint:
-          req.selector !== undefined
-            ? "chrome-devtools-mcp upload targets snapshot uids; pass the @eN ref of the file input (CSS --selector is only supported by agent-browser)."
-            : "Run snapshot first and pass the @eN ref of the file input."
+    const selector = normalizedSelector(req);
+    if (uid === undefined && selector === undefined) {
+      throw new AnyError("invalid_argument", 'act "upload" requires --ref from the latest snapshot or --selector <css>.', {
+        hint: "Run snapshot and pass an @eN ref, or pass --selector 'input[type=file]'."
       });
     }
     await this.selectPage(target, pageId);
-    await this.tool("upload_file", { pageId, uid, filePaths: paths, includeSnapshot: true });
-    return {
-      kind: req.kind,
-      ...(req.ref !== undefined ? { ref: req.ref } : {}),
-      sideEffectDelivered: "yes",
-      message: "chrome-devtools-mcp upload_file completed",
-      data: { upstream: "chrome-devtools-mcp", tool: "upload_file", paths }
-    };
+    if (uid === undefined && selector !== undefined) {
+      const uploaded = await this.uploadViaPreparedTarget(pageId, req, paths, selector, undefined);
+      if (uploaded === null) {
+        throw new AnyError("not_found", `No element matched CSS selector "${selector}" (element_not_found).`);
+      }
+      return uploaded;
+    }
+    try {
+      const uploadResult = await this.tool("upload_file", {
+        pageId,
+        uid: uid as string,
+        filePaths: paths,
+        includeSnapshot: true
+      });
+      assertNoChallenge(mcpText(uploadResult));
+      const out: ChromeDevtoolsActResult = {
+        kind: req.kind,
+        ...(req.ref !== undefined ? { ref: req.ref } : {}),
+        sideEffectDelivered: "yes",
+        message: "chrome-devtools-mcp upload_file completed",
+        data: { upstream: "chrome-devtools-mcp", tool: "upload_file", paths }
+      };
+      const postNodes = extractCdtSnapshotNodes(uploadResult);
+      if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+      return out;
+    } catch (error) {
+      if (!isUploadProxyFailure(error)) throw error;
+      const fallback = await this.uploadViaPreparedTarget(pageId, req, paths, null, uid as string);
+      if (fallback !== null) return fallback;
+      const mapped = mapUpstreamError(error);
+      throw new AnyError(mapped.code, mapped.message, {
+        retryable: mapped.retryable,
+        sideEffectDelivered: "no",
+        hint: "The element did not trigger a file chooser and no sibling/descendant <input type='file'> was found. Pass --selector 'input[type=file]' to target the hidden file input directly.",
+        cause: error
+      });
+    }
   }
 
   async act(
     target: BrowserTarget,
     req: ActRequest,
     upstreamRef: string | undefined,
-    _state?: { previousText?: string }
+    state?: { previousText?: string; targetNodeEditable?: boolean; targetNodeRole?: string }
   ): Promise<ChromeDevtoolsActResult> {
-    void _state;
     if (req.kind === "tab-open") return this.openTab(req);
     if (req.kind === "tab-close") return this.closeTab(target, req);
     const uploadPaths = req.kind === "upload" ? requireUploadPaths(req) : [];
@@ -1058,23 +1399,41 @@ export class ChromeDevtoolsMcpUpstream {
     await this.selectPage(target, pageId);
     const uid =
       upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
-    const requireUid = (): string => {
-      if (uid === undefined) {
+    const selector = normalizedSelector(req);
+    const requireTarget = (): { uid?: string; selector?: string } => {
+      if (uid === undefined && selector === undefined) {
         throw new AnyError(
           "invalid_argument",
-          `act "${req.kind}" requires --ref from the latest snapshot.`,
-          { hint: "Run snapshot first and pass one of its @eN refs." }
+          `act "${req.kind}" requires --ref from the latest snapshot or --selector <css>.`,
+          { hint: "Run snapshot first and pass one of its @eN refs, or pass --selector '<css>'." }
         );
       }
-      return uid;
+      return {
+        ...(uid !== undefined ? { uid } : {}),
+        ...(selector !== undefined ? { selector } : {})
+      };
     };
     let tool: string;
     let args: Record<string, unknown>;
     switch (req.kind) {
-      case "click":
+      case "click": {
+        const resolved = requireTarget();
+        if (resolved.uid === undefined && resolved.selector !== undefined) {
+          return this.clickBySelector(pageId, req, resolved.selector, false);
+        }
         tool = "click";
-        args = { pageId, uid: requireUid(), includeSnapshot: true };
+        args = { pageId, uid: resolved.uid as string, includeSnapshot: true };
         break;
+      }
+      case "dblclick": {
+        const resolved = requireTarget();
+        if (resolved.uid === undefined && resolved.selector !== undefined) {
+          return this.clickBySelector(pageId, req, resolved.selector, true);
+        }
+        tool = "click";
+        args = { pageId, uid: resolved.uid as string, dblClick: true, includeSnapshot: true };
+        break;
+      }
       case "right-click":
         // chrome-devtools-mcp v1.17.0 `click` only accepts uid/dblClick/
         // includeSnapshot — there is no `button` argument. Fail clearly
@@ -1090,10 +1449,123 @@ export class ChromeDevtoolsMcpUpstream {
           }
         );
       case "fill":
-      case "type":
-        tool = "fill";
-        args = { pageId, uid: requireUid(), value: req.text ?? "", includeSnapshot: true };
-        break;
+      case "type": {
+        const resolved = requireTarget();
+        if (resolved.uid === undefined && resolved.selector !== undefined) {
+          return this.domFill(pageId, req, undefined, resolved.selector);
+        }
+        if (state?.targetNodeEditable === true && state?.targetNodeRole?.toLowerCase() === "generic") {
+          return this.domFill(pageId, req, resolved.uid as string, undefined);
+        }
+        try {
+          const fillResult = await this.tool("fill", {
+            pageId,
+            uid: resolved.uid as string,
+            value: req.text ?? "",
+            includeSnapshot: true
+          });
+          assertNoChallenge(mcpText(fillResult));
+          this.observePageResult(pageId, fillResult);
+          const out: ChromeDevtoolsActResult = {
+            kind: req.kind,
+            sideEffectDelivered: "yes",
+            message: "chrome-devtools-mcp fill completed",
+            data: { upstream: "chrome-devtools-mcp", tool: "fill" },
+            ...(req.ref !== undefined ? { ref: req.ref } : {})
+          };
+          const postNodes = extractCdtSnapshotNodes(fillResult);
+          if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+          return out;
+        } catch (error) {
+          if (!isNonNativeFillError(error)) throw error;
+          return this.domFill(pageId, req, resolved.uid as string, undefined);
+        }
+      }
+      case "select": {
+        const resolved = requireTarget();
+        const selected = await this.runInternalDomHelper(
+          pageId,
+          buildDomSelectScript(resolved.uid !== undefined ? null : (resolved.selector ?? ""), req.text ?? ""),
+          {
+            ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
+            waitForStableDom: true,
+            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
+            actionLabel: "select"
+          }
+        );
+        return {
+          kind: req.kind,
+          ...(req.ref !== undefined ? { ref: req.ref } : {}),
+          sideEffectDelivered: "yes",
+          message: "chrome-devtools-mcp DOM select completed",
+          data: {
+            upstream: "chrome-devtools-mcp",
+            tool: "evaluate_script",
+            action: "select",
+            selectKind: str(selected.kind) ?? "select",
+            ...(str(selected.value) !== undefined ? { value: str(selected.value) } : {}),
+            ...(str(selected.label) !== undefined ? { label: str(selected.label) } : {}),
+            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {})
+          }
+        };
+      }
+      case "check":
+      case "uncheck": {
+        const resolved = requireTarget();
+        const desired = req.kind === "check";
+        const toggled = await this.runInternalDomHelper(
+          pageId,
+          buildDomToggleScript(resolved.uid !== undefined ? null : (resolved.selector ?? ""), desired),
+          {
+            ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
+            waitForStableDom: true,
+            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
+            actionLabel: req.kind
+          }
+        );
+        return {
+          kind: req.kind,
+          ...(req.ref !== undefined ? { ref: req.ref } : {}),
+          sideEffectDelivered: "yes",
+          message: `chrome-devtools-mcp DOM ${req.kind} completed`,
+          data: {
+            upstream: "chrome-devtools-mcp",
+            tool: "evaluate_script",
+            action: req.kind,
+            checked: toggled.checked === true,
+            changed: toggled.changed === true,
+            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {})
+          }
+        };
+      }
+      case "focus": {
+        const resolved = requireTarget();
+        const focused = await this.runInternalDomHelper(
+          pageId,
+          resolved.uid !== undefined
+            ? buildElementFocusScript()
+            : buildSelectorPointerActionScript(resolved.selector as string, "focus"),
+          {
+            ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
+            waitForStableDom: false,
+            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
+            actionLabel: "focus"
+          }
+        );
+        return {
+          kind: req.kind,
+          ...(req.ref !== undefined ? { ref: req.ref } : {}),
+          sideEffectDelivered: "no",
+          message: "chrome-devtools-mcp DOM focus completed",
+          data: {
+            upstream: "chrome-devtools-mcp",
+            tool: "evaluate_script",
+            action: "focus",
+            ...(str(focused.tagName) !== undefined ? { tagName: str(focused.tagName) } : {}),
+            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {})
+          }
+        };
+      }
       case "press":
       case "key": {
         const key = req.key ?? req.text;
@@ -1144,17 +1616,39 @@ export class ChromeDevtoolsMcpUpstream {
         args = { url, timeout: this.upstreamNavigationTimeoutMs("new_page") };
         break;
       }
-      case "hover":
+      case "hover": {
+        const resolved = requireTarget();
+        if (resolved.uid === undefined && resolved.selector !== undefined) {
+          const hovered = await this.runInternalDomHelper(
+            pageId,
+            buildSelectorPointerActionScript(resolved.selector, "hover"),
+            { waitForStableDom: false, selector: resolved.selector, actionLabel: "hover" }
+          );
+          return {
+            kind: req.kind,
+            sideEffectDelivered: "no",
+            message: `chrome-devtools-mcp DOM hover completed for selector ${JSON.stringify(resolved.selector)}`,
+            data: {
+              upstream: "chrome-devtools-mcp",
+              tool: "evaluate_script",
+              action: "hover",
+              selector: resolved.selector,
+              ...(num(hovered.x) !== undefined ? { x: num(hovered.x) } : {}),
+              ...(num(hovered.y) !== undefined ? { y: num(hovered.y) } : {})
+            }
+          };
+        }
         tool = "hover";
-        args = { pageId, uid: requireUid(), includeSnapshot: true };
+        args = { pageId, uid: resolved.uid as string, includeSnapshot: true };
         break;
+      }
       default:
         throw new AnyError(
           "unsupported_capability",
           `Action kind "${req.kind}" is not mapped to chrome-devtools-mcp.`,
           {
             hint:
-              "click, right-click (unsupported upstream), type, fill, press, key, scroll (up/down), navigate, goto, open, hover, tab-open, tab-close, eval and upload are mapped; use agent-browser for focus."
+              "click, dblclick, right-click (unsupported upstream), type, fill, select, check, uncheck, press, key, scroll (up/down), navigate, goto, open, focus, hover, tab-open, tab-close, eval and upload are mapped."
           }
         );
     }

@@ -14,6 +14,7 @@ export interface A11yNode {
   name?: string;
   value?: string | number | boolean;
   disabled?: boolean;
+  editable?: boolean;
   focused?: boolean;
   focusable?: boolean;
   selected?: boolean;
@@ -193,7 +194,14 @@ function hasInteractiveDescendant(node: A11yNode): boolean {
 export function isInteractiveNode(node: A11yNode, inGridContext = false): boolean {
   if (typeof node.interactive === "boolean") return node.interactive;
   const role = node.role.toLowerCase();
+  if (node.editable === true && !TEXT_NODE_ROLES.has(role)) return true;
   if (INTERACTIVE_ROLES.has(role)) return true;
+  if (role === "generic") {
+    if ((node.focusable === true || node.focused === true) && !hasInteractiveDescendant(node)) {
+      return true;
+    }
+    return false;
+  }
   if (role === "row") {
     if (isHeaderRow(node)) return false;
     if (node.focusable === true || node.focused === true || node.selected === true) return true;
@@ -227,11 +235,11 @@ function collectTextSummary(node: A11yNode, parts: string[]): void {
   }
 }
 
-/** Derive a concise readable label for unnamed interactive row/gridcell nodes. */
+/** Derive a concise readable label for unnamed interactive row/gridcell/generic nodes. */
 export function deriveNodeDisplayName(node: A11yNode): string | undefined {
   if (nonEmptyText(node.name)) return node.name;
   const role = node.role.toLowerCase();
-  if (role !== "row" && role !== "gridcell") return node.name;
+  if (role !== "row" && role !== "gridcell" && role !== "generic") return node.name;
   const parts: string[] = [];
   collectTextSummary(node, parts);
   if (parts.length === 0) return undefined;
@@ -248,6 +256,7 @@ function formatNodeText(rec: AnnotatedNode): string {
   const label = rec.displayName ?? node.name;
   if (label !== undefined && label !== "") parts.push(JSON.stringify(label));
   if (node.value !== undefined && node.value !== "") parts.push(`value=${JSON.stringify(String(node.value))}`);
+  if (node.editable) parts.push("[editable]");
   if (node.focused) parts.push("[focused]");
   if (node.disabled) parts.push("[disabled]");
   if (rec.ref !== undefined) parts.push(`[ref=${rec.ref}]`);

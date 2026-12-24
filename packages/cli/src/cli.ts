@@ -382,8 +382,8 @@ Commands:
   act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--url <url>] [--key <key>]
       [--direction up|down|left|right] [--amount <px>] [--expression <js>] [--file <path>]...
       [--selector <css>] [--allow-eval] [--upload-dir <dir>]... [--foreground] [--json] [--mock]
-      Atomic action: click, right-click, type, fill, press, key, scroll, navigate, goto, open, focus, hover,
-      tab-open, tab-close, eval, upload.
+      Atomic action: click, dblclick, right-click, type, fill, select, check, uncheck, press, key, scroll,
+      navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload.
 
   batch <target> --steps '<json>' [--session <id>] [--foreground] [--continue-on-error]
       [--allow-eval] [--upload-dir <dir>]... [--json] [--mock]

@@ -26,9 +26,13 @@ export interface DriverTargetInfo {
 
 export const ACT_KINDS = [
   "click",
+  "dblclick",
   "right-click",
   "type",
   "fill",
+  "select",
+  "check",
+  "uncheck",
   "press",
   "key",
   "scroll",
@@ -61,7 +65,7 @@ export interface ActRequest {
   expression?: string;
   /** File paths on the browser host for the `upload` action. */
   paths?: string[];
-  /** Optional CSS selector for `upload` (or CSS-selector recipe bridging). */
+  /** Optional CSS selector for browser actions (click, dblclick, hover, focus, fill, type, select, check, uncheck, upload) when no snapshot ref is available. */
   selector?: string;
   /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
   sessionId?: string;

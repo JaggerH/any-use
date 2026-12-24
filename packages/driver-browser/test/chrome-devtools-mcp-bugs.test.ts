@@ -65,10 +65,10 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
     expect(shot1).toMatchObject({ data: TINY_PNG_BASE64, format: "png", width: 1, height: 1 });
     const selectBeforeShot = calls.filter((c) => c.name === "select_page").at(-1);
     expect(selectBeforeShot?.args).toEqual({ pageId: 14, bringToFront: true });
-    // Bounded strictly below the 30s HTTP relay timeout while giving Windows
-    // Chrome enough headroom (20s cap).
+    expect(selectBeforeShot?.timeoutMs).toBe(5_000);
+    // Bounded strictly below the 40s screenshot HTTP relay timeout (5s select_page + 15s take_screenshot <= 20s).
     const shotCall = calls.filter((c) => c.name === "take_screenshot")[0];
-    expect(shotCall?.timeoutMs).toBe(20_000);
+    expect(shotCall?.timeoutMs).toBe(15_000);
 
     // >= 2MB temp file response from chrome-devtools-mcp is read to base64 and cleaned up.
     const shot2 = await driver.screenshot(target, {});
