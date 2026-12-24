@@ -129,6 +129,41 @@ describe("CLI act browser primitives (--expression, --file, --selector)", () => 
     expect(bySelector.data?.data).toMatchObject({ paths: ["/tmp/only.pdf"], selector: "#file-input" });
 
     expect(
+      await uploadCtx.run([
+        "act",
+        "browser:chrome:1",
+        "click",
+        "--selector",
+        '[contenteditable="true"]',
+        "--mock",
+        "--json"
+      ])
+    ).toBe(0);
+    const clickedBySelector = parse<{ data?: { selector?: string } }>(uploadCtx.stdout());
+    expect(clickedBySelector.ok).toBe(true);
+    expect(clickedBySelector.data?.data).toMatchObject({ selector: '[contenteditable="true"]' });
+
+    expect(
+      await uploadCtx.run([
+        "act",
+        "browser:chrome:1",
+        "fill",
+        "--selector",
+        '[contenteditable="true"]',
+        "--text",
+        "复现步骤\n第二行",
+        "--mock",
+        "--json"
+      ])
+    ).toBe(0);
+    const filledBySelector = parse<{ data?: { selector?: string; text?: string } }>(uploadCtx.stdout());
+    expect(filledBySelector.ok).toBe(true);
+    expect(filledBySelector.data?.data).toMatchObject({
+      selector: '[contenteditable="true"]',
+      text: "复现步骤\n第二行"
+    });
+
+    expect(
       await uploadCtx.run(["act", "browser:chrome:3", "tab-close", "--mock", "--json"])
     ).toBe(0);
     const closed = parse<{ data?: { closed?: boolean; tabId?: string } }>(uploadCtx.stdout());

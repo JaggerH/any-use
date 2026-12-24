@@ -126,6 +126,27 @@ describe("any_act browser primitive parameters (MCP)", () => {
       paths: [join(tmpdir(), "c.pdf")]
     });
 
+    const selectorClick = parseToolResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: { target, kind: "click", selector: ".el-select" }
+      })
+    );
+    expect(selectorClick.ok).toBe(true);
+    expect(selectorClick.data?.data).toMatchObject({ selector: ".el-select" });
+
+    const selectorFill = parseToolResult(
+      await client.callTool({
+        name: "any_act",
+        arguments: { target, kind: "fill", selector: '[contenteditable="true"]', text: "UTF-8 漏洞报告" }
+      })
+    );
+    expect(selectorFill.ok).toBe(true);
+    expect(selectorFill.data?.data).toMatchObject({
+      selector: '[contenteditable="true"]',
+      text: "UTF-8 漏洞报告"
+    });
+
     const closed = parseToolResult(
       await client.callTool({
         name: "any_act",

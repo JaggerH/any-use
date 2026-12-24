@@ -265,7 +265,7 @@ export class MockDriver implements AnyDriver {
       wait: true,
       screenshot: true,
       targets: true,
-      actions: ["click", "right-click", "type", "fill", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover", "tab-open", "tab-close", "eval", "upload"],
+      actions: ["click", "dblclick", "right-click", "type", "fill", "select", "check", "uncheck", "press", "key", "scroll", "navigate", "goto", "open", "focus", "hover", "tab-open", "tab-close", "eval", "upload"],
       permissions: { browserControl: true },
       notes: "Offline MockDriver (browser). Native Chrome/Edge DevToolsActivePort --autoConnect driver ships in M2."
     };
@@ -676,6 +676,7 @@ export class MockDriver implements AnyDriver {
     let result: ActResult;
     switch (kind) {
       case "click":
+      case "dblclick":
         result = this.click(world, target, page, req);
         break;
       case "right-click":
@@ -684,6 +685,13 @@ export class MockDriver implements AnyDriver {
       case "type":
       case "fill":
         result = this.typeInto(world, target, page, req, kind);
+        break;
+      case "select":
+        result = this.selectOption(world, target, page, req);
+        break;
+      case "check":
+      case "uncheck":
+        result = this.toggleChecked(world, target, page, req, kind === "check");
         break;
       case "press":
       case "key":
@@ -899,12 +907,26 @@ export class MockDriver implements AnyDriver {
     };
   }
 
+  private hasSelector(req: ActRequest): boolean {
+    return typeof req.selector === "string" && req.selector.trim() !== "";
+  }
+
   private click(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
     if ((req.ref === undefined || req.ref.trim() === "") && typeof req.x === "number" && typeof req.y === "number") {
       return {
         kind: req.kind,
         sideEffectDelivered: "yes",
         message: `Clicked (${req.x}, ${req.y}) on ${page.kind} target.`
+      };
+    }
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+      if (page.challenge) throw this.challengeError();
+      const selector = (req.selector as string).trim();
+      return {
+        kind: req.kind,
+        sideEffectDelivered: "yes",
+        message: `${req.kind === "dblclick" ? "Double-clicked" : "Clicked"} selector ${JSON.stringify(selector)}.`,
+        data: { upstream: "mock", tool: req.kind, selector }
       };
     }
     const resolved = this.resolveChecked(world, target, page, req);
@@ -1017,6 +1039,16 @@ export class MockDriver implements AnyDriver {
     }
     if (kind === "type" && req.text.length === 0) {
       throw new AnyError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
+    }
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+      if (page.challenge) throw this.challengeError();
+      const selector = (req.selector as string).trim();
+      return {
+        kind,
+        sideEffectDelivered: "yes",
+        message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(req.text)} into selector ${JSON.stringify(selector)}.`,
+        data: { upstream: "mock", tool: kind, selector, text: req.text }
+      };
     }
     const resolved = this.resolveChecked(world, target, page, req);
     const { ref, key, node } = resolved;
@@ -1162,7 +1194,59 @@ export class MockDriver implements AnyDriver {
     };
   }
 
+  private selectOption(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+      if (page.challenge) throw this.challengeError();
+      const selector = (req.selector as string).trim();
+      return {
+        kind: req.kind,
+        sideEffectDelivered: "yes",
+        message: `Selected ${JSON.stringify(req.text ?? "")} on selector ${JSON.stringify(selector)}.`,
+        data: { upstream: "mock", tool: "select", selector, ...(req.text !== undefined ? { value: req.text } : {}) }
+      };
+    }
+    const resolved = this.resolveChecked(world, target, page, req);
+    return {
+      kind: req.kind,
+      ref: resolved.ref,
+      sideEffectDelivered: "yes",
+      message: `Selected ${JSON.stringify(req.text ?? "")} on ${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}.`,
+      data: { upstream: "mock", tool: "select", ...(req.text !== undefined ? { value: req.text } : {}) }
+    };
+  }
+
+  private toggleChecked(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, checked: boolean): ActResult {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+      if (page.challenge) throw this.challengeError();
+      const selector = (req.selector as string).trim();
+      return {
+        kind: req.kind,
+        sideEffectDelivered: "yes",
+        message: `${checked ? "Checked" : "Unchecked"} selector ${JSON.stringify(selector)}.`,
+        data: { upstream: "mock", tool: req.kind, selector, checked }
+      };
+    }
+    const resolved = this.resolveChecked(world, target, page, req);
+    return {
+      kind: req.kind,
+      ref: resolved.ref,
+      sideEffectDelivered: "yes",
+      message: `${checked ? "Checked" : "Unchecked"} ${resolved.node.role} ${JSON.stringify(resolved.node.name ?? resolved.key)}.`,
+      data: { upstream: "mock", tool: req.kind, checked }
+    };
+  }
+
   private focusOrHover(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, kind: "focus" | "hover"): ActResult {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+      if (page.challenge) throw this.challengeError();
+      const selector = (req.selector as string).trim();
+      return {
+        kind,
+        sideEffectDelivered: "no",
+        message: `${kind === "focus" ? "Focused" : "Hovered"} selector ${JSON.stringify(selector)}.`,
+        data: { upstream: "mock", tool: kind, selector }
+      };
+    }
     const resolved = this.resolveChecked(world, target, page, req);
     const { ref, key, node } = resolved;
     if (kind === "focus") {

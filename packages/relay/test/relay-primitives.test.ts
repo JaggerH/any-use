@@ -1,8 +1,10 @@
+import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createMockRouter, type AnyEnvelope, type AnySuccessEnvelope, type SnapshotView } from "@any-use/core";
 import {
+  RELAY_SCREENSHOT_TIMEOUT_MS,
   RemoteDriverProxy,
   RemoteRelayClient,
   startRelayServer,
@@ -107,5 +109,84 @@ describe("relay forwarding of browser primitives", () => {
       })
     );
     expect(direct.data?.data).toMatchObject({ selector: "#direct", paths: [join(tmpdir(), "direct.pdf")] });
+
+    // Non-upload CSS selector actions (click, fill, select, check) forward cleanly over /v1/act & /v1/batch.
+    const selectorClick = unwrap(
+      await proxy.act(remoteTarget, { kind: "click", selector: ".el-select" })
+    );
+    expect(selectorClick.data?.data).toMatchObject({ selector: ".el-select" });
+
+    const selectorFill = unwrap(
+      await proxy.act(remoteTarget, { kind: "fill", selector: '[contenteditable="true"]', text: "多行内容\n第二行" })
+    );
+    expect(selectorFill.data?.data).toMatchObject({ selector: '[contenteditable="true"]', text: "多行内容\n第二行" });
+
+    const selectorBatch = unwrap(
+      await proxy.batch(remoteTarget, {
+        steps: [
+          { op: "act", request: { kind: "click", selector: ".vue-dropdown" } },
+          { op: "act", request: { kind: "fill", selector: '[contenteditable="true"]', text: "batch body" } }
+        ]
+      })
+    );
+    expect(selectorBatch.data?.completed).toBe(2);
+  });
+
+  it("gives /v1/screenshot a generous 40s default timeout and classifies HTTP timeouts as wait_timeout instead of target_offline", async () => {
+    expect(RELAY_SCREENSHOT_TIMEOUT_MS).toBe(40_000);
+
+    // Simulate an online Relay server whose /v1/screenshot handler hangs past the client timeout.
+    const hangingServer = http.createServer((req, res) => {
+      if (req.url === "/health") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, host: "cortana", surfaces: ["browser"], version: "0.1.0" }));
+        return;
+      }
+      // Intentionally leave /v1/screenshot open without replying.
+    });
+    await new Promise<void>((resolve) => hangingServer.listen(0, "127.0.0.1", resolve));
+    const addr = hangingServer.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          hangingServer.close(() => resolve());
+          hangingServer.closeAllConnections();
+        })
+    );
+
+    const client = new RemoteRelayClient({ baseUrl, timeoutMs: 80 });
+    closers.push(async () => client.close());
+
+    // Host IS healthy.
+    const health = await client.health("cortana");
+    expect(health.ok).toBe(true);
+
+    // Timed-out /v1/screenshot over keep-alive pool reports wait_timeout (NOT target_offline).
+    await expect(client.screenshot("cortana", "browser:chrome:1")).rejects.toMatchObject({
+      code: "wait_timeout",
+      retryable: true,
+      sideEffectDelivered: "no"
+    });
+
+    // Timed-out /v1/screenshot over custom fetch also reports wait_timeout (NOT target_offline).
+    const fetchClient = new RemoteRelayClient({
+      baseUrl,
+      timeoutMs: 80,
+      fetch: (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const err = new Error("This operation was aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        })
+    });
+    await expect(fetchClient.screenshot("cortana", "browser:chrome:1")).rejects.toMatchObject({
+      code: "wait_timeout",
+      retryable: true,
+      sideEffectDelivered: "no"
+    });
   });
 });

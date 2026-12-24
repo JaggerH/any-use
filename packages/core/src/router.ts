@@ -168,6 +168,37 @@ export interface AnyRouterOptions {
 
 export const MAX_BATCH_STEPS = 20;
 
+const BROWSER_TARGETED_ACT_KINDS: ReadonlySet<string> = new Set([
+  "click",
+  "dblclick",
+  "hover",
+  "focus",
+  "fill",
+  "type",
+  "select",
+  "check",
+  "uncheck",
+  "upload"
+]);
+
+function hasNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function validateBrowserActTarget(parsed: ParsedTarget, req: ActRequest): void {
+  if (parsed.surface !== "browser") return;
+  if (!BROWSER_TARGETED_ACT_KINDS.has(req.kind)) return;
+  if (hasNonEmptyString(req.ref) || hasNonEmptyString(req.selector)) return;
+  if (req.kind === "click" && typeof req.x === "number" && typeof req.y === "number") return;
+  throw new AnyError(
+    "invalid_argument",
+    `act "${req.kind}" requires --ref from the latest snapshot or --selector <css>.`,
+    {
+      hint: "Run snapshot first and pass an @eN ref, or pass --selector '<css>'."
+    }
+  );
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -608,6 +639,7 @@ export class AnyRouter {
           ? { ...req, foreground: true }
           : req;
       assertActSecurity(this.security, effectiveReq, { remoteTarget: parsed.remote !== undefined });
+      validateBrowserActTarget(parsed, effectiveReq);
       dispatched = true;
       const result = await driver.act(parsed, effectiveReq);
       this.applyActToSnapshotCache(canonical, effectiveReq.kind, result);

@@ -153,12 +153,12 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
     {
       title: "Act on a target",
       description:
-        "Perform one atomic action on a target using refs from the latest snapshot: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval or upload. Returns a structured envelope with sideEffectDelivered so failures are never ambiguous.",
+        "Perform one atomic action on a target using refs from the latest snapshot (or a CSS selector on browser targets): click, dblclick, type, fill, select, check, uncheck, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval or upload. Returns a structured envelope with sideEffectDelivered so failures are never ambiguous.",
       inputSchema: {
         target: z.string().describe("Target URI from any_targets"),
         kind: z
           .string()
-          .describe("Action kind: click, type, fill, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload"),
+          .describe("Action kind: click, dblclick, type, fill, select, check, uncheck, press, key, scroll, navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload"),
         ref: z.string().optional().describe("@eN ref from the latest any_snapshot"),
         text: z.string().optional().describe("Text to type/fill"),
         url: z.string().optional().describe("URL for navigate/goto/open"),
@@ -169,7 +169,7 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         y: z.number().finite().nonnegative().optional().describe("Window-relative logical y coordinate for click/right-click/scroll without a ref (requires foreground)"),
         expression: z.string().optional().describe("JavaScript expression/script for eval"),
         paths: z.array(z.string()).optional().describe("File paths on the browser host for upload"),
-        selector: z.string().optional().describe("Optional CSS selector for upload (or CSS-selector recipe bridging)"),
+        selector: z.string().optional().describe("Optional CSS selector for browser actions (click, dblclick, hover, focus, fill, type, select, check, uncheck, upload) when no snapshot ref is available"),
         foreground: z.boolean().optional().describe("Bring the target to the foreground when supported"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }

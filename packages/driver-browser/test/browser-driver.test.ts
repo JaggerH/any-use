@@ -431,6 +431,14 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     new_page: {
       required: ["url"],
       allowed: new Set(["url", "background", "isolatedContext", "timeout"])
+    },
+    evaluate_script: {
+      required: ["pageId"],
+      allowed: new Set(["pageId", "function", "sourcePath", "format", "args", "filePath", "dialogAction", "waitForStableDom"])
+    },
+    click_at: {
+      required: ["pageId", "x", "y"],
+      allowed: new Set(["pageId", "x", "y", "dblClick", "includeSnapshot"])
     }
   };
 
@@ -497,6 +505,8 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
           return 'uid=1_0 RootWebArea "Shop"\n  uid=1_1 button "Buy"\n  uid=1_2 textbox "Email"';
         case "take_screenshot":
           return { content: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }] };
+        case "evaluate_script":
+          return { content: [{ type: "text", text: 'Script ran on page and returned:\n```json\n{"ok":true,"action":"focus","tagName":"BUTTON"}\n```' }] };
         default:
           return { ok: true };
       }
@@ -589,8 +599,13 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     expect(byName("click").length).toBe(clickCallsBefore);
     expect(calls.some((call) => call.name === "click" && "button" in call.args)).toBe(false);
 
-    await expect(driver.act(target, { kind: "focus", ref: "@e1" })).rejects.toMatchObject({
-      code: "unsupported_capability"
+    const focused = await driver.act(target, { kind: "focus", ref: "@e1" });
+    expect(focused).toMatchObject({ kind: "focus", ref: "@e1", sideEffectDelivered: "no" });
+    expect(byName("evaluate_script").at(-1)?.args).toMatchObject({
+      pageId: 2,
+      format: "function",
+      args: ["1_1"],
+      waitForStableDom: false
     });
     await expect(driver.act(target, { kind: "scroll", direction: "left" })).rejects.toMatchObject({
       code: "unsupported_capability"

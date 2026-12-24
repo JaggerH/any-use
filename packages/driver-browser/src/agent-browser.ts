@@ -53,9 +53,13 @@ export interface BrowserActResult extends ActResult {
 
 const OBSERVE_ACT_KINDS: ReadonlySet<string> = new Set([
   "click",
+  "dblclick",
   "right-click",
   "type",
   "fill",
+  "select",
+  "check",
+  "uncheck",
   "press",
   "key",
   "scroll",
@@ -363,13 +367,14 @@ export class AgentBrowserUpstream {
     target: BrowserTarget,
     req: ActRequest,
     upstreamRef: string | undefined,
-    state?: { previousText?: string }
+    state?: { previousText?: string; targetNodeEditable?: boolean; targetNodeRole?: string }
   ): Promise<BrowserActResult> {
-    const ref = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
+    const selector = typeof req.selector === "string" && req.selector.trim() !== "" ? req.selector.trim() : undefined;
+    const ref = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined) ?? selector;
     const requireRef = (): string => {
       if (ref === undefined) {
-        throw new AnyError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot.`, {
-          hint: "Run snapshot first and pass one of its @eN refs."
+        throw new AnyError("invalid_argument", `act "${req.kind}" requires --ref from the latest snapshot or --selector <css>.`, {
+          hint: "Run snapshot first and pass one of its @eN refs, or pass --selector '<css>'."
         });
       }
       return ref;
@@ -379,6 +384,9 @@ export class AgentBrowserUpstream {
       case "click":
         args = ["click", requireRef()];
         break;
+      case "dblclick":
+        args = ["dblclick", requireRef()];
+        break;
       case "right-click":
         args = ["click", requireRef(), "--button", "right"];
         break;
@@ -387,6 +395,15 @@ export class AgentBrowserUpstream {
         break;
       case "type":
         args = ["type", requireRef(), "--", req.text ?? ""];
+        break;
+      case "select":
+        args = ["select", requireRef(), "--", req.text ?? ""];
+        break;
+      case "check":
+        args = ["check", requireRef()];
+        break;
+      case "uncheck":
+        args = ["uncheck", requireRef()];
         break;
       case "press":
       case "key": {

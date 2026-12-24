@@ -56,14 +56,25 @@ function nodeFromRaw(raw: unknown): A11yNode | undefined {
   const name = str(raw.name) ?? str(raw.label) ?? str(raw.text) ?? str(raw.contentDescription) ?? str(raw.accessibilityLabel) ?? str(raw.title); if (name !== undefined) node.name = name;
   if (typeof raw.value === "string" || typeof raw.value === "number" || typeof raw.value === "boolean") node.value = raw.value; if (raw.disabled === true || raw.enabled === false) node.disabled = true;
   if (raw.focused === true) node.focused = true; if (raw.focusable === true) node.focusable = true; if (raw.selected === true) node.selected = true;
-  if (raw.interactive === true || raw.clickable === true) node.interactive = true;
-  if (raw.selectable === true && (node.role.toLowerCase() === "row" || node.role.toLowerCase() === "gridcell")) node.focusable = true;
+  const lowerRole = node.role.toLowerCase();
+  const isTextRole = lowerRole === "statictext" || lowerRole === "text";
+  if (!isTextRole) {
+    if (raw.editable === true || raw.contenteditable === true || (lowerRole === "generic" && raw.multiline === true)) {
+      node.editable = true;
+      node.interactive = true;
+    }
+    if (raw.interactive === true || raw.clickable === true) node.interactive = true;
+    if (lowerRole === "generic" && (raw.expandable === true || raw.checked === true || raw.pressed === true || typeof raw.haspopup === "string")) {
+      node.interactive = true;
+    }
+  }
+  if (raw.selectable === true && (lowerRole === "row" || lowerRole === "gridcell")) node.focusable = true;
   const key = str(raw.uid) ?? str(raw.ref) ?? str(raw.id); if (key !== undefined) node.key = key;
   const kids = raw.children ?? raw.nodes ?? raw.elements; if (Array.isArray(kids)) { const mapped = kids.map(nodeFromRaw).filter((n): n is A11yNode => n !== undefined); if (mapped.length > 0) node.children = mapped; }
   return node;
 }
 const TRAILING_ATTR_BOUNDARY_RE =
-  /^\s*(?:$|\[|(?:value|url|level|haspopup|autocomplete|orientation|valuetext|description|roledescription|keyshortcuts)=|(?:disableable|disabled|expandable|expanded|focusable|focused|selectable|selected|clickable|checked|pressed|readonly|required|multiline|multiselectable|modal|busy|atomic|live|invalid)\b)/;
+  /^\s*(?:$|\[|(?:value|url|level|haspopup|autocomplete|orientation|valuetext|description|roledescription|keyshortcuts)=|(?:disableable|disabled|editable|contenteditable|expandable|expanded|focusable|focused|selectable|selected|clickable|checked|pressed|readonly|required|multiline|multiselectable|modal|busy|atomic|live|invalid)\b)/;
 function extractLeadingQuotedName(input: string): { name: string; rest: string } | null {
   const leading = input.match(/^\s*"/);
   if (leading === null) return null;
@@ -123,8 +134,19 @@ export function parseSnapshotText(text: string): A11yNode[] {
     if (/\[focused\]|\bfocused=true\b|\bfocused\b/.test(rest)) node.focused = true;
     if (/\[focusable\]|\bfocusable=true\b|\bfocusable\b/.test(rest)) node.focusable = true;
     if (/\[selected\]|\bselected=true\b|\bselected\b/.test(rest)) node.selected = true;
-    if (/\bselectable\b/.test(rest) && (role.toLowerCase() === "row" || role.toLowerCase() === "gridcell")) node.focusable = true;
-    if (/\[(?:interactive|clickable)\]|\bclickable\b/i.test(rest)) node.interactive = true;
+    const lowerRole = role.toLowerCase();
+    const isTextRole = lowerRole === "statictext" || lowerRole === "text";
+    if (/\bselectable\b/.test(rest) && (lowerRole === "row" || lowerRole === "gridcell")) node.focusable = true;
+    if (!isTextRole) {
+      if (/\[(?:editable|contenteditable)\]|\b(?:editable|contenteditable)(?:=true|="true")?\b/i.test(rest) || (lowerRole === "generic" && /\bmultiline\b/i.test(rest))) {
+        node.editable = true;
+        node.interactive = true;
+      }
+      if (/\[(?:interactive|clickable)\]|\bclickable\b/i.test(rest)) node.interactive = true;
+      if (lowerRole === "generic" && (/\b(?:expandable|checked|pressed)\b/i.test(rest) || /\bhaspopup=/i.test(rest))) {
+        node.interactive = true;
+      }
+    }
     if (key !== undefined) node.key = key;
     while (stack.length > 0 && (stack[stack.length - 1] as { depth: number }).depth >= depth) stack.pop(); const parent = stack[stack.length - 1]?.node; if (parent !== undefined) (parent.children ??= []).push(node); else roots.push(node);
     stack.push({ depth, node });
