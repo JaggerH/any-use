@@ -9,6 +9,7 @@ import { ACT_KINDS } from "./driver.js";
 import type {
   ActRequest,
   ActResult,
+  BatchPostSnapshotMode,
   BatchRequest,
   BatchResult,
   BatchStep,
@@ -153,6 +154,7 @@ export class FileSnapshotCacheStore implements SnapshotCacheStore {
 export interface AnyRouterOptions {
   leaseManager?: SessionLeaseManager;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   snapshotCacheStore?: SnapshotCacheStore;
   /** Optional shared bounded in-memory snapshot cache (defaults to a fresh 64-target / 2s cache). */
   snapshotCache?: SnapshotCache;
@@ -167,6 +169,7 @@ export interface AnyRouterOptions {
 }
 
 export const MAX_BATCH_STEPS = 20;
+export const MAX_WAIT_DELAY_MS = 10_000;
 
 const BROWSER_TARGETED_ACT_KINDS: ReadonlySet<string> = new Set([
   "click",
@@ -269,11 +272,13 @@ export class AnyRouter {
   private driverUnsubscribers = new Map<Surface, () => void>();
   private readonly security: ActSecurityPolicy | undefined;
   private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
   private remoteTargetsProvider?: RemoteTargetsProvider;
   readonly sessions: SessionLeaseManager;
 
   constructor(options: AnyRouterOptions = {}) {
     this.now = options.now ?? (() => Date.now());
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => { setTimeout(resolve, ms); }));
     this.sessions = options.leaseManager ?? new SessionLeaseManager({ now: options.now });
     this.snapshotCacheStore = options.snapshotCacheStore ?? new MemorySnapshotCacheStore();
     this.snapshotCache =
@@ -730,10 +735,57 @@ export class AnyRouter {
       this.sessions.checkAccess(canonical, req?.sessionId);
       const driver = this.requireDriver(parsed.surface);
       await this.ensureCapability(driver, "wait", parsed);
-      if (!req || (req.text === undefined && req.gone === undefined && req.enabled === undefined)) {
-        throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
-          hint: 'Example: any-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
-        });
+      const hasCondition =
+        req !== undefined &&
+        (req.text !== undefined ||
+          req.gone !== undefined ||
+          req.enabled !== undefined ||
+          req.selector !== undefined ||
+          req.delayMs !== undefined);
+      if (!hasCondition) {
+        throw new AnyError(
+          "invalid_argument",
+          "wait requires at least one of: text, gone, enabled, selector, delayMs",
+          {
+            hint: 'Example: any-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
+          }
+        );
+      }
+      if (req.selector !== undefined && (typeof req.selector !== "string" || req.selector.trim() === "")) {
+        throw new AnyError("invalid_argument", 'wait "selector" must be a non-empty CSS selector string.');
+      }
+      if (req.delayMs !== undefined) {
+        if (
+          typeof req.delayMs !== "number" ||
+          !Number.isFinite(req.delayMs) ||
+          req.delayMs < 0 ||
+          req.delayMs > MAX_WAIT_DELAY_MS
+        ) {
+          throw new AnyError(
+            "invalid_argument",
+            `wait "delayMs" must be a finite number between 0 and ${MAX_WAIT_DELAY_MS}, got ${String(req.delayMs)}.`
+          );
+        }
+        if (
+          req.text === undefined &&
+          req.gone === undefined &&
+          req.enabled === undefined &&
+          req.selector === undefined
+        ) {
+          const started = this.now();
+          if (req.delayMs > 0) await this.sleep(req.delayMs);
+          this.snapshotCache.invalidate(canonical);
+          return {
+            ok: true,
+            target: canonical,
+            data: {
+              satisfied: true,
+              elapsedMs: Math.max(0, this.now() - started),
+              conditions: [`delayMs=${req.delayMs}`],
+              matched: { delayMs: req.delayMs }
+            }
+          };
+        }
       }
       dispatched = true;
       const result = await driver.wait(parsed, req);
@@ -773,6 +825,8 @@ export class AnyRouter {
         return await this.remoteTargetsProvider.batch(canonical, req);
       }
       const stopOnError = req.stopOnError !== false;
+      const postSnapshotMode: BatchPostSnapshotMode = req.postSnapshot ?? "final";
+      const lastStepIndex = req.steps.length - 1;
       const results: BatchStepResult[] = [];
       let completed = 0;
       let stoppedEarly = false;
@@ -780,7 +834,7 @@ export class AnyRouter {
       for (let index = 0; index < req.steps.length; index += 1) {
         const step = req.steps[index] as BatchStep;
         const started = this.now();
-        const requestRecord = step.request as unknown as Record<string, unknown>;
+        const requestRecord = (step.request ?? {}) as unknown as Record<string, unknown>;
         const requestSessionId =
           req.sessionId ??
           (typeof requestRecord.sessionId === "string" ? requestRecord.sessionId : undefined);
@@ -791,13 +845,24 @@ export class AnyRouter {
           if (actReq.foreground === undefined && req.foreground !== undefined) {
             actReq.foreground = req.foreground;
           }
+          const shouldSkipPostSnapshot =
+            postSnapshotMode === "none" ||
+            (postSnapshotMode === "final" && index < lastStepIndex);
+          if (shouldSkipPostSnapshot && actReq.skipPostSnapshot === undefined) {
+            actReq.skipPostSnapshot = true;
+          }
           envelope = await this.act(targetRaw, actReq);
         } else if (step.op === "wait") {
-          const waitReq = { ...(step.request as WaitRequest) } as WaitRequest & { sessionId?: string };
+          const waitReq = {
+            ...((step.request ?? {}) as WaitRequest),
+            ...(step.delayMs !== undefined && (step.request as WaitRequest | undefined)?.delayMs === undefined
+              ? { delayMs: step.delayMs }
+              : {})
+          } as WaitRequest & { sessionId?: string };
           if (requestSessionId !== undefined) waitReq.sessionId = requestSessionId;
           envelope = await this.wait(targetRaw, waitReq);
         } else {
-          const snapshotReq = { ...(step.request as SnapshotRequestOptions) } as SnapshotRequestOptions & {
+          const snapshotReq = { ...((step.request ?? {}) as SnapshotRequestOptions) } as SnapshotRequestOptions & {
             sessionId?: string;
           };
           if (requestSessionId !== undefined) snapshotReq.sessionId = requestSessionId;
@@ -823,6 +888,27 @@ export class AnyRouter {
           }
         }
       }
+      let finalSnapshot: SnapshotView | undefined;
+      if (postSnapshotMode === "final" && completed > 0) {
+        const lastResult = results[results.length - 1];
+        if (lastResult?.ok === true && lastResult.snapshot !== undefined) {
+          finalSnapshot = {
+            text: lastResult.snapshot.text,
+            treeDiff: lastResult.snapshot.treeDiff,
+            refs: lastResult.snapshot.refs,
+            nodeCount: lastResult.snapshot.nodeCount,
+            truncated: lastResult.snapshot.truncated
+          };
+        } else {
+          const snapEnv = await this.snapshot(targetRaw, {
+            noCache: true,
+            ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {})
+          });
+          if (snapEnv.ok && snapEnv.snapshot !== undefined) {
+            finalSnapshot = snapEnv.snapshot;
+          }
+        }
+      }
       return {
         ok: true,
         target: canonical,
@@ -831,8 +917,10 @@ export class AnyRouter {
           total: req.steps.length,
           stoppedEarly,
           results,
+          ...(finalSnapshot !== undefined ? { snapshot: finalSnapshot } : {}),
           totalDurationMs: Math.max(0, this.now() - totalStarted)
-        }
+        },
+        ...(finalSnapshot !== undefined ? { snapshot: finalSnapshot } : {})
       };
     } catch (error) {
       return toErrorEnvelope(
@@ -863,6 +951,17 @@ export class AnyRouter {
     if (req.stopOnError !== undefined && typeof req.stopOnError !== "boolean") {
       throw new AnyError("invalid_argument", 'batch "stopOnError" must be a boolean.');
     }
+    if (
+      req.postSnapshot !== undefined &&
+      req.postSnapshot !== "final" &&
+      req.postSnapshot !== "none" &&
+      req.postSnapshot !== "each"
+    ) {
+      throw new AnyError(
+        "invalid_argument",
+        `batch "postSnapshot" must be "final", "none", or "each", got ${JSON.stringify(req.postSnapshot)}.`
+      );
+    }
     for (let index = 0; index < req.steps.length; index += 1) {
       const step = req.steps[index] as unknown;
       if (!isRecord(step)) {
@@ -873,6 +972,15 @@ export class AnyRouter {
           "invalid_argument",
           `batch step ${index} has invalid op "${String(step.op)}"; use act, wait or snapshot.`
         );
+      }
+      if (step.op === "wait" && step.request === undefined && typeof step.delayMs === "number") {
+        if (!Number.isFinite(step.delayMs) || step.delayMs < 0 || step.delayMs > MAX_WAIT_DELAY_MS) {
+          throw new AnyError(
+            "invalid_argument",
+            `batch step ${index} delayMs must be between 0 and ${MAX_WAIT_DELAY_MS}, got ${String(step.delayMs)}.`
+          );
+        }
+        continue;
       }
       if (!isRecord(step.request)) {
         throw new AnyError("invalid_argument", `batch step ${index} requires a "request" object.`);

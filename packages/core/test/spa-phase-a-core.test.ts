@@ -102,7 +102,8 @@ describe("Phase A2: Remote target bypasses local driver.capabilities() / detect(
     if (batchRes.ok) expect(batchRes.data?.completed).toBe(3);
 
     expect(capabilitiesCalls).toBe(0);
-    expect(snapshotCalls).toBe(2);
+    // 1 standalone snapshot + 1 batch snapshot step + 1 automatic postSnapshot:"final" after the wait step.
+    expect(snapshotCalls).toBe(3);
     expect(actCalls).toBe(2);
     expect(waitCalls).toBe(2);
     expect(screenshotCalls).toBe(1);

@@ -563,3 +563,69 @@ function computeTreeDiff(previous: SnapshotState, entries: SnapshotEntry[], full
   }
   return { text: deltaLines.join("\n"), treeDiff: true };
 }
+
+function interactiveSignature(role: string, name?: string): string {
+  const normName = typeof name === "string" ? name.replace(/\s+/g, " ").trim().toLowerCase() : "";
+  return `${role.toLowerCase()}|${normName}`;
+}
+
+/**
+ * Compare interactive `@eN` refs between a previous snapshot and a new post-click
+ * snapshot to surface newly revealed controls (e.g. custom SPA dropdown options).
+ * Tags newly added lines in compact tree text with a leading `*` marker.
+ */
+export function computeAddedInteractiveRefs(
+  previous: SnapshotState,
+  current: SnapshotBuildResult
+): { addedRefs: Record<string, SnapshotRefInfo>; annotatedText: string } {
+  const prevStableKeys = new Set<string>();
+  const prevSigCounts = new Map<string, number>();
+
+  for (const entry of previous.entries) {
+    if (entry.ref === undefined) continue;
+    if (entry.key !== undefined && !entry.key.startsWith("dom:")) {
+      prevStableKeys.add(entry.key);
+    }
+    const sig = interactiveSignature(entry.role, entry.name);
+    prevSigCounts.set(sig, (prevSigCounts.get(sig) ?? 0) + 1);
+  }
+
+  const addedRefs: Record<string, SnapshotRefInfo> = {};
+  const addedRefSet = new Set<string>();
+
+  for (const entry of current.state.entries) {
+    if (entry.ref === undefined) continue;
+    const sig = interactiveSignature(entry.role, entry.name);
+    if (entry.key !== undefined && !entry.key.startsWith("dom:") && prevStableKeys.has(entry.key)) {
+      const remaining = prevSigCounts.get(sig) ?? 0;
+      if (remaining > 0) prevSigCounts.set(sig, remaining - 1);
+      continue;
+    }
+    const remaining = prevSigCounts.get(sig) ?? 0;
+    if (remaining > 0) {
+      prevSigCounts.set(sig, remaining - 1);
+      continue;
+    }
+    addedRefSet.add(entry.ref);
+    addedRefs[entry.ref] = current.refs[entry.ref] ?? {
+      role: entry.role,
+      ...(entry.name !== undefined ? { name: entry.name } : {}),
+      ...(entry.key !== undefined ? { key: entry.key } : {}),
+      ...(entry.rect !== undefined ? { rect: { ...entry.rect } } : {})
+    };
+  }
+
+  if (addedRefSet.size === 0 || current.treeDiff) {
+    return { addedRefs, annotatedText: current.text };
+  }
+
+  const annotatedLines = current.text.split("\n").map((line) => {
+    const match = /^(\s*)- (.*\[ref=(@e\d+)\].*)$/.exec(line);
+    if (match !== null && addedRefSet.has(match[3] as string)) {
+      return `${match[1]}* ${match[2]}`;
+    }
+    return line;
+  });
+
+  return { addedRefs, annotatedText: annotatedLines.join("\n") };
+}

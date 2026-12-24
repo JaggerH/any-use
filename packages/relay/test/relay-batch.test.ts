@@ -6,6 +6,7 @@ import { createMockRouter, type BatchResult, type AnyEnvelope } from "@any-use/c
 import {
   RemoteDriverProxy,
   RemoteRelayClient,
+  batchTimeoutMs,
   startRelayServer,
   type RunningRelayServer
 } from "../src/index.js";
@@ -195,5 +196,42 @@ describe("relay POST /v1/batch", () => {
     });
     expect(outsideBatch.ok).toBe(false);
     if (!outsideBatch.ok) expect(outsideBatch.error.code).toBe("permission_denied");
+  });
+
+  it("scales /v1/batch HTTP timeout dynamically with step count and forwards postSnapshot & delayMs", async () => {
+    expect(batchTimeoutMs(1)).toBe(30_000);
+    expect(batchTimeoutMs(5)).toBe(30_000);
+    expect(batchTimeoutMs(6)).toBe(36_000);
+    expect(batchTimeoutMs(10)).toBe(60_000);
+    expect(batchTimeoutMs(20)).toBe(120_000);
+    expect(batchTimeoutMs(50)).toBe(120_000);
+
+    const { running } = await start();
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const client = new RemoteRelayClient({
+      baseUrl: running.url,
+      token: TOKEN,
+      fetch: async (input, init) => {
+        if (typeof init?.body === "string") {
+          sentBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        }
+        return fetch(input, init);
+      }
+    });
+
+    const envelope = await client.batch("localhost", "browser:chrome:1", {
+      postSnapshot: "final",
+      steps: [
+        { op: "act", request: { kind: "fill", selector: 'input[name="title"]', text: "Bug" } },
+        { op: "wait", delayMs: 5 },
+        { op: "wait", request: { selector: ".ready", timeoutMs: 200 } }
+      ]
+    });
+    expect(envelope.ok).toBe(true);
+    if (envelope.ok) {
+      expect(envelope.data?.completed).toBe(3);
+      expect(envelope.snapshot?.text).toContain("Mock Shop");
+    }
+    expect(sentBodies[0]?.postSnapshot).toBe("final");
   });
 });

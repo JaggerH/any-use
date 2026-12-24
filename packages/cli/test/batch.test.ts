@@ -268,4 +268,81 @@ describe("any-use batch CLI", () => {
     }
     expect(batchCalls).toBe(1);
   });
+
+  it("supports --steps-file <path>, --steps-file - (stdin), --post-snapshot, wait --selector, and screenshot --annotate", async () => {
+    const ctx = createContext();
+    const stepsPayload = {
+      postSnapshot: "final",
+      steps: [
+        { op: "act", request: { kind: "fill", selector: 'input[name="title"]', text: "Vuln Title" } },
+        { op: "wait", delayMs: 1 },
+        { op: "wait", request: { selector: ".form-ready", timeoutMs: 200 } }
+      ]
+    };
+    const filePath = join(ctx.io.cwd, "form-steps.json");
+    writeFileSync(filePath, JSON.stringify(stepsPayload), "utf8");
+
+    expect(
+      await ctx.run(["batch", "browser:chrome:1", "--steps-file", filePath, "--mock", "--json"])
+    ).toBe(0);
+    const fromFile = parse<BatchResult>(ctx.stdout());
+    expect(fromFile.ok).toBe(true);
+    if (fromFile.ok) {
+      expect(fromFile.data).toMatchObject({ completed: 3, total: 3, stoppedEarly: false });
+      expect(fromFile.snapshot?.text).toContain("Mock Shop");
+    }
+
+    // --steps-file - reads from stdin (readStdin hook) with --post-snapshot none
+    ctx.io.readStdin = () => JSON.stringify(stepsPayload.steps);
+    expect(
+      await ctx.run([
+        "batch",
+        "browser:chrome:1",
+        "--steps-file",
+        "-",
+        "--post-snapshot",
+        "none",
+        "--mock",
+        "--json"
+      ])
+    ).toBe(0);
+    const fromStdin = parse<BatchResult>(ctx.stdout());
+    expect(fromStdin.ok).toBe(true);
+    if (fromStdin.ok) {
+      expect(fromStdin.data).toMatchObject({ completed: 3, total: 3 });
+      expect(fromStdin.snapshot).toBeUndefined();
+      expect(fromStdin.data?.snapshot).toBeUndefined();
+    }
+
+    // Passing both --steps and --steps-file is rejected
+    expect(
+      await ctx.run([
+        "batch",
+        "browser:chrome:1",
+        "--steps",
+        "[]",
+        "--steps-file",
+        filePath,
+        "--mock",
+        "--json"
+      ])
+    ).toBe(1);
+
+    // wait --selector CLI flag
+    expect(
+      await ctx.run(["wait", "browser:chrome:1", "--selector", ".option-list", "--timeout", "200", "--mock", "--json"])
+    ).toBe(0);
+    const waited = parse<{ satisfied: boolean; matched?: { selector?: string } }>(ctx.stdout());
+    expect(waited.ok).toBe(true);
+    if (waited.ok) expect(waited.data?.matched?.selector).toBe(".option-list");
+
+    // screenshot --annotate CLI flag
+    const shotOut = join(ctx.io.cwd, "annotated.png");
+    expect(
+      await ctx.run(["screenshot", "browser:chrome:1", "--annotate", "--out", shotOut, "--mock", "--json"])
+    ).toBe(0);
+    const shot = parse<{ format: string; savedTo: string }>(ctx.stdout());
+    expect(shot.ok).toBe(true);
+    if (shot.ok) expect(shot.data?.savedTo).toBe(shotOut);
+  });
 });

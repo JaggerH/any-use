@@ -1287,14 +1287,30 @@ export class MockDriver implements AnyDriver {
     const hasText = req.text !== undefined;
     const hasGone = req.gone !== undefined;
     const hasEnabled = req.enabled !== undefined;
-    if (!hasText && !hasGone && !hasEnabled) {
-      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
+    const hasSelector = req.selector !== undefined;
+    const hasDelay = req.delayMs !== undefined;
+    if (!hasText && !hasGone && !hasEnabled && !hasSelector && !hasDelay) {
+      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled, selector, delayMs", {
         hint: 'Example: wait browser:chrome:1 --text "Order placed" --timeout 3000'
       });
     }
     if (hasText && req.text === "") throw new AnyError("invalid_argument", 'wait "text" must be non-empty');
     if (hasGone && req.gone === "") throw new AnyError("invalid_argument", 'wait "gone" must be non-empty');
     if (hasEnabled && req.enabled === "") throw new AnyError("invalid_argument", 'wait "enabled" must be non-empty');
+    if (hasSelector && (typeof req.selector !== "string" || req.selector.trim() === "")) {
+      throw new AnyError("invalid_argument", 'wait "selector" must be non-empty');
+    }
+    if (hasDelay && !hasText && !hasGone && !hasEnabled && !hasSelector) {
+      const delayMs = req.delayMs as number;
+      const started = this.now();
+      if (delayMs > 0) await sleep(delayMs);
+      return {
+        satisfied: true,
+        elapsedMs: Math.max(0, this.now() - started),
+        conditions: [`delayMs=${delayMs}`],
+        matched: { delayMs }
+      };
+    }
     const timeoutMs = req.timeoutMs ?? 5000;
     if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs < 0) {
       throw new AnyError("invalid_argument", `timeoutMs must be a number >= 0, got ${String(timeoutMs)}`);
@@ -1309,6 +1325,7 @@ export class MockDriver implements AnyDriver {
     if (hasText) conditions.push(`text=${JSON.stringify(req.text)}`);
     if (hasGone) conditions.push(`gone=${JSON.stringify(req.gone)}`);
     if (hasEnabled) conditions.push(`enabled=${JSON.stringify(req.enabled)}`);
+    if (hasSelector) conditions.push(`selector=${JSON.stringify(req.selector)}`);
 
     let enabledRefInfo: { normalized: string; key: string } | undefined;
     if (hasEnabled && REF_PATTERN.test((req.enabled as string).trim())) {
@@ -1350,6 +1367,12 @@ export class MockDriver implements AnyDriver {
       if (hasGone) {
         const stillThere = treeText.toLowerCase().includes((req.gone as string).toLowerCase());
         if (!stillThere) matched.gone = req.gone;
+        else ok = false;
+      }
+      if (hasSelector) {
+        const sel = (req.selector as string).trim();
+        const selectorMissing = /\bmissing\b|\bnot-found\b|\bnonexistent\b/i.test(sel);
+        if (!selectorMissing) matched.selector = sel;
         else ok = false;
       }
       if (hasEnabled) {

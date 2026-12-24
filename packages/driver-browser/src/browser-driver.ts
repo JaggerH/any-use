@@ -2,6 +2,7 @@ import {
   ACT_KINDS,
   AnyError,
   buildSnapshot,
+  computeAddedInteractiveRefs,
   readEnvWithFallback,
   resolveBundledNodeBin,
   type A11yNode,
@@ -625,6 +626,7 @@ export class BrowserDriver implements AnyDriver {
         : undefined;
     const actContext = {
       ...(stored?.rawText !== undefined ? { previousText: stored.rawText } : {}),
+      ...(stored !== undefined && stored.nodes.length > 0 ? { previousNodes: stored.nodes } : {}),
       ...(targetNode?.editable === true ? { targetNodeEditable: true } : {}),
       ...(targetNode?.role !== undefined ? { targetNodeRole: targetNode.role } : {})
     };
@@ -670,10 +672,23 @@ export class BrowserDriver implements AnyDriver {
         prevOpts?.maxNodes !== undefined ||
         prevOpts?.maxDepth !== undefined;
       const options = hadFilters ? {} : (prevOpts ?? {});
-      const built = buildSnapshot(postSnapshotNodes, {
+      let built = buildSnapshot(postSnapshotNodes, {
         ...options,
         ...(!hadFilters && stored !== undefined ? { previous: stored.state } : {})
       });
+      let addedRefs: ActResult["addedRefs"];
+      if (
+        activeReq.kind === "click" &&
+        activeReq.skipPostSnapshot !== true &&
+        activeReq.revealDiff !== false &&
+        stored !== undefined
+      ) {
+        const diff = computeAddedInteractiveRefs(stored.state, built);
+        if (Object.keys(diff.addedRefs).length > 0) {
+          addedRefs = diff.addedRefs;
+          built = { ...built, text: diff.annotatedText };
+        }
+      }
       const rawText = postSnapshotRawText ?? stored?.rawText;
       this.snapshots.set(key, {
         state: built.state,
@@ -684,7 +699,7 @@ export class BrowserDriver implements AnyDriver {
         options
       });
       this.handles.replace(key, handlePinsFor(built, postSnapshotNodes));
-      out = { ...out, snapshot: built };
+      out = { ...out, snapshot: built, ...(addedRefs !== undefined ? { addedRefs } : {}) };
     } else if (postSnapshotUnchanged !== true) {
       this.clearPostSnapshotFreshness(key);
     }
@@ -703,6 +718,17 @@ export class BrowserDriver implements AnyDriver {
   async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     const browserTarget = this.requireTarget(target);
     const adapter = await this.requireAdapter();
+    if (req.annotate === true && adapter === this.mcp) {
+      const stored = this.snapshots.get(this.targetKey(browserTarget));
+      const annotateRefs = (stored?.state.entries ?? [])
+        .filter((entry) => entry.ref !== undefined)
+        .map((entry) => ({
+          ref: entry.ref as string,
+          ...(entry.key !== undefined ? { key: entry.key } : {}),
+          ...(entry.rect !== undefined ? { rect: { ...entry.rect } } : {})
+        }));
+      return this.mcp.screenshot(browserTarget, req, annotateRefs);
+    }
     return adapter.screenshot(browserTarget, req);
   }
 

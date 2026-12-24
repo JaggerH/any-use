@@ -71,8 +71,14 @@ export interface RemoteDriverProxyOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-/** Generous HTTP timeout for /v1/screenshot so server-side capture caps (~20s) return structured wait_timeout before client abort. */
+/** Generous HTTP timeout for /v1/screenshot so server-side capture caps (<=18s) return structured wait_timeout before client abort. */
 export const RELAY_SCREENSHOT_TIMEOUT_MS = 40_000;
+
+/** Dynamic HTTP timeout for /v1/batch scaled with step count: clamp(30s, 120s, steps * 6s). */
+export function batchTimeoutMs(stepCount: number): number {
+  const count = Number.isFinite(stepCount) && stepCount > 0 ? Math.trunc(stepCount) : 1;
+  return Math.min(120_000, Math.max(DEFAULT_TIMEOUT_MS, count * 6_000));
+}
 
 function isRequestTimeoutError(error: unknown, timedOut: boolean): boolean {
   if (timedOut) return true;
@@ -505,7 +511,14 @@ export class RemoteRelayClient {
     target: string,
     req: BatchRequest & { sessionId?: string } & RemoteCallOptions
   ): Promise<AnyEnvelope<BatchResult>> {
-    const envelope = await this.requestEnvelope<BatchResult>(host, "/v1/batch", { ...req, target }, req);
+    const stepCount = Array.isArray(req.steps) ? req.steps.length : 1;
+    const call: RemoteCallOptions = {
+      ...req,
+      timeoutMs:
+        req.timeoutMs ??
+        (this.options.timeoutMs !== undefined ? this.options.timeoutMs : batchTimeoutMs(stepCount))
+    };
+    const envelope = await this.requestEnvelope<BatchResult>(host, "/v1/batch", { ...req, target }, call);
     return prefixBatchResultTargets(host, envelope);
   }
 

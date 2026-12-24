@@ -50,14 +50,18 @@ import {
   buildDomFillScript,
   buildDomInteractiveScanScript,
   buildDomSelectScript,
+  buildDomSelectorCheckScript,
   buildDomToggleScript,
   buildElementFocusScript,
   buildPrepareUploadScript,
   buildRestoreUploadScript,
   buildSelectorLocateScript,
   buildSelectorPointerActionScript,
+  buildSomOverlayInjectScript,
+  buildSomOverlayRemoveScript,
   type DomInteractiveCandidate,
-  type DomTargetLocator
+  type DomTargetLocator,
+  type SomAnnotateRef
 } from "./dom-helpers.js";
 
 export interface ChromeDevtoolsMcpCallerOptions {
@@ -152,9 +156,130 @@ export function buildMcpRoots(uploadDirs?: readonly string[]): McpFilesystemRoot
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
 const DEFAULT_SELECT_PAGE_TIMEOUT_MS = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 15_000;
+const DEFAULT_SCREENSHOT_DEADLINE_MS = 18_000;
+const DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS = 2_000;
+const DEFAULT_PRESS_KEY_TIMEOUT_MS = 10_000;
+const DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS = 2_000;
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000;
 const DEFAULT_DOM_SCAN_TIMEOUT_MS = 2_000;
 const DEFAULT_DOM_SCAN_MAX_NODES = 200;
+
+const BROWSER_KEY_ALIASES: Readonly<Record<string, string>> = {
+  ctrl: "Control",
+  control: "Control",
+  cmd: "Meta",
+  command: "Meta",
+  super: "Meta",
+  win: "Meta",
+  windows: "Meta",
+  meta: "Meta",
+  os: "Meta",
+  alt: "Alt",
+  opt: "Alt",
+  option: "Alt",
+  shift: "Shift",
+  esc: "Escape",
+  escape: "Escape",
+  del: "Delete",
+  delete: "Delete",
+  bksp: "Backspace",
+  backspace: "Backspace",
+  bs: "Backspace",
+  ret: "Enter",
+  return: "Enter",
+  enter: "Enter",
+  cr: "Enter",
+  tab: "Tab",
+  space: "Space",
+  spacebar: "Space",
+  up: "ArrowUp",
+  arrowup: "ArrowUp",
+  down: "ArrowDown",
+  arrowdown: "ArrowDown",
+  left: "ArrowLeft",
+  arrowleft: "ArrowLeft",
+  right: "ArrowRight",
+  arrowright: "ArrowRight",
+  pgup: "PageUp",
+  pageup: "PageUp",
+  pgdn: "PageDown",
+  pgdown: "PageDown",
+  pagedown: "PageDown",
+  home: "Home",
+  end: "End",
+  ins: "Insert",
+  insert: "Insert"
+};
+
+const PRIMARY_MODIFIER_KEYS: ReadonlySet<string> = new Set(["Control", "Meta", "Alt"]);
+
+/**
+ * Normalize keyboard shortcuts and key aliases for `chrome-devtools-mcp` `press_key`:
+ * - Maps common aliases (`Ctrl`→`Control`, `Cmd`/`Command`/`Super`/`Win`→`Meta`,
+ *   `Opt`/`Option`→`Alt`, `Esc`→`Escape`, `Del`→`Delete`, `Return`→`Enter`, `Spacebar`→`Space`).
+ * - Fixes uppercase single-letter combo hangs (`Control+A`→`Control+a`, `Ctrl+V`→`Control+v`)
+ *   when modifiers include Control/Meta/Alt WITHOUT Shift, while preserving
+ *   `Control+Shift+A`, `Shift+A`, and standalone `A`.
+ */
+export function normalizeBrowserKey(rawKey: string): string {
+  if (rawKey === " ") return "Space";
+  const trimmed = rawKey.trim();
+  if (trimmed === "") return "";
+  const parts: string[] = [];
+  let buf = "";
+  for (const ch of trimmed) {
+    if (ch === "+" && buf.length > 0) {
+      parts.push(buf.trim());
+      buf = "";
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf.length > 0) parts.push(buf.trim());
+  if (parts.length === 0) return trimmed;
+
+  const normalizeToken = (token: string): string => {
+    const lower = token.toLowerCase();
+    const mapped = BROWSER_KEY_ALIASES[lower];
+    if (mapped !== undefined) return mapped;
+    const fnMatch = /^f([1-9]|1\d|2[0-4])$/i.exec(token);
+    if (fnMatch !== null) return `F${fnMatch[1]}`;
+    return token;
+  };
+
+  const normalized = parts.map(normalizeToken);
+  if (normalized.length === 1) return normalized[0] as string;
+
+  const rawModifiers = normalized.slice(0, -1);
+  const modifiers: string[] = [];
+  const seen = new Set<string>();
+  for (const mod of rawModifiers) {
+    if (seen.has(mod)) continue;
+    seen.add(mod);
+    modifiers.push(mod);
+  }
+  let primary = normalized[normalized.length - 1] as string;
+  const hasPrimaryModifier = modifiers.some((m) => PRIMARY_MODIFIER_KEYS.has(m));
+  const hasShift = modifiers.includes("Shift");
+  if (hasPrimaryModifier && !hasShift && /^[A-Z]$/.test(primary)) {
+    primary = primary.toLowerCase();
+  }
+  return [...modifiers, primary].join("+");
+}
+
+function stripDomSyntheticNodes(nodes: readonly A11yNode[]): A11yNode[] {
+  const out: A11yNode[] = [];
+  for (const node of nodes) {
+    if (node.key !== undefined && node.key.startsWith("dom:")) continue;
+    if (node.children !== undefined && node.children.length > 0) {
+      const kids = stripDomSyntheticNodes(node.children);
+      out.push({ ...node, ...(kids.length > 0 ? { children: kids } : { children: undefined }) });
+    } else {
+      out.push(node);
+    }
+  }
+  return out;
+}
 const VALUE_CARRYING_ACT_KINDS: ReadonlySet<string> = new Set(["fill", "type", "select"]);
 const READ_ONLY_CDT_TOOLS: ReadonlySet<string> = new Set([
   "list_pages",
@@ -865,7 +990,9 @@ export class ChromeDevtoolsMcpUpstream {
         ? DEFAULT_SCREENSHOT_TIMEOUT_MS
         : name === "select_page"
           ? DEFAULT_SELECT_PAGE_TIMEOUT_MS
-          : DEFAULT_MCP_TOOL_TIMEOUT_MS;
+          : name === "press_key"
+            ? DEFAULT_PRESS_KEY_TIMEOUT_MS
+            : DEFAULT_MCP_TOOL_TIMEOUT_MS;
     return Math.max(1, Math.trunc(Math.min(base, cap)));
   }
 
@@ -990,8 +1117,12 @@ export class ChromeDevtoolsMcpUpstream {
     return pages;
   }
 
-  private async listPages(): Promise<ParsedPage[]> {
-    const result = await this.tool("list_pages", {});
+  private async listPages(timeoutMs?: number): Promise<ParsedPage[]> {
+    const result = await this.tool(
+      "list_pages",
+      {},
+      timeoutMs !== undefined ? { timeoutMs } : undefined
+    );
     const pages = this.parsePagesResult(result);
     this.pageIdByTab.clear();
     const nextMeta = new Map<string, string>();
@@ -1022,11 +1153,11 @@ export class ChromeDevtoolsMcpUpstream {
     return pages;
   }
 
-  private async pageIdFor(target: BrowserTarget): Promise<number> {
+  private async pageIdFor(target: BrowserTarget, timeoutMs?: number): Promise<number> {
     if (target.tabId !== undefined) {
       let pageId = this.pageIdByTab.get(target.tabId);
       if (pageId === undefined) {
-        await this.listPages();
+        await this.listPages(timeoutMs);
         pageId = this.pageIdByTab.get(target.tabId);
       }
       if (pageId === undefined) {
@@ -1036,7 +1167,7 @@ export class ChromeDevtoolsMcpUpstream {
       }
       return pageId;
     }
-    const pages = this.pageIdByTab.size > 0 ? undefined : await this.listPages();
+    const pages = this.pageIdByTab.size > 0 ? undefined : await this.listPages(timeoutMs);
     if (pages !== undefined) {
       const selected = pages.find((page) => page.selected) ?? pages[0];
       if (selected === undefined) {
@@ -1047,7 +1178,7 @@ export class ChromeDevtoolsMcpUpstream {
       return selected.pageId;
     }
     // Refresh when the cache is populated but no selected target was requested.
-    const refreshed = await this.listPages();
+    const refreshed = await this.listPages(timeoutMs);
     const selected = refreshed.find((page) => page.selected) ?? refreshed[0];
     if (selected === undefined) {
       throw new AnyError("not_found", "chrome-devtools-mcp reported no open pages.", {
@@ -1057,16 +1188,25 @@ export class ChromeDevtoolsMcpUpstream {
     return selected.pageId;
   }
 
-  private async selectPage(target: BrowserTarget, pageId: number, bringToFront = false): Promise<void> {
+  private async selectPage(
+    target: BrowserTarget,
+    pageId: number,
+    bringToFront = false,
+    timeoutMs?: number
+  ): Promise<void> {
     if (!bringToFront && target.tabId === undefined) return;
     // Consecutive operations on the same tab reuse the already-selected page:
     // only call select_page when the tab changed, the page closed, bringToFront
     // is required (e.g. screenshot of a background tab), or after a transport rebuild.
     if (!bringToFront && this.lastSelectedPageId === pageId) return;
-    await this.tool("select_page", {
-      pageId,
-      ...(bringToFront ? { bringToFront: true } : {})
-    });
+    await this.tool(
+      "select_page",
+      {
+        pageId,
+        ...(bringToFront ? { bringToFront: true } : {})
+      },
+      timeoutMs !== undefined ? { timeoutMs } : undefined
+    );
     this.lastSelectedPageId = pageId;
   }
 
@@ -1085,7 +1225,10 @@ export class ChromeDevtoolsMcpUpstream {
     });
   }
 
-  private async scanDomInteractiveNodes(pageId: number): Promise<DomInteractiveCandidate[]> {
+  private async scanDomInteractiveNodes(
+    pageId: number,
+    timeoutMs: number = DEFAULT_DOM_SCAN_TIMEOUT_MS
+  ): Promise<DomInteractiveCandidate[]> {
     try {
       const result = await this.tool(
         "evaluate_script",
@@ -1095,7 +1238,7 @@ export class ChromeDevtoolsMcpUpstream {
           function: buildDomInteractiveScanScript({ maxNodes: DEFAULT_DOM_SCAN_MAX_NODES }),
           waitForStableDom: false
         },
-        { timeoutMs: DEFAULT_DOM_SCAN_TIMEOUT_MS }
+        { timeoutMs }
       );
       const value = parseEvaluateScriptResult(result);
       if (!isRecord(value) || value.ok !== true || !Array.isArray(value.items)) return [];
@@ -1407,11 +1550,18 @@ export class ChromeDevtoolsMcpUpstream {
     req: ActRequest,
     locator: DomTargetLocator,
     dblClick: boolean,
-    isDomRef = false
+    isDomRef = false,
+    previousNodes?: A11yNode[]
   ): Promise<ChromeDevtoolsActResult> {
     const action = dblClick ? "dblclick" : "click";
     const meta = locatorResultMeta(locator);
     const desc = describeDomLocator(locator);
+    const skipPostSnapshot = req.skipPostSnapshot === true;
+    const shouldRevealDom =
+      !dblClick &&
+      !skipPostSnapshot &&
+      req.revealDiff !== false &&
+      (previousNodes !== undefined || req.revealDiff === true);
     if (this.clickAtAvailable !== false) {
       const located = await this.runInternalDomHelper(pageId, buildSelectorLocateScript(locator, action), {
         waitForStableDom: false,
@@ -1429,7 +1579,7 @@ export class ChromeDevtoolsMcpUpstream {
             x,
             y,
             ...(dblClick ? { dblClick: true } : {}),
-            includeSnapshot: true
+            includeSnapshot: !skipPostSnapshot
           });
           this.clickAtAvailable = true;
           assertNoChallenge(mcpText(clickResult));
@@ -1441,8 +1591,17 @@ export class ChromeDevtoolsMcpUpstream {
             message: `chrome-devtools-mcp click_at completed for ${desc}`,
             data: { upstream: "chrome-devtools-mcp", tool: "click_at", ...meta, x, y }
           };
-          const postNodes = extractCdtSnapshotNodes(clickResult);
-          if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+          if (!skipPostSnapshot) {
+            let postNodes = extractCdtSnapshotNodes(clickResult);
+            if (shouldRevealDom) {
+              const domCandidates = await this.scanDomInteractiveNodes(pageId);
+              if (domCandidates.length > 0) {
+                const baseNodes = postNodes ?? stripDomSyntheticNodes(previousNodes ?? []);
+                postNodes = mergeDomInteractiveNodes(baseNodes, domCandidates);
+              }
+            }
+            if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+          }
           return out;
         } catch (error) {
           if (!isClickAtUnavailableError(error)) throw error;
@@ -1453,9 +1612,9 @@ export class ChromeDevtoolsMcpUpstream {
     const clicked = await this.runInternalDomHelper(
       pageId,
       buildSelectorPointerActionScript(locator, action),
-      { waitForStableDom: true, locator, isDomRef, actionLabel: action }
+      { waitForStableDom: !skipPostSnapshot, locator, isDomRef, actionLabel: action }
     );
-    return {
+    const out: ChromeDevtoolsActResult = {
       kind: req.kind,
       ...(req.ref !== undefined ? { ref: req.ref } : {}),
       sideEffectDelivered: "yes",
@@ -1469,6 +1628,14 @@ export class ChromeDevtoolsMcpUpstream {
         ...(num(clicked.y) !== undefined ? { y: num(clicked.y) } : {})
       }
     };
+    if (shouldRevealDom) {
+      const domCandidates = await this.scanDomInteractiveNodes(pageId);
+      if (domCandidates.length > 0) {
+        const baseNodes = stripDomSyntheticNodes(previousNodes ?? []);
+        out.postSnapshotNodes = mergeDomInteractiveNodes(baseNodes, domCandidates);
+      }
+    }
+    return out;
   }
 
   private async domFill(
@@ -1480,17 +1647,45 @@ export class ChromeDevtoolsMcpUpstream {
   ): Promise<ChromeDevtoolsActResult> {
     const mode = req.kind === "type" ? "type" : "fill";
     const value = req.text ?? "";
-    const filled = await this.runInternalDomHelper(
+    const skipPostSnapshot = req.skipPostSnapshot === true;
+    const waitForStableDom = !skipPostSnapshot;
+    const targetArg = uid !== undefined ? null : (locator ?? "");
+    let filled = await this.runInternalDomHelper(
       pageId,
-      buildDomFillScript(uid !== undefined ? null : (locator ?? ""), value, mode),
+      buildDomFillScript(targetArg, value, mode, { deferClearToCdp: mode === "fill" }),
       {
         ...(uid !== undefined ? { args: [uid] } : {}),
-        waitForStableDom: true,
+        waitForStableDom,
         ...(locator !== undefined ? { locator } : {}),
         isDomRef,
         actionLabel: mode
       }
     );
+    if (filled.needsCdpClear === true) {
+      // Cross-platform clear: DOM selectAllChildren already selected all editor children,
+      // so a single real CDP Backspace clears Slate/WangEditor/ProseMirror AST cleanly
+      // on Windows, Linux, and macOS without Ctrl-vs-Meta divergence.
+      try {
+        await this.tool(
+          "press_key",
+          { pageId, key: "Backspace", includeSnapshot: false },
+          { timeoutMs: DEFAULT_PRESS_KEY_TIMEOUT_MS }
+        );
+      } catch {
+        // Best-effort CDP clear; proceed to paste/fill pass regardless.
+      }
+      filled = await this.runInternalDomHelper(
+        pageId,
+        buildDomFillScript(targetArg, value, mode, { deferClearToCdp: false }),
+        {
+          ...(uid !== undefined ? { args: [uid] } : {}),
+          waitForStableDom,
+          ...(locator !== undefined ? { locator } : {}),
+          isDomRef,
+          actionLabel: mode
+        }
+      );
+    }
     return {
       kind: req.kind,
       ...(req.ref !== undefined ? { ref: req.ref } : {}),
@@ -1502,6 +1697,7 @@ export class ChromeDevtoolsMcpUpstream {
         mode,
         fieldKind: str(filled.kind) ?? "input",
         verified: filled.verified === true,
+        ...(str(filled.astSync) !== undefined ? { astSync: str(filled.astSync) } : {}),
         ...(num(filled.length) !== undefined ? { length: num(filled.length) } : {}),
         ...(filled.usedFallback === true ? { usedFallback: true } : {}),
         ...(locator !== undefined ? locatorResultMeta(locator) : {})
@@ -1556,10 +1752,10 @@ export class ChromeDevtoolsMcpUpstream {
         pageId,
         uid: targetUid,
         filePaths: paths,
-        includeSnapshot: true
+        includeSnapshot: req.skipPostSnapshot !== true
       });
       assertNoChallenge(mcpText(uploadResult));
-      const postNodes = extractCdtSnapshotNodes(uploadResult);
+      const postNodes = req.skipPostSnapshot === true ? undefined : extractCdtSnapshotNodes(uploadResult);
       const out: ChromeDevtoolsActResult = {
         kind: req.kind,
         ...(req.ref !== undefined ? { ref: req.ref } : {}),
@@ -1625,7 +1821,7 @@ export class ChromeDevtoolsMcpUpstream {
         pageId,
         uid: uid as string,
         filePaths: paths,
-        includeSnapshot: true
+        includeSnapshot: req.skipPostSnapshot !== true
       });
       assertNoChallenge(mcpText(uploadResult));
       const out: ChromeDevtoolsActResult = {
@@ -1635,7 +1831,7 @@ export class ChromeDevtoolsMcpUpstream {
         message: "chrome-devtools-mcp upload_file completed",
         data: { upstream: "chrome-devtools-mcp", tool: "upload_file", paths }
       };
-      const postNodes = extractCdtSnapshotNodes(uploadResult);
+      const postNodes = req.skipPostSnapshot === true ? undefined : extractCdtSnapshotNodes(uploadResult);
       if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
       return out;
     } catch (error) {
@@ -1656,7 +1852,12 @@ export class ChromeDevtoolsMcpUpstream {
     target: BrowserTarget,
     req: ActRequest,
     upstreamRef: string | undefined,
-    state?: { previousText?: string; targetNodeEditable?: boolean; targetNodeRole?: string }
+    state?: {
+      previousText?: string;
+      previousNodes?: A11yNode[];
+      targetNodeEditable?: boolean;
+      targetNodeRole?: string;
+    }
   ): Promise<ChromeDevtoolsActResult> {
     if (req.kind === "tab-open") return this.openTab(req);
     if (req.kind === "tab-close") return this.closeTab(target, req);
@@ -1673,6 +1874,7 @@ export class ChromeDevtoolsMcpUpstream {
       return this.uploadFiles(target, req, upstreamRef, uploadPaths, pageId);
     }
     await this.selectPage(target, pageId);
+    const skipPostSnapshot = req.skipPostSnapshot === true;
     const domSel = domRefSelector(upstreamRef);
     const uid = domSel !== undefined
       ? undefined
@@ -1699,10 +1901,10 @@ export class ChromeDevtoolsMcpUpstream {
       case "click": {
         const resolved = requireTarget();
         if (resolved.uid === undefined && resolved.locator !== undefined) {
-          return this.clickByLocator(pageId, req, resolved.locator, false, resolved.isDomRef);
+          return this.clickByLocator(pageId, req, resolved.locator, false, resolved.isDomRef, state?.previousNodes);
         }
         tool = "click";
-        args = { pageId, uid: resolved.uid as string, includeSnapshot: true };
+        args = { pageId, uid: resolved.uid as string, includeSnapshot: !skipPostSnapshot };
         break;
       }
       case "dblclick": {
@@ -1711,7 +1913,7 @@ export class ChromeDevtoolsMcpUpstream {
           return this.clickByLocator(pageId, req, resolved.locator, true, resolved.isDomRef);
         }
         tool = "click";
-        args = { pageId, uid: resolved.uid as string, dblClick: true, includeSnapshot: true };
+        args = { pageId, uid: resolved.uid as string, dblClick: true, includeSnapshot: !skipPostSnapshot };
         break;
       }
       case "right-click":
@@ -1734,7 +1936,7 @@ export class ChromeDevtoolsMcpUpstream {
         if (resolved.uid === undefined && resolved.locator !== undefined) {
           return this.domFill(pageId, req, undefined, resolved.locator, resolved.isDomRef);
         }
-        if (state?.targetNodeEditable === true && state?.targetNodeRole?.toLowerCase() === "generic") {
+        if (state?.targetNodeEditable === true) {
           return this.domFill(pageId, req, resolved.uid as string, undefined);
         }
         try {
@@ -1742,7 +1944,7 @@ export class ChromeDevtoolsMcpUpstream {
             pageId,
             uid: resolved.uid as string,
             value: req.text ?? "",
-            includeSnapshot: true
+            includeSnapshot: !skipPostSnapshot
           });
           assertNoChallenge(mcpText(fillResult));
           this.observePageResult(pageId, fillResult);
@@ -1753,7 +1955,7 @@ export class ChromeDevtoolsMcpUpstream {
             data: { upstream: "chrome-devtools-mcp", tool: "fill" },
             ...(req.ref !== undefined ? { ref: req.ref } : {})
           };
-          const postNodes = extractCdtSnapshotNodes(fillResult);
+          const postNodes = skipPostSnapshot ? undefined : extractCdtSnapshotNodes(fillResult);
           if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
           return out;
         } catch (error) {
@@ -1768,7 +1970,7 @@ export class ChromeDevtoolsMcpUpstream {
           buildDomSelectScript(resolved.uid !== undefined ? null : (resolved.locator ?? ""), req.text ?? ""),
           {
             ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
-            waitForStableDom: true,
+            waitForStableDom: !skipPostSnapshot,
             ...(resolved.locator !== undefined ? { locator: resolved.locator } : {}),
             isDomRef: resolved.isDomRef,
             actionLabel: "select"
@@ -1799,7 +2001,7 @@ export class ChromeDevtoolsMcpUpstream {
           buildDomToggleScript(resolved.uid !== undefined ? null : (resolved.locator ?? ""), desired),
           {
             ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
-            waitForStableDom: true,
+            waitForStableDom: !skipPostSnapshot,
             ...(resolved.locator !== undefined ? { locator: resolved.locator } : {}),
             isDomRef: resolved.isDomRef,
             actionLabel: req.kind
@@ -1851,12 +2053,13 @@ export class ChromeDevtoolsMcpUpstream {
       }
       case "press":
       case "key": {
-        const key = req.key ?? req.text;
-        if (key === undefined) {
+        const rawKey = req.key ?? req.text;
+        if (rawKey === undefined || rawKey.trim() === "" && rawKey !== " ") {
           throw new AnyError("invalid_argument", `act "${req.kind}" requires --key.`);
         }
+        const key = normalizeBrowserKey(rawKey);
         tool = "press_key";
-        args = { pageId, key, includeSnapshot: true };
+        args = { pageId, key, includeSnapshot: !skipPostSnapshot };
         break;
       }
       case "scroll":
@@ -1871,7 +2074,7 @@ export class ChromeDevtoolsMcpUpstream {
           );
         }
         tool = "press_key";
-        args = { pageId, key: req.direction === "up" ? "PageUp" : "PageDown", includeSnapshot: true };
+        args = { pageId, key: req.direction === "up" ? "PageUp" : "PageDown", includeSnapshot: !skipPostSnapshot };
         break;
       case "navigate":
       case "goto": {
@@ -1928,7 +2131,7 @@ export class ChromeDevtoolsMcpUpstream {
           };
         }
         tool = "hover";
-        args = { pageId, uid: resolved.uid as string, includeSnapshot: true };
+        args = { pageId, uid: resolved.uid as string, includeSnapshot: !skipPostSnapshot };
         break;
       }
       default:
@@ -1951,17 +2154,107 @@ export class ChromeDevtoolsMcpUpstream {
       data: { upstream: "chrome-devtools-mcp", tool },
       ...(req.ref !== undefined ? { ref: req.ref } : {})
     };
-    const postNodes = extractCdtSnapshotNodes(result);
-    if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+    if (!skipPostSnapshot) {
+      let postNodes = extractCdtSnapshotNodes(result);
+      if (
+        req.kind === "click" &&
+        req.revealDiff !== false &&
+        (state?.previousNodes !== undefined || req.revealDiff === true) &&
+        postNodes !== undefined &&
+        postNodes.length > 0
+      ) {
+        const domCandidates = await this.scanDomInteractiveNodes(pageId);
+        if (domCandidates.length > 0) {
+          postNodes = mergeDomInteractiveNodes(postNodes, domCandidates);
+        }
+      }
+      if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+    }
     return out;
+  }
+
+  private async checkSelectorPresent(pageId: number, selector: string): Promise<boolean> {
+    const result = await this.tool(
+      "evaluate_script",
+      {
+        pageId,
+        format: "function",
+        function: buildDomSelectorCheckScript(selector),
+        waitForStableDom: false
+      },
+      { timeoutMs: DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS }
+    );
+    const value = parseEvaluateScriptResult(result);
+    if (!isRecord(value)) return false;
+    if (value.ok === false && str(value.reason) === "invalid_selector") {
+      throw new AnyError(
+        "invalid_argument",
+        `Invalid CSS selector "${selector}": ${str(value.message) ?? "syntax error"}`,
+        { hint: "Pass a valid CSS selector for --selector." }
+      );
+    }
+    return value.matched === true;
   }
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
     const conditions = waitConditions(req);
     if (conditions.length === 0) {
-      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled");
+      throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled, selector, delayMs");
     }
-    if (req.text !== undefined && req.gone === undefined && req.enabled === undefined) {
+    if (
+      req.delayMs !== undefined &&
+      req.text === undefined &&
+      req.gone === undefined &&
+      req.enabled === undefined &&
+      req.selector === undefined
+    ) {
+      const start = clock.now();
+      if (req.delayMs > 0) await clock.sleep(req.delayMs);
+      return {
+        satisfied: true,
+        elapsedMs: Math.max(0, clock.now() - start),
+        conditions,
+        matched: { delayMs: req.delayMs }
+      };
+    }
+    if (
+      req.selector !== undefined &&
+      req.text === undefined &&
+      req.gone === undefined &&
+      req.enabled === undefined
+    ) {
+      const pageId = await this.pageIdFor(target);
+      await this.selectPage(target, pageId);
+      const timeoutMs = req.timeoutMs ?? 5_000;
+      const pollIntervalMs = req.pollIntervalMs ?? 100;
+      const start = clock.now();
+      for (;;) {
+        const matched = await this.checkSelectorPresent(pageId, req.selector);
+        if (matched) {
+          return {
+            satisfied: true,
+            elapsedMs: Math.max(0, clock.now() - start),
+            conditions,
+            matched: { selector: req.selector }
+          };
+        }
+        const elapsed = clock.now() - start;
+        if (elapsed >= timeoutMs) {
+          throw new AnyError("wait_timeout", `Wait timed out after ${timeoutMs}ms: ${conditions.join(", ")}`, {
+            retryable: true,
+            sideEffectDelivered: "no",
+            hint: "Take a fresh snapshot to inspect the current page."
+          });
+        }
+        await clock.sleep(Math.max(1, Math.min(pollIntervalMs, timeoutMs - elapsed)));
+      }
+    }
+    if (
+      req.text !== undefined &&
+      req.gone === undefined &&
+      req.enabled === undefined &&
+      req.selector === undefined
+    ) {
       const pageId = await this.pageIdFor(target);
       await this.selectPage(target, pageId);
       const start = clock.now();
@@ -1985,6 +2278,62 @@ export class ChromeDevtoolsMcpUpstream {
         matched: { text: req.text }
       };
     }
+    if (req.selector !== undefined) {
+      const pageId = await this.pageIdFor(target);
+      await this.selectPage(target, pageId);
+      const timeoutMs = req.timeoutMs ?? 5_000;
+      const pollIntervalMs = req.pollIntervalMs ?? 100;
+      const start = clock.now();
+      for (;;) {
+        const [selectorOk, snapRes] = await Promise.all([
+          this.checkSelectorPresent(pageId, req.selector),
+          this.snapshot(target, { fullTree: true }).then((out) => out.result)
+        ]);
+        const text = snapRes.text.toLowerCase();
+        let ok = selectorOk;
+        const matched: NonNullable<WaitResult["matched"]> = {};
+        if (selectorOk) matched.selector = req.selector;
+        if (req.text !== undefined) {
+          if (text.includes(req.text.toLowerCase())) matched.text = req.text;
+          else ok = false;
+        }
+        if (req.gone !== undefined) {
+          if (!text.includes(req.gone.toLowerCase())) matched.gone = req.gone;
+          else ok = false;
+        }
+        if (req.enabled !== undefined) {
+          if (req.enabled.startsWith("@")) {
+            const entry = snapRes.state.entries.find((item) => item.ref === req.enabled);
+            if (entry !== undefined && entry.disabled !== true) matched.enabledRef = req.enabled;
+            else ok = false;
+          } else {
+            const needle = req.enabled.toLowerCase();
+            const entry = snapRes.state.entries.find(
+              (item) => item.ref !== undefined && item.disabled !== true && (item.name ?? "").toLowerCase().includes(needle)
+            );
+            if (entry !== undefined) matched.enabledKey = req.enabled;
+            else ok = false;
+          }
+        }
+        if (ok) {
+          return {
+            satisfied: true,
+            elapsedMs: Math.max(0, clock.now() - start),
+            conditions,
+            matched
+          };
+        }
+        const elapsed = clock.now() - start;
+        if (elapsed >= timeoutMs) {
+          throw new AnyError("wait_timeout", `Wait timed out after ${timeoutMs}ms: ${conditions.join(", ")}`, {
+            retryable: true,
+            sideEffectDelivered: "no",
+            hint: "Take a fresh snapshot to inspect the current tree."
+          });
+        }
+        await clock.sleep(Math.max(1, Math.min(pollIntervalMs, timeoutMs - elapsed)));
+      }
+    }
     return waitForSnapshot(
       () => this.snapshot(target, { fullTree: true }).then((out) => out.result),
       req,
@@ -1992,58 +2341,169 @@ export class ChromeDevtoolsMcpUpstream {
     );
   }
 
-  async screenshot(target: BrowserTarget, req: ScreenshotRequest): Promise<ScreenshotResult> {
-    const pageId = await this.pageIdFor(target);
-    // Headful Chrome suspends compositor frame production for background tabs,
-    // causing CDP Page.captureScreenshot to hang indefinitely until the tab is
-    // visible. Bring the target tab to front before capturing.
-    await this.selectPage(target, pageId, true);
-    const format = normalizeFormat(req.format);
-    const result = await this.tool("take_screenshot", {
-      pageId,
-      format,
-      ...(req.fullPage === true ? { fullPage: true } : {})
-    });
-    const image = (result.content ?? []).find(
-      (item) => item.type === "image" && typeof item.data === "string"
-    );
-    let base64 = image?.data;
-    let mimeType = image?.mimeType;
-    if (base64 === undefined) {
-      const data = mcpData(result);
-      if (isRecord(data)) {
-        base64 = str(findField(data, ["data", "base64", "image"]));
-        mimeType = str(findField(data, ["mimeType", "mime"])) ?? mimeType;
-      } else if (typeof data === "string") {
-        // chrome-devtools-mcp writes screenshots >= 2MB to a temp file and
-        // responds with "Saved screenshot to <path>." instead of inline base64.
-        base64 = readSavedScreenshotBase64(data) ?? (data.includes("Saved screenshot to") ? undefined : data);
+  async screenshot(
+    target: BrowserTarget,
+    req: ScreenshotRequest,
+    annotateRefs?: readonly SomAnnotateRef[]
+  ): Promise<ScreenshotResult> {
+    const base =
+      Number.isFinite(this.opts.timeoutMs) && this.opts.timeoutMs > 0
+        ? this.opts.timeoutMs
+        : DEFAULT_SCREENSHOT_DEADLINE_MS;
+    const totalDeadlineMs = Math.max(1, Math.trunc(Math.min(base, DEFAULT_SCREENSHOT_DEADLINE_MS)));
+    const deadlineAt = Date.now() + totalDeadlineMs;
+    const remainingMs = (): number => Math.max(0, deadlineAt - Date.now());
+    const throwIfExpired = (): number => {
+      const rem = remainingMs();
+      if (rem <= 0) {
+        throw this.timeoutError(
+          "take_screenshot",
+          totalDeadlineMs,
+          new McpToolTimeoutError("take_screenshot", totalDeadlineMs)
+        );
       }
-    }
-    if (base64 === undefined) {
-      const text = mcpText(result);
-      if (text !== "") base64 = readSavedScreenshotBase64(text);
-    }
-    if (base64 === undefined) {
-      throw new AnyError(
-        "internal_error",
-        "chrome-devtools-mcp take_screenshot returned no image data."
-      );
-    }
-    base64 = stripDataUrl(base64);
-    const detectedFormat = mimeType?.includes("jpeg")
-      ? "jpeg"
-      : mimeType?.includes("webp")
-        ? "webp"
-        : format;
-    const data = mcpData(result);
-    const dims = imageDimensions(base64);
-    return {
-      data: base64,
-      mimeType: mimeType ?? mimeForFormat(detectedFormat),
-      format: detectedFormat,
-      width: (isRecord(data) ? num(findField(data, ["width"])) : undefined) ?? dims.width,
-      height: (isRecord(data) ? num(findField(data, ["height"])) : undefined) ?? dims.height
+      return rem;
     };
+
+    const runCapture = async (): Promise<ScreenshotResult> => {
+      const pageId = await this.pageIdFor(
+        target,
+        Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, throwIfExpired())
+      );
+      // Headful Chrome suspends compositor frame production for background tabs,
+      // causing CDP Page.captureScreenshot to hang indefinitely until the tab is
+      // visible. Bring the target tab to front before capturing.
+      await this.selectPage(
+        target,
+        pageId,
+        true,
+        Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, throwIfExpired())
+      );
+      const format = normalizeFormat(req.format);
+      let overlayInjected = false;
+      if (req.annotate === true) {
+        let refsToDraw: readonly SomAnnotateRef[] = annotateRefs ?? [];
+        if (refsToDraw.length === 0) {
+          const domCands = await this.scanDomInteractiveNodes(
+            pageId,
+            Math.min(DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS, throwIfExpired())
+          );
+          refsToDraw = domCands.map((cand, index) => ({
+            ref: `@e${index + 1}`,
+            key: `dom:${cand.refId}`,
+            ...(cand.rect !== undefined ? { rect: cand.rect } : {})
+          }));
+        }
+        try {
+          await this.tool(
+            "evaluate_script",
+            {
+              pageId,
+              format: "function",
+              function: buildSomOverlayInjectScript(refsToDraw),
+              waitForStableDom: false
+            },
+            { timeoutMs: Math.min(DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS, throwIfExpired()) }
+          );
+          overlayInjected = true;
+        } catch {
+          // Best-effort overlay injection must not block taking the screenshot.
+        }
+      }
+      let result: McpToolResult;
+      try {
+        const shotBudget = Math.min(DEFAULT_SCREENSHOT_TIMEOUT_MS, throwIfExpired());
+        result = await this.tool(
+          "take_screenshot",
+          {
+            pageId,
+            format,
+            ...(req.fullPage === true ? { fullPage: true } : {}),
+            ...(format !== "png" ? { quality: 80 } : {})
+          },
+          { timeoutMs: shotBudget }
+        );
+      } finally {
+        if (overlayInjected) {
+          const cleanupBudget = Math.min(1_500, Math.max(250, remainingMs()));
+          const cleanupPromise = this.tool(
+            "evaluate_script",
+            {
+              pageId,
+              format: "function",
+              function: buildSomOverlayRemoveScript(),
+              waitForStableDom: false
+            },
+            { timeoutMs: cleanupBudget }
+          ).catch(() => {
+            /* best-effort overlay removal must never mask capture result or error */
+          });
+          if (remainingMs() > 0) {
+            await cleanupPromise;
+          }
+        }
+      }
+      const image = (result.content ?? []).find(
+        (item) => item.type === "image" && typeof item.data === "string"
+      );
+      let base64 = image?.data;
+      let mimeType = image?.mimeType;
+      if (base64 === undefined) {
+        const data = mcpData(result);
+        if (isRecord(data)) {
+          base64 = str(findField(data, ["data", "base64", "image"]));
+          mimeType = str(findField(data, ["mimeType", "mime"])) ?? mimeType;
+        } else if (typeof data === "string") {
+          // chrome-devtools-mcp writes screenshots >= 2MB to a temp file and
+          // responds with "Saved screenshot to <path>." instead of inline base64.
+          base64 = readSavedScreenshotBase64(data) ?? (data.includes("Saved screenshot to") ? undefined : data);
+        }
+      }
+      if (base64 === undefined) {
+        const text = mcpText(result);
+        if (text !== "") base64 = readSavedScreenshotBase64(text);
+      }
+      if (base64 === undefined) {
+        throw new AnyError(
+          "internal_error",
+          "chrome-devtools-mcp take_screenshot returned no image data."
+        );
+      }
+      base64 = stripDataUrl(base64);
+      const detectedFormat = mimeType?.includes("jpeg")
+        ? "jpeg"
+        : mimeType?.includes("webp")
+          ? "webp"
+          : format;
+      const data = mcpData(result);
+      const dims = imageDimensions(base64);
+      return {
+        data: base64,
+        mimeType: mimeType ?? mimeForFormat(detectedFormat),
+        format: detectedFormat,
+        width: (isRecord(data) ? num(findField(data, ["width"])) : undefined) ?? dims.width,
+        height: (isRecord(data) ? num(findField(data, ["height"])) : undefined) ?? dims.height
+      };
+    };
+
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const capturePromise = runCapture();
+    capturePromise.catch(() => { /* handled via race */ });
+    return await new Promise<ScreenshotResult>((resolve, reject) => {
+      deadlineTimer = setTimeout(() => {
+        this.lastSelectedPageId = undefined;
+        reject(
+          this.timeoutError(
+            "take_screenshot",
+            totalDeadlineMs,
+            new McpToolTimeoutError("take_screenshot", totalDeadlineMs)
+          )
+        );
+      }, totalDeadlineMs);
+      deadlineTimer.unref?.();
+      capturePromise.then(resolve, reject);
+    }).finally(() => {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+    });
   }
 }
