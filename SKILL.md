@@ -45,7 +45,7 @@ Official upstream engines ship **inside any-use** — install only `any-use`; no
 ```bash
 any-use targets [--surface browser|desktop|android|ios] [--capabilities] [--json]
 any-use snapshot <target> [-i|--interactive] [--compact] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--json]
-any-use act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text "..."] [--url "..."] [--key Enter] [--direction down] [--expression <js>] [--file <path>]... [--selector <css>] [--foreground] [--json]
+any-use act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text "..."] [--value "..."] [--match-text "..."] [--label "..."] [--placeholder "..."] [--near "..."] [--url "..."] [--key Enter] [--direction down] [--expression <js>] [--file <path>]... [--selector <css>] [--foreground] [--json]
 any-use batch <target> --steps '<json>' [--session <id>] [--foreground] [--continue-on-error] [--allow-eval] [--upload-dir <dir>]... [--json] [--mock]
 any-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"] [--timeout <ms>] [--json]
 any-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json]
@@ -65,7 +65,7 @@ Add `--mock` to any target command for the offline demo driver (no browser or de
 
 Relay/MCP are default-safe for high-risk browser primitives: `eval` is denied unless started with `--allow-eval` or `ANY_USE_ALLOW_EVAL=1`; `upload` is denied unless `--upload-dir <dir>` (repeatable) or `ANY_USE_UPLOAD_DIRS` is set. Paths are canonicalized (symlinks/`..`) and must remain inside allowed directories; violations return `permission_denied`. CLI `act` accepts the same `--allow-eval` / `--upload-dir` flags. `targets` without `--surface` tolerates unavailable surfaces, returning ready targets plus `data.unavailable`.
 
-Action kinds: `click`, `right-click`, `type` (appends), `fill` (replaces), `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`, `tab-open` (`--url`), `tab-close`, `eval` (`--expression <js>`), `upload` (`--ref` or `--selector`, repeatable `--file <path>`). Desktop `click`/`right-click`/`scroll` can target window-relative logical coordinates with `--x <n> --y <n>` instead of `--ref`; coordinate actions require `foreground: true` (or a foreground session lease) and otherwise fail with `background_unavailable`.
+Action kinds: `click`, `dblclick`, `right-click`, `type` (appends), `fill` (replaces), `select`, `check`, `uncheck`, `press`/`key` (`--key Enter|Tab|Escape`), `scroll` (`--direction`, `--amount`), `navigate`/`goto`/`open` (`--url`), `focus`, `hover`, `tab-open` (`--url`), `tab-close`, `eval` (`--expression <js>`), `upload` (`--ref`, `--selector`, or semantic locator; repeatable `--file <path>`). Browser actions accept `--ref @eN`, `--selector <css>`, or deterministic semantic + geometry locators (`--label`, `--placeholder`, `--near`, `--match-text`, and `--text` on `click`/`dblclick`/`hover`/`focus`/`check`/`uncheck`/`upload`; on `fill`/`type`/`select`, `--text` is the input value or use `--text <locator> --value <input>`). Desktop `click`/`right-click`/`scroll` can target window-relative logical coordinates with `--x <n> --y <n>` instead of `--ref`; coordinate actions require `foreground: true` (or a foreground session lease) and otherwise fail with `background_unavailable`.
 
 ## MCP tools (exactly six)
 
@@ -86,6 +86,7 @@ Every tool accepts the same parameters as its CLI counterpart and returns a JSON
 - Truncation shows `... N more not shown (snapshot limit)`; narrow with `--query` instead of raising limits blindly.
 - **Fast path — reuse the action snapshot:** when an upstream action returns a post-action tree (Orca `result.snapshot.treeText`, agent-desktop snapshots, `agent-browser --observe`, or `chrome-devtools-mcp` `includeSnapshot`), `any_act` refreshes the `@eN` ref table and returns it as `data.snapshot` (`text`, `refs`, `treeDiff`, `nodeCount`, `truncated`, plus `data.timingsMs`). Act on the new `refs` straight from that reply instead of issuing an extra `snapshot`; if the reply carries no tree or says `"No change in the accessibility tree"`, the previous `@eN` refs stay valid.
 - **Prune deep trees on big desktop windows:** use `--root @eN` to scope a `snapshot` to one subtree, or `--max-depth <n>` (CLI/MCP `maxDepth`) to cut deep subtrees before they reach the agent; desktop UIA trees can otherwise drag thousands of web-page DOM nodes into view. On agent-browser, `maxDepth` is forwarded to the native `--depth` flag.
+- **Hybrid cursor-interactive DOM refs on SPAs:** `snapshot` / `snapshot -i` on `chrome-devtools-mcp` pairs the CDP accessibility tree with a fast, read-only DOM scan that discovers non-ARIA Vue/React clickable widgets (`cursor: pointer`, `tabindex >= 0`, `onclick`), `[contenteditable="true"]` editors, and hidden `<input type="file">` controls (deduplicated against AXTree and 99%-contained wrappers). Use their `@eN` refs directly with `act --ref @eN` (including `upload`).
 
 ## Hard rules
 

@@ -15,7 +15,7 @@ import {
   type WaitResult
 } from "./driver.js";
 import { AnyError } from "./errors.js";
-import { AnyRouter, type SnapshotCacheStore } from "./router.js";
+import { AnyRouter, hasSemanticLocator, type SnapshotCacheStore } from "./router.js";
 import { SessionLeaseManager } from "./session.js";
 import { formatTarget, type BrowserTarget, type ParsedTarget, type Surface } from "./target.js";
 import { buildSnapshot, INTERACTIVE_ROLES, type A11yNode, type SnapshotBuildResult, type SnapshotState } from "./tree.js";
@@ -881,10 +881,10 @@ export class MockDriver implements AnyDriver {
       paths.push(item);
     }
     const hasRef = req.ref !== undefined && req.ref.trim() !== "";
-    const hasSelector = req.selector !== undefined && req.selector.trim() !== "";
-    if (!hasRef && !hasSelector) {
-      throw new AnyError("invalid_argument", 'act "upload" requires either --ref or --selector', {
-        hint: "Point at a file input with --ref @eN from snapshot or a CSS --selector."
+    const locatorMeta = this.locatorData(req);
+    if (!hasRef && locatorMeta === undefined) {
+      throw new AnyError("invalid_argument", 'act "upload" requires --ref, --selector, or a semantic locator', {
+        hint: "Point at a file input with --ref @eN from snapshot, --selector, or --label / --near."
       });
     }
     let resolvedRef: string | undefined;
@@ -902,13 +902,35 @@ export class MockDriver implements AnyDriver {
         upstream: "mock",
         tool: "upload",
         paths,
-        ...(hasSelector ? { selector: req.selector } : {})
+        ...(locatorMeta ?? {})
       }
     };
   }
 
-  private hasSelector(req: ActRequest): boolean {
-    return typeof req.selector === "string" && req.selector.trim() !== "";
+  private locatorData(req: ActRequest): Record<string, string> | undefined {
+    const out: Record<string, string> = {};
+    if (typeof req.selector === "string" && req.selector.trim() !== "") out.selector = req.selector.trim();
+    if (typeof req.matchText === "string" && req.matchText.trim() !== "") out.matchText = req.matchText.trim();
+    if (typeof req.label === "string" && req.label.trim() !== "") out.label = req.label.trim();
+    if (typeof req.placeholder === "string" && req.placeholder.trim() !== "") out.placeholder = req.placeholder.trim();
+    if (typeof req.near === "string" && req.near.trim() !== "") out.near = req.near.trim();
+    if (
+      req.kind !== "fill" &&
+      req.kind !== "type" &&
+      req.kind !== "select" &&
+      typeof req.text === "string" &&
+      req.text.trim() !== ""
+    ) {
+      out.text = req.text.trim();
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  private hasBrowserDirectLocator(req: ActRequest): boolean {
+    return (
+      (typeof req.selector === "string" && req.selector.trim() !== "") ||
+      hasSemanticLocator(req)
+    );
   }
 
   private click(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
@@ -919,14 +941,15 @@ export class MockDriver implements AnyDriver {
         message: `Clicked (${req.x}, ${req.y}) on ${page.kind} target.`
       };
     }
-    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasBrowserDirectLocator(req)) {
       if (page.challenge) throw this.challengeError();
-      const selector = (req.selector as string).trim();
+      const loc = this.locatorData(req) ?? {};
+      const desc = loc.selector !== undefined ? `selector ${JSON.stringify(loc.selector)}` : `locator ${JSON.stringify(loc)}`;
       return {
         kind: req.kind,
         sideEffectDelivered: "yes",
-        message: `${req.kind === "dblclick" ? "Double-clicked" : "Clicked"} selector ${JSON.stringify(selector)}.`,
-        data: { upstream: "mock", tool: req.kind, selector }
+        message: `${req.kind === "dblclick" ? "Double-clicked" : "Clicked"} ${desc}.`,
+        data: { upstream: "mock", tool: req.kind, ...loc }
       };
     }
     const resolved = this.resolveChecked(world, target, page, req);
@@ -1040,14 +1063,15 @@ export class MockDriver implements AnyDriver {
     if (kind === "type" && req.text.length === 0) {
       throw new AnyError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
     }
-    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasBrowserDirectLocator(req)) {
       if (page.challenge) throw this.challengeError();
-      const selector = (req.selector as string).trim();
+      const loc = this.locatorData(req) ?? {};
+      const desc = loc.selector !== undefined ? `selector ${JSON.stringify(loc.selector)}` : `locator ${JSON.stringify(loc)}`;
       return {
         kind,
         sideEffectDelivered: "yes",
-        message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(req.text)} into selector ${JSON.stringify(selector)}.`,
-        data: { upstream: "mock", tool: kind, selector, text: req.text }
+        message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(req.text)} into ${desc}.`,
+        data: { upstream: "mock", tool: kind, ...loc, text: req.text }
       };
     }
     const resolved = this.resolveChecked(world, target, page, req);
@@ -1195,14 +1219,15 @@ export class MockDriver implements AnyDriver {
   }
 
   private selectOption(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ActResult {
-    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasBrowserDirectLocator(req)) {
       if (page.challenge) throw this.challengeError();
-      const selector = (req.selector as string).trim();
+      const loc = this.locatorData(req) ?? {};
+      const desc = loc.selector !== undefined ? `selector ${JSON.stringify(loc.selector)}` : `locator ${JSON.stringify(loc)}`;
       return {
         kind: req.kind,
         sideEffectDelivered: "yes",
-        message: `Selected ${JSON.stringify(req.text ?? "")} on selector ${JSON.stringify(selector)}.`,
-        data: { upstream: "mock", tool: "select", selector, ...(req.text !== undefined ? { value: req.text } : {}) }
+        message: `Selected ${JSON.stringify(req.text ?? "")} on ${desc}.`,
+        data: { upstream: "mock", tool: "select", ...loc, ...(req.text !== undefined ? { value: req.text } : {}) }
       };
     }
     const resolved = this.resolveChecked(world, target, page, req);
@@ -1216,14 +1241,15 @@ export class MockDriver implements AnyDriver {
   }
 
   private toggleChecked(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, checked: boolean): ActResult {
-    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasBrowserDirectLocator(req)) {
       if (page.challenge) throw this.challengeError();
-      const selector = (req.selector as string).trim();
+      const loc = this.locatorData(req) ?? {};
+      const desc = loc.selector !== undefined ? `selector ${JSON.stringify(loc.selector)}` : `locator ${JSON.stringify(loc)}`;
       return {
         kind: req.kind,
         sideEffectDelivered: "yes",
-        message: `${checked ? "Checked" : "Unchecked"} selector ${JSON.stringify(selector)}.`,
-        data: { upstream: "mock", tool: req.kind, selector, checked }
+        message: `${checked ? "Checked" : "Unchecked"} ${desc}.`,
+        data: { upstream: "mock", tool: req.kind, ...loc, checked }
       };
     }
     const resolved = this.resolveChecked(world, target, page, req);
@@ -1237,14 +1263,15 @@ export class MockDriver implements AnyDriver {
   }
 
   private focusOrHover(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, kind: "focus" | "hover"): ActResult {
-    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasSelector(req)) {
+    if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasBrowserDirectLocator(req)) {
       if (page.challenge) throw this.challengeError();
-      const selector = (req.selector as string).trim();
+      const loc = this.locatorData(req) ?? {};
+      const desc = loc.selector !== undefined ? `selector ${JSON.stringify(loc.selector)}` : `locator ${JSON.stringify(loc)}`;
       return {
         kind,
         sideEffectDelivered: "no",
-        message: `${kind === "focus" ? "Focused" : "Hovered"} selector ${JSON.stringify(selector)}.`,
-        data: { upstream: "mock", tool: kind, selector }
+        message: `${kind === "focus" ? "Focused" : "Hovered"} ${desc}.`,
+        data: { upstream: "mock", tool: kind, ...loc }
       };
     }
     const resolved = this.resolveChecked(world, target, page, req);

@@ -8,8 +8,12 @@ import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   closeStdioClient,
   buildSnapshot,
+  deriveNodeDisplayName,
+  GRID_CONTAINER_ROLES,
+  isInteractiveNode,
   AnyError,
   type A11yNode,
+  type A11yRect,
   type ActRequest,
   type ActResult,
   type BrowserTarget,
@@ -44,13 +48,16 @@ import {
 } from "./common.js";
 import {
   buildDomFillScript,
+  buildDomInteractiveScanScript,
   buildDomSelectScript,
   buildDomToggleScript,
   buildElementFocusScript,
   buildPrepareUploadScript,
   buildRestoreUploadScript,
   buildSelectorLocateScript,
-  buildSelectorPointerActionScript
+  buildSelectorPointerActionScript,
+  type DomInteractiveCandidate,
+  type DomTargetLocator
 } from "./dom-helpers.js";
 
 export interface ChromeDevtoolsMcpCallerOptions {
@@ -146,6 +153,9 @@ const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
 const DEFAULT_SELECT_PAGE_TIMEOUT_MS = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 15_000;
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000;
+const DEFAULT_DOM_SCAN_TIMEOUT_MS = 2_000;
+const DEFAULT_DOM_SCAN_MAX_NODES = 200;
+const VALUE_CARRYING_ACT_KINDS: ReadonlySet<string> = new Set(["fill", "type", "select"]);
 const READ_ONLY_CDT_TOOLS: ReadonlySet<string> = new Set([
   "list_pages",
   "select_page",
@@ -486,8 +496,12 @@ function findUidByMarker(nodes: A11yNode[], marker: string): string | undefined 
 }
 
 function isClickAtUnavailableError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error);
-  return /unknown tool|tool .*not found|not registered|experimentalvision|not enabled|method not found|unsupported/i.test(
+  const msg = error instanceof Error
+    ? error.message
+    : isRecord(error) && typeof error.message === "string"
+      ? error.message
+      : String(error);
+  return /unknown tool|tool\s+\S+\s+(?:is\s+)?disabled|tool .*not found|not registered|experimentalvision|not enabled|method not found|unsupported|\bdisabled\b/i.test(
     msg
   );
 }
@@ -530,6 +544,189 @@ function isNonNativeFillError(error: unknown): boolean {
 
 function normalizedSelector(req: ActRequest): string | undefined {
   return typeof req.selector === "string" && req.selector.trim() !== "" ? req.selector.trim() : undefined;
+}
+
+function domRefSelector(upstreamRef: string | undefined): string | undefined {
+  if (upstreamRef === undefined || !upstreamRef.startsWith("dom:")) return undefined;
+  const domId = upstreamRef.slice("dom:".length).trim();
+  if (domId === "" || !/^[A-Za-z0-9._-]+$/.test(domId)) return undefined;
+  return `[data-any-ref="${domId}"]`;
+}
+
+function extractDomLocator(req: ActRequest): DomTargetLocator | undefined {
+  const selector = normalizedSelector(req);
+  const matchText =
+    typeof req.matchText === "string" && req.matchText.trim() !== ""
+      ? req.matchText.trim()
+      : !VALUE_CARRYING_ACT_KINDS.has(req.kind) &&
+          typeof req.text === "string" &&
+          req.text.trim() !== ""
+        ? req.text.trim()
+        : undefined;
+  const label =
+    typeof req.label === "string" && req.label.trim() !== "" ? req.label.trim() : undefined;
+  const placeholder =
+    typeof req.placeholder === "string" && req.placeholder.trim() !== ""
+      ? req.placeholder.trim()
+      : undefined;
+  const near =
+    typeof req.near === "string" && req.near.trim() !== "" ? req.near.trim() : undefined;
+  if (
+    selector === undefined &&
+    matchText === undefined &&
+    label === undefined &&
+    placeholder === undefined &&
+    near === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(selector !== undefined ? { selector } : {}),
+    ...(matchText !== undefined ? { text: matchText } : {}),
+    ...(label !== undefined ? { label } : {}),
+    ...(placeholder !== undefined ? { placeholder } : {}),
+    ...(near !== undefined ? { near } : {})
+  };
+}
+
+function describeDomLocator(locator: DomTargetLocator): string {
+  if (
+    locator.selector !== undefined &&
+    locator.text === undefined &&
+    locator.label === undefined &&
+    locator.placeholder === undefined &&
+    locator.near === undefined
+  ) {
+    return `CSS selector ${JSON.stringify(locator.selector)}`;
+  }
+  const parts: string[] = [];
+  if (locator.selector !== undefined) parts.push(`selector=${JSON.stringify(locator.selector)}`);
+  if (locator.text !== undefined) parts.push(`text=${JSON.stringify(locator.text)}`);
+  if (locator.label !== undefined) parts.push(`label=${JSON.stringify(locator.label)}`);
+  if (locator.placeholder !== undefined) parts.push(`placeholder=${JSON.stringify(locator.placeholder)}`);
+  if (locator.near !== undefined) parts.push(`near=${JSON.stringify(locator.near)}`);
+  return `locator (${parts.join(", ")})`;
+}
+
+function locatorResultMeta(locator: DomTargetLocator): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (locator.selector !== undefined) out.selector = locator.selector;
+  if (locator.text !== undefined) out.matchText = locator.text;
+  if (locator.label !== undefined) out.label = locator.label;
+  if (locator.placeholder !== undefined) out.placeholder = locator.placeholder;
+  if (locator.near !== undefined) out.near = locator.near;
+  return out;
+}
+
+function normLabelText(value: string | undefined): string {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().toLowerCase() : "";
+}
+
+function rectsSubstantiallyOverlap(a: A11yRect, b: A11yRect): boolean {
+  const ix1 = Math.max(a.x, b.x);
+  const iy1 = Math.max(a.y, b.y);
+  const ix2 = Math.min(a.x + a.width, b.x + b.width);
+  const iy2 = Math.min(a.y + a.height, b.y + b.height);
+  const interArea = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+  if (interArea <= 0) return false;
+  const minArea = Math.min(a.width * a.height, b.width * b.height);
+  const unionArea = a.width * a.height + b.width * b.height - interArea;
+  return (minArea > 0 && interArea / minArea >= 0.85) || (unionArea > 0 && interArea / unionArea >= 0.75);
+}
+
+/**
+ * Deduplicate synthetic DOM interactive candidates against the CDP AXTree and
+ * append surviving non-ARIA SPA controls (`dom:dom-N`) cleanly without bloating
+ * or duplicating native AX controls.
+ */
+export function mergeDomInteractiveNodes(
+  axNodes: A11yNode[],
+  domCandidates: readonly DomInteractiveCandidate[]
+): A11yNode[] {
+  if (domCandidates.length === 0) return axNodes;
+  const axNameCounts = new Map<string, number>();
+  const axEditableNames = new Map<string, number>();
+  const axFileInputNames = new Set<string>();
+  const axRects: A11yRect[] = [];
+  let axEditableUnnamed = 0;
+
+  const collectAx = (list: A11yNode[], inGridContext: boolean): void => {
+    for (const node of list) {
+      const roleKey = node.role.toLowerCase();
+      const interactive = isInteractiveNode(node, inGridContext);
+      if (interactive) {
+        const name = normLabelText(deriveNodeDisplayName(node) ?? node.name);
+        if (name !== "") {
+          axNameCounts.set(name, (axNameCounts.get(name) ?? 0) + 1);
+        }
+        if (roleKey === "file-input") {
+          axFileInputNames.add(name);
+        }
+        if (node.editable === true || roleKey === "textbox" || roleKey === "searchbox") {
+          if (name !== "") axEditableNames.set(name, (axEditableNames.get(name) ?? 0) + 1);
+          else axEditableUnnamed += 1;
+        }
+        if (node.rect !== undefined && node.rect.width > 0 && node.rect.height > 0) {
+          axRects.push(node.rect);
+        }
+      }
+      if (node.children !== undefined && node.children.length > 0) {
+        collectAx(node.children, inGridContext || GRID_CONTAINER_ROLES.has(roleKey));
+      }
+    }
+  };
+  collectAx(axNodes, false);
+
+  const synthetic: A11yNode[] = [];
+  for (const cand of domCandidates) {
+    if (!cand || typeof cand.refId !== "string" || cand.refId.trim() === "") continue;
+    const role = typeof cand.role === "string" && cand.role.trim() !== "" ? cand.role.trim() : "clickable";
+    const normName = normLabelText(cand.name);
+
+    if (role === "file-input") {
+      if (axFileInputNames.has(normName) && normName !== "") continue;
+    } else {
+      if (
+        cand.rect !== undefined &&
+        cand.rect.width > 0 &&
+        cand.rect.height > 0 &&
+        axRects.some((r) => rectsSubstantiallyOverlap(cand.rect as A11yRect, r))
+      ) {
+        continue;
+      }
+      if (cand.editable === true) {
+        if (normName !== "" && (axEditableNames.get(normName) ?? 0) > 0) {
+          axEditableNames.set(normName, (axEditableNames.get(normName) ?? 1) - 1);
+          continue;
+        }
+        if (normName === "" && axEditableUnnamed > 0) {
+          axEditableUnnamed -= 1;
+          continue;
+        }
+      }
+      if (normName !== "" && (axNameCounts.get(normName) ?? 0) > 0) {
+        axNameCounts.set(normName, (axNameCounts.get(normName) ?? 1) - 1);
+        continue;
+      }
+    }
+
+    const node: A11yNode = {
+      role,
+      interactive: true,
+      key: `dom:${cand.refId}`,
+      ...(typeof cand.name === "string" && cand.name.trim() !== "" ? { name: cand.name.trim() } : {}),
+      ...(cand.editable === true ? { editable: true } : {}),
+      ...(cand.rect !== undefined ? { rect: { ...cand.rect } } : {})
+    };
+    synthetic.push(node);
+  }
+
+  if (synthetic.length === 0) return axNodes;
+  if (axNodes.length === 1) {
+    const root = axNodes[0] as A11yNode;
+    return [{ ...root, children: [...(root.children ?? []), ...synthetic] }];
+  }
+  return [...axNodes, ...synthetic];
 }
 
 export class ChromeDevtoolsMcpUpstream {
@@ -888,6 +1085,48 @@ export class ChromeDevtoolsMcpUpstream {
     });
   }
 
+  private async scanDomInteractiveNodes(pageId: number): Promise<DomInteractiveCandidate[]> {
+    try {
+      const result = await this.tool(
+        "evaluate_script",
+        {
+          pageId,
+          format: "function",
+          function: buildDomInteractiveScanScript({ maxNodes: DEFAULT_DOM_SCAN_MAX_NODES }),
+          waitForStableDom: false
+        },
+        { timeoutMs: DEFAULT_DOM_SCAN_TIMEOUT_MS }
+      );
+      const value = parseEvaluateScriptResult(result);
+      if (!isRecord(value) || value.ok !== true || !Array.isArray(value.items)) return [];
+      const out: DomInteractiveCandidate[] = [];
+      for (const raw of value.items) {
+        if (!isRecord(raw) || typeof raw.refId !== "string" || raw.refId.trim() === "") continue;
+        const rectRaw = isRecord(raw.rect) ? raw.rect : undefined;
+        const rx = rectRaw !== undefined ? num(rectRaw.x) : undefined;
+        const ry = rectRaw !== undefined ? num(rectRaw.y) : undefined;
+        const rw = rectRaw !== undefined ? num(rectRaw.width) : undefined;
+        const rh = rectRaw !== undefined ? num(rectRaw.height) : undefined;
+        const cand: DomInteractiveCandidate = {
+          refId: raw.refId.trim(),
+          role: str(raw.role) ?? "clickable",
+          ...(str(raw.name) !== undefined ? { name: str(raw.name) } : {}),
+          ...(raw.editable === true ? { editable: true } : {}),
+          ...(raw.hidden === true ? { hidden: true } : {}),
+          ...(str(raw.tagName) !== undefined ? { tagName: str(raw.tagName) } : {}),
+          ...(rx !== undefined && ry !== undefined && rw !== undefined && rh !== undefined
+            ? { rect: { x: rx, y: ry, width: rw, height: rh } }
+            : {})
+        };
+        out.push(cand);
+      }
+      return out;
+    } catch {
+      // Best-effort hybrid scan: failures/timeouts must never break snapshot.
+      return [];
+    }
+  }
+
   async snapshot(
     target: BrowserTarget,
     opts: SnapshotRequestOptions
@@ -909,7 +1148,9 @@ export class ChromeDevtoolsMcpUpstream {
       data !== undefined && typeof data !== "string"
         ? data
         : extractSnapshotSection(typeof data === "string" ? data : text);
-    const nodes = nodesFromAny(source);
+    const axNodes = nodesFromAny(source);
+    const domCandidates = await this.scanDomInteractiveNodes(pageId);
+    const nodes = mergeDomInteractiveNodes(axNodes, domCandidates);
     return { result: buildSnapshot(nodes, opts), nodes };
   }
 
@@ -1092,7 +1333,13 @@ export class ChromeDevtoolsMcpUpstream {
   private async runInternalDomHelper(
     pageId: number,
     fnSource: string,
-    options: { args?: string[]; waitForStableDom?: boolean; selector?: string; actionLabel?: string } = {}
+    options: {
+      args?: string[];
+      waitForStableDom?: boolean;
+      locator?: DomTargetLocator;
+      isDomRef?: boolean;
+      actionLabel?: string;
+    } = {}
   ): Promise<Record<string, unknown>> {
     const result = await this.tool("evaluate_script", {
       pageId,
@@ -1113,16 +1360,27 @@ export class ChromeDevtoolsMcpUpstream {
       if (reason === "invalid_selector") {
         throw new AnyError(
           "invalid_argument",
-          `Invalid CSS selector "${options.selector ?? ""}": ${str(value.message) ?? "syntax error"}`,
+          `Invalid CSS selector "${options.locator?.selector ?? ""}": ${str(value.message) ?? "syntax error"}`,
           { hint: "Pass a valid CSS selector for --selector." }
         );
       }
       if (reason === "not_found") {
-        const detail = options.selector !== undefined
-          ? `No element matched CSS selector "${options.selector}" (element_not_found).`
+        if (options.isDomRef === true) {
+          throw new AnyError(
+            "stale_ref",
+            "Target element from synthetic DOM ref is no longer present on the page (stale_ref).",
+            {
+              retryable: true,
+              sideEffectDelivered: "no",
+              hint: "Take a fresh snapshot and use a current @eN ref."
+            }
+          );
+        }
+        const detail = options.locator !== undefined
+          ? `No element matched ${describeDomLocator(options.locator)} (element_not_found).`
           : "Target element was not found on the page (element_not_found).";
         throw new AnyError("not_found", detail, {
-          hint: "Verify the selector or take a fresh snapshot."
+          hint: "Verify the selector/locator or take a fresh snapshot."
         });
       }
       if (reason === "option_not_found") {
@@ -1144,17 +1402,21 @@ export class ChromeDevtoolsMcpUpstream {
     return value;
   }
 
-  private async clickBySelector(
+  private async clickByLocator(
     pageId: number,
     req: ActRequest,
-    selector: string,
-    dblClick: boolean
+    locator: DomTargetLocator,
+    dblClick: boolean,
+    isDomRef = false
   ): Promise<ChromeDevtoolsActResult> {
     const action = dblClick ? "dblclick" : "click";
+    const meta = locatorResultMeta(locator);
+    const desc = describeDomLocator(locator);
     if (this.clickAtAvailable !== false) {
-      const located = await this.runInternalDomHelper(pageId, buildSelectorLocateScript(selector), {
+      const located = await this.runInternalDomHelper(pageId, buildSelectorLocateScript(locator, action), {
         waitForStableDom: false,
-        selector,
+        locator,
+        isDomRef,
         actionLabel: action
       });
       const x = num(located.x);
@@ -1174,9 +1436,10 @@ export class ChromeDevtoolsMcpUpstream {
           this.observePageResult(pageId, clickResult);
           const out: ChromeDevtoolsActResult = {
             kind: req.kind,
+            ...(req.ref !== undefined ? { ref: req.ref } : {}),
             sideEffectDelivered: "yes",
-            message: `chrome-devtools-mcp click_at completed for selector ${JSON.stringify(selector)}`,
-            data: { upstream: "chrome-devtools-mcp", tool: "click_at", selector, x, y }
+            message: `chrome-devtools-mcp click_at completed for ${desc}`,
+            data: { upstream: "chrome-devtools-mcp", tool: "click_at", ...meta, x, y }
           };
           const postNodes = extractCdtSnapshotNodes(clickResult);
           if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
@@ -1189,18 +1452,19 @@ export class ChromeDevtoolsMcpUpstream {
     }
     const clicked = await this.runInternalDomHelper(
       pageId,
-      buildSelectorPointerActionScript(selector, action),
-      { waitForStableDom: true, selector, actionLabel: action }
+      buildSelectorPointerActionScript(locator, action),
+      { waitForStableDom: true, locator, isDomRef, actionLabel: action }
     );
     return {
       kind: req.kind,
+      ...(req.ref !== undefined ? { ref: req.ref } : {}),
       sideEffectDelivered: "yes",
-      message: `chrome-devtools-mcp DOM ${action} completed for selector ${JSON.stringify(selector)}`,
+      message: `chrome-devtools-mcp DOM ${action} completed for ${desc}`,
       data: {
         upstream: "chrome-devtools-mcp",
         tool: "evaluate_script",
         action,
-        selector,
+        ...meta,
         ...(num(clicked.x) !== undefined ? { x: num(clicked.x) } : {}),
         ...(num(clicked.y) !== undefined ? { y: num(clicked.y) } : {})
       }
@@ -1211,17 +1475,19 @@ export class ChromeDevtoolsMcpUpstream {
     pageId: number,
     req: ActRequest,
     uid: string | undefined,
-    selector: string | undefined
+    locator: DomTargetLocator | undefined,
+    isDomRef = false
   ): Promise<ChromeDevtoolsActResult> {
     const mode = req.kind === "type" ? "type" : "fill";
     const value = req.text ?? "";
     const filled = await this.runInternalDomHelper(
       pageId,
-      buildDomFillScript(uid !== undefined ? null : (selector ?? ""), value, mode),
+      buildDomFillScript(uid !== undefined ? null : (locator ?? ""), value, mode),
       {
         ...(uid !== undefined ? { args: [uid] } : {}),
         waitForStableDom: true,
-        ...(selector !== undefined ? { selector } : {}),
+        ...(locator !== undefined ? { locator } : {}),
+        isDomRef,
         actionLabel: mode
       }
     );
@@ -1238,7 +1504,7 @@ export class ChromeDevtoolsMcpUpstream {
         verified: filled.verified === true,
         ...(num(filled.length) !== undefined ? { length: num(filled.length) } : {}),
         ...(filled.usedFallback === true ? { usedFallback: true } : {}),
-        ...(selector !== undefined ? { selector } : {})
+        ...(locator !== undefined ? locatorResultMeta(locator) : {})
       }
     };
   }
@@ -1247,17 +1513,19 @@ export class ChromeDevtoolsMcpUpstream {
     pageId: number,
     req: ActRequest,
     paths: string[],
-    selector: string | null,
-    uid: string | undefined
+    locator: DomTargetLocator | null,
+    uid: string | undefined,
+    isDomRef = false
   ): Promise<ChromeDevtoolsActResult | null> {
     const marker = `__any_use_upload_${++this.uploadMarkerSeq}_${Date.now().toString(36)}`;
     const prepared = await this.runInternalDomHelper(
       pageId,
-      buildPrepareUploadScript(selector, marker),
+      buildPrepareUploadScript(locator, marker),
       {
         ...(uid !== undefined ? { args: [uid] } : {}),
         waitForStableDom: false,
-        ...(selector !== null ? { selector } : {}),
+        ...(locator !== null ? { locator } : {}),
+        isDomRef,
         actionLabel: "upload"
       }
     );
@@ -1278,8 +1546,8 @@ export class ChromeDevtoolsMcpUpstream {
       if (targetUid === undefined) {
         throw new AnyError(
           "not_found",
-          selector !== null
-            ? `Matched element for CSS selector "${selector}" did not appear in the accessibility snapshot for upload.`
+          locator !== null
+            ? `Matched element for ${describeDomLocator(locator)} did not appear in the accessibility snapshot for upload.`
             : "Associated <input type='file'> did not appear in the accessibility snapshot for upload.",
           { hint: "Ensure the file input is attached to the document and not inside a closed shadow root." }
         );
@@ -1302,7 +1570,7 @@ export class ChromeDevtoolsMcpUpstream {
           tool: "upload_file",
           paths,
           uid: targetUid,
-          ...(selector !== null ? { selector } : {}),
+          ...(locator !== null ? locatorResultMeta(locator) : {}),
           ...(wasHidden ? { unhidden: true } : {})
         }
       };
@@ -1329,18 +1597,26 @@ export class ChromeDevtoolsMcpUpstream {
     paths: string[],
     pageId: number
   ): Promise<ChromeDevtoolsActResult> {
-    const uid = upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
-    const selector = normalizedSelector(req);
-    if (uid === undefined && selector === undefined) {
-      throw new AnyError("invalid_argument", 'act "upload" requires --ref from the latest snapshot or --selector <css>.', {
-        hint: "Run snapshot and pass an @eN ref, or pass --selector 'input[type=file]'."
-      });
+    const domSel = domRefSelector(upstreamRef);
+    const uid = domSel !== undefined
+      ? undefined
+      : (upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined));
+    const locator = domSel !== undefined ? { selector: domSel } : extractDomLocator(req);
+    const isDomRef = domSel !== undefined;
+    if (uid === undefined && locator === undefined) {
+      throw new AnyError(
+        "invalid_argument",
+        'act "upload" requires --ref from the latest snapshot, --selector <css>, or a semantic locator.',
+        {
+          hint: "Run snapshot and pass an @eN ref, pass --selector 'input[type=file]', or pass --label / --near."
+        }
+      );
     }
     await this.selectPage(target, pageId);
-    if (uid === undefined && selector !== undefined) {
-      const uploaded = await this.uploadViaPreparedTarget(pageId, req, paths, selector, undefined);
+    if (uid === undefined && locator !== undefined) {
+      const uploaded = await this.uploadViaPreparedTarget(pageId, req, paths, locator, undefined, isDomRef);
       if (uploaded === null) {
-        throw new AnyError("not_found", `No element matched CSS selector "${selector}" (element_not_found).`);
+        throw new AnyError("not_found", `No element matched ${describeDomLocator(locator)} (element_not_found).`);
       }
       return uploaded;
     }
@@ -1397,20 +1673,24 @@ export class ChromeDevtoolsMcpUpstream {
       return this.uploadFiles(target, req, upstreamRef, uploadPaths, pageId);
     }
     await this.selectPage(target, pageId);
-    const uid =
-      upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined);
-    const selector = normalizedSelector(req);
-    const requireTarget = (): { uid?: string; selector?: string } => {
-      if (uid === undefined && selector === undefined) {
+    const domSel = domRefSelector(upstreamRef);
+    const uid = domSel !== undefined
+      ? undefined
+      : (upstreamRef ?? (req.ref !== undefined ? req.ref.replace(/^@/, "") : undefined));
+    const locator = domSel !== undefined ? { selector: domSel } : extractDomLocator(req);
+    const isDomRef = domSel !== undefined;
+    const requireTarget = (): { uid?: string; locator?: DomTargetLocator; isDomRef: boolean } => {
+      if (uid === undefined && locator === undefined) {
         throw new AnyError(
           "invalid_argument",
-          `act "${req.kind}" requires --ref from the latest snapshot or --selector <css>.`,
-          { hint: "Run snapshot first and pass one of its @eN refs, or pass --selector '<css>'." }
+          `act "${req.kind}" requires --ref from the latest snapshot, --selector <css>, or a semantic locator (--label/--placeholder/--near/--text/--match-text).`,
+          { hint: "Run snapshot first and pass one of its @eN refs, pass --selector '<css>', or pass --label / --placeholder / --near / --text." }
         );
       }
       return {
         ...(uid !== undefined ? { uid } : {}),
-        ...(selector !== undefined ? { selector } : {})
+        ...(locator !== undefined ? { locator } : {}),
+        isDomRef
       };
     };
     let tool: string;
@@ -1418,8 +1698,8 @@ export class ChromeDevtoolsMcpUpstream {
     switch (req.kind) {
       case "click": {
         const resolved = requireTarget();
-        if (resolved.uid === undefined && resolved.selector !== undefined) {
-          return this.clickBySelector(pageId, req, resolved.selector, false);
+        if (resolved.uid === undefined && resolved.locator !== undefined) {
+          return this.clickByLocator(pageId, req, resolved.locator, false, resolved.isDomRef);
         }
         tool = "click";
         args = { pageId, uid: resolved.uid as string, includeSnapshot: true };
@@ -1427,8 +1707,8 @@ export class ChromeDevtoolsMcpUpstream {
       }
       case "dblclick": {
         const resolved = requireTarget();
-        if (resolved.uid === undefined && resolved.selector !== undefined) {
-          return this.clickBySelector(pageId, req, resolved.selector, true);
+        if (resolved.uid === undefined && resolved.locator !== undefined) {
+          return this.clickByLocator(pageId, req, resolved.locator, true, resolved.isDomRef);
         }
         tool = "click";
         args = { pageId, uid: resolved.uid as string, dblClick: true, includeSnapshot: true };
@@ -1451,8 +1731,8 @@ export class ChromeDevtoolsMcpUpstream {
       case "fill":
       case "type": {
         const resolved = requireTarget();
-        if (resolved.uid === undefined && resolved.selector !== undefined) {
-          return this.domFill(pageId, req, undefined, resolved.selector);
+        if (resolved.uid === undefined && resolved.locator !== undefined) {
+          return this.domFill(pageId, req, undefined, resolved.locator, resolved.isDomRef);
         }
         if (state?.targetNodeEditable === true && state?.targetNodeRole?.toLowerCase() === "generic") {
           return this.domFill(pageId, req, resolved.uid as string, undefined);
@@ -1485,11 +1765,12 @@ export class ChromeDevtoolsMcpUpstream {
         const resolved = requireTarget();
         const selected = await this.runInternalDomHelper(
           pageId,
-          buildDomSelectScript(resolved.uid !== undefined ? null : (resolved.selector ?? ""), req.text ?? ""),
+          buildDomSelectScript(resolved.uid !== undefined ? null : (resolved.locator ?? ""), req.text ?? ""),
           {
             ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
             waitForStableDom: true,
-            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
+            ...(resolved.locator !== undefined ? { locator: resolved.locator } : {}),
+            isDomRef: resolved.isDomRef,
             actionLabel: "select"
           }
         );
@@ -1505,7 +1786,7 @@ export class ChromeDevtoolsMcpUpstream {
             selectKind: str(selected.kind) ?? "select",
             ...(str(selected.value) !== undefined ? { value: str(selected.value) } : {}),
             ...(str(selected.label) !== undefined ? { label: str(selected.label) } : {}),
-            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {})
+            ...(resolved.locator !== undefined ? locatorResultMeta(resolved.locator) : {})
           }
         };
       }
@@ -1515,11 +1796,12 @@ export class ChromeDevtoolsMcpUpstream {
         const desired = req.kind === "check";
         const toggled = await this.runInternalDomHelper(
           pageId,
-          buildDomToggleScript(resolved.uid !== undefined ? null : (resolved.selector ?? ""), desired),
+          buildDomToggleScript(resolved.uid !== undefined ? null : (resolved.locator ?? ""), desired),
           {
             ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
             waitForStableDom: true,
-            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
+            ...(resolved.locator !== undefined ? { locator: resolved.locator } : {}),
+            isDomRef: resolved.isDomRef,
             actionLabel: req.kind
           }
         );
@@ -1534,7 +1816,7 @@ export class ChromeDevtoolsMcpUpstream {
             action: req.kind,
             checked: toggled.checked === true,
             changed: toggled.changed === true,
-            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {})
+            ...(resolved.locator !== undefined ? locatorResultMeta(resolved.locator) : {})
           }
         };
       }
@@ -1544,11 +1826,12 @@ export class ChromeDevtoolsMcpUpstream {
           pageId,
           resolved.uid !== undefined
             ? buildElementFocusScript()
-            : buildSelectorPointerActionScript(resolved.selector as string, "focus"),
+            : buildSelectorPointerActionScript(resolved.locator as DomTargetLocator, "focus"),
           {
             ...(resolved.uid !== undefined ? { args: [resolved.uid] } : {}),
             waitForStableDom: false,
-            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {}),
+            ...(resolved.locator !== undefined ? { locator: resolved.locator } : {}),
+            isDomRef: resolved.isDomRef,
             actionLabel: "focus"
           }
         );
@@ -1562,7 +1845,7 @@ export class ChromeDevtoolsMcpUpstream {
             tool: "evaluate_script",
             action: "focus",
             ...(str(focused.tagName) !== undefined ? { tagName: str(focused.tagName) } : {}),
-            ...(resolved.selector !== undefined ? { selector: resolved.selector } : {})
+            ...(resolved.locator !== undefined ? locatorResultMeta(resolved.locator) : {})
           }
         };
       }
@@ -1618,21 +1901,27 @@ export class ChromeDevtoolsMcpUpstream {
       }
       case "hover": {
         const resolved = requireTarget();
-        if (resolved.uid === undefined && resolved.selector !== undefined) {
+        if (resolved.uid === undefined && resolved.locator !== undefined) {
           const hovered = await this.runInternalDomHelper(
             pageId,
-            buildSelectorPointerActionScript(resolved.selector, "hover"),
-            { waitForStableDom: false, selector: resolved.selector, actionLabel: "hover" }
+            buildSelectorPointerActionScript(resolved.locator, "hover"),
+            {
+              waitForStableDom: false,
+              locator: resolved.locator,
+              isDomRef: resolved.isDomRef,
+              actionLabel: "hover"
+            }
           );
           return {
             kind: req.kind,
+            ...(req.ref !== undefined ? { ref: req.ref } : {}),
             sideEffectDelivered: "no",
-            message: `chrome-devtools-mcp DOM hover completed for selector ${JSON.stringify(resolved.selector)}`,
+            message: `chrome-devtools-mcp DOM hover completed for ${describeDomLocator(resolved.locator)}`,
             data: {
               upstream: "chrome-devtools-mcp",
               tool: "evaluate_script",
               action: "hover",
-              selector: resolved.selector,
+              ...locatorResultMeta(resolved.locator),
               ...(num(hovered.x) !== undefined ? { x: num(hovered.x) } : {}),
               ...(num(hovered.y) !== undefined ? { y: num(hovered.y) } : {})
             }

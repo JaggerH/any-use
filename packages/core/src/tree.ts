@@ -88,7 +88,9 @@ export const INTERACTIVE_ROLES: ReadonlySet<string> = new Set([
   "treeitem",
   "input",
   "textarea",
-  "select"
+  "select",
+  "clickable",
+  "file-input"
 ]);
 
 /** ARIA container roles that provide grid/table context for row/gridcell interactivity. */

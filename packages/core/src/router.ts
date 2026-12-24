@@ -23,7 +23,7 @@ import type {
   WaitResult
 } from "./driver.js";
 import { SessionLeaseManager, type SessionLease } from "./session.js";
-import { SURFACES, formatTarget, parseTarget, type ParsedTarget, type Surface } from "./target.js";
+import { SURFACES, formatTarget, isRemoteTarget, parseTarget, type ParsedTarget, type Surface } from "./target.js";
 import type { SnapshotBuildResult, SnapshotState } from "./tree.js";
 import { SnapshotCache, type SnapshotCacheStats } from "./snapshot-cache.js";
 
@@ -181,20 +181,42 @@ const BROWSER_TARGETED_ACT_KINDS: ReadonlySet<string> = new Set([
   "upload"
 ]);
 
+const VALUE_CARRYING_ACT_KINDS: ReadonlySet<string> = new Set([
+  "fill",
+  "type",
+  "select"
+]);
+
 function hasNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
+}
+
+/** Return true when `req` supplies at least one semantic/geometry locator (`matchText`, `label`, `placeholder`, `near`, or `text` on non-value actions). */
+export function hasSemanticLocator(req: ActRequest): boolean {
+  if (
+    hasNonEmptyString(req.matchText) ||
+    hasNonEmptyString(req.label) ||
+    hasNonEmptyString(req.placeholder) ||
+    hasNonEmptyString(req.near)
+  ) {
+    return true;
+  }
+  if (!VALUE_CARRYING_ACT_KINDS.has(req.kind) && hasNonEmptyString(req.text)) {
+    return true;
+  }
+  return false;
 }
 
 function validateBrowserActTarget(parsed: ParsedTarget, req: ActRequest): void {
   if (parsed.surface !== "browser") return;
   if (!BROWSER_TARGETED_ACT_KINDS.has(req.kind)) return;
-  if (hasNonEmptyString(req.ref) || hasNonEmptyString(req.selector)) return;
+  if (hasNonEmptyString(req.ref) || hasNonEmptyString(req.selector) || hasSemanticLocator(req)) return;
   if (req.kind === "click" && typeof req.x === "number" && typeof req.y === "number") return;
   throw new AnyError(
     "invalid_argument",
-    `act "${req.kind}" requires --ref from the latest snapshot or --selector <css>.`,
+    `act "${req.kind}" requires --ref from the latest snapshot, --selector <css>, or a semantic locator (--label/--placeholder/--near/--text/--match-text).`,
     {
-      hint: "Run snapshot first and pass an @eN ref, or pass --selector '<css>'."
+      hint: "Run snapshot first and pass an @eN ref, pass --selector '<css>', or pass --label / --placeholder / --near / --text."
     }
   );
 }
@@ -361,7 +383,14 @@ export class AnyRouter {
     return driver;
   }
 
-  private async ensureCapability(driver: AnyDriver, capability: keyof DriverCapabilities): Promise<void> {
+  private async ensureCapability(
+    driver: AnyDriver,
+    capability: keyof DriverCapabilities,
+    target?: ParsedTarget
+  ): Promise<void> {
+    // Remote targets are executed by the target relay host, which enforces its
+    // own driver capabilities; never spawn local detect() probes for remote:*.
+    if (target !== undefined && isRemoteTarget(target)) return;
     const caps = await driver.capabilities();
     if (!caps[capability]) {
       throw new AnyError(
@@ -554,7 +583,7 @@ export class AnyRouter {
       const canonical = formatTarget(parsed);
       this.sessions.checkAccess(canonical, options.sessionId);
       const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "snapshot");
+      await this.ensureCapability(driver, "snapshot", parsed);
       const bypass = options.noCache === true || options.fullTree === true;
       if (bypass) {
         // Explicit full-tree / no-cache forces a fresh scan and invalidates the
@@ -628,7 +657,7 @@ export class AnyRouter {
       const canonical = formatTarget(parsed);
       const lease = this.sessions.checkAccess(canonical, req?.sessionId);
       const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "act");
+      await this.ensureCapability(driver, "act", parsed);
       if (!req || typeof req.kind !== "string" || req.kind.trim() === "") {
         throw new AnyError("invalid_argument", 'act requires a non-empty "kind"', {
           hint: `Supported kinds: ${ACT_KINDS.join(", ")}`
@@ -700,7 +729,7 @@ export class AnyRouter {
       const canonical = formatTarget(parsed);
       this.sessions.checkAccess(canonical, req?.sessionId);
       const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "wait");
+      await this.ensureCapability(driver, "wait", parsed);
       if (!req || (req.text === undefined && req.gone === undefined && req.enabled === undefined)) {
         throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled", {
           hint: 'Example: any-use wait browser:chrome:1 --text "Order placed" --timeout 3000'
@@ -861,7 +890,7 @@ export class AnyRouter {
       const canonical = formatTarget(parsed);
       this.sessions.checkAccess(canonical, req?.sessionId);
       const driver = this.requireDriver(parsed.surface);
-      await this.ensureCapability(driver, "screenshot");
+      await this.ensureCapability(driver, "screenshot", parsed);
       const result = await driver.screenshot(parsed, req);
       return { ok: true, target: canonical, data: result };
     } catch (error) {
