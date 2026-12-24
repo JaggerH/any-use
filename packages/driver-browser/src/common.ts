@@ -174,7 +174,8 @@ export function indexInteractiveRefs(nodes: A11yNode[]): Map<string, A11yNode> {
 export interface WaitClock { now: () => number; sleep: (ms: number) => Promise<void> }
 export const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); }); export function waitConditions(req: WaitRequest): string[] {
   const conditions: string[] = []; if (req.text !== undefined) conditions.push(`text="${req.text}"`); if (req.gone !== undefined) conditions.push(`gone="${req.gone}"`);
-  if (req.enabled !== undefined) conditions.push(`enabled="${req.enabled}"`); return conditions;
+  if (req.enabled !== undefined) conditions.push(`enabled="${req.enabled}"`); if (req.selector !== undefined) conditions.push(`selector="${req.selector}"`);
+  if (req.delayMs !== undefined) conditions.push(`delayMs=${req.delayMs}`); return conditions;
 }
 export async function waitForSnapshot(getSnapshot: () => Promise<SnapshotBuildResult>, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
   const conditions = waitConditions(req); if (conditions.length === 0) throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled");

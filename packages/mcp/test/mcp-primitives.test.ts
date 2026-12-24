@@ -29,7 +29,13 @@ async function connect(): Promise<Client> {
 
 interface ParsedToolEnvelope {
   ok: boolean;
-  data?: { kind?: string; ref?: string; data?: Record<string, unknown> };
+  data?: {
+    kind?: string;
+    ref?: string;
+    data?: Record<string, unknown>;
+    matched?: Record<string, unknown>;
+    format?: string;
+  };
   snapshot?: SnapshotView;
   error?: { code: string; message: string };
 }
@@ -197,5 +203,32 @@ describe("any_act browser primitive parameters (MCP)", () => {
     );
     expect(closed.ok).toBe(true);
     expect(closed.data?.data).toMatchObject({ closed: true, tabId: "3" });
+
+    const waitedSelector = parseToolResult(
+      await client.callTool({
+        name: "any_wait",
+        arguments: { target, selector: ".option-list", timeoutMs: 200 }
+      })
+    );
+    expect(waitedSelector.ok).toBe(true);
+    expect(waitedSelector.data?.matched).toMatchObject({ selector: ".option-list" });
+
+    const waitedDelay = parseToolResult(
+      await client.callTool({
+        name: "any_wait",
+        arguments: { target, delayMs: 5 }
+      })
+    );
+    expect(waitedDelay.ok).toBe(true);
+    expect(waitedDelay.data?.matched).toMatchObject({ delayMs: 5 });
+
+    const annotatedShot = parseToolResult(
+      await client.callTool({
+        name: "any_screenshot",
+        arguments: { target, annotate: true }
+      })
+    );
+    expect(annotatedShot.ok).toBe(true);
+    expect(annotatedShot.data?.format).toBe("png");
   });
 });

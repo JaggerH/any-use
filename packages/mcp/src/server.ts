@@ -235,12 +235,14 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
     {
       title: "Wait for a condition",
       description:
-        "Declaratively wait until text appears, text disappears (gone), or an element becomes enabled. Never use sleep loops; use this instead. Requires at least one of text, gone or enabled.",
+        "Declaratively wait until text appears, text disappears (gone), an element becomes enabled, a CSS selector matches a visible element, or a bounded settle delay (<=10000ms) elapses. Requires at least one of text, gone, enabled, selector or delayMs.",
       inputSchema: {
         target: z.string().describe("Target URI"),
         text: z.string().optional().describe("Wait until this text appears in the accessibility tree"),
         gone: z.string().optional().describe("Wait until this text disappears from the accessibility tree"),
         enabled: z.string().optional().describe("Ref (@eN) or visible text of an element that must become enabled"),
+        selector: z.string().optional().describe("CSS selector to wait for until attached/visible in the DOM (browser)"),
+        delayMs: z.number().int().min(0).max(10_000).optional().describe("Bounded lightweight settle delay in ms (<=10000ms)"),
         timeoutMs: z.number().int().min(0).optional().describe("Timeout in milliseconds (default 5000)"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
@@ -250,6 +252,8 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         text: args.text,
         gone: args.gone,
         enabled: args.enabled,
+        selector: args.selector,
+        delayMs: args.delayMs,
         timeoutMs: args.timeoutMs,
         sessionId: args.sessionId
       });
@@ -261,11 +265,12 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
     "any_screenshot",
     {
       title: "Screenshot a target",
-      description: "Capture a screenshot of a target and return base64 image data with MIME type and dimensions.",
+      description: "Capture a screenshot of a target and return base64 image data with MIME type and dimensions. Pass annotate=true for opt-in Set-of-Mark @eN boxes (cleaned up automatically).",
       inputSchema: {
         target: z.string().describe("Target URI"),
         fullPage: z.boolean().optional().describe("Capture the full scrollable area when supported"),
         format: z.enum(["png", "jpeg", "webp"]).optional().describe("Image format (default png)"),
+        annotate: z.boolean().optional().describe("Opt-in Set-of-Mark overlay drawing numbered @eN boxes during capture (default false)"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
     },
@@ -273,6 +278,7 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
       const envelope = await router.screenshot(args.target, {
         fullPage: args.fullPage,
         format: args.format,
+        annotate: args.annotate,
         sessionId: args.sessionId
       });
       return envelopeToToolResult(envelope);

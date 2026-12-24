@@ -1089,10 +1089,16 @@ export function buildElementFocusScript(): string {
 }`;
 }
 
+export interface DomFillScriptOptions {
+  /** When true on fill of a non-empty contenteditable, select all and return needsCdpClear so caller can clear via real CDP Backspace before paste. */
+  deferClearToCdp?: boolean;
+}
+
 export function buildDomFillScript(
   target: string | DomTargetLocator | null,
   value: string,
-  mode: "fill" | "type"
+  mode: "fill" | "type",
+  options: DomFillScriptOptions = {}
 ): string {
   const header = target === null
     ? `(rootEl) => {\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
@@ -1101,6 +1107,7 @@ export function buildDomFillScript(
   return `${header}
   const value = ${JSON.stringify(value)};
   const mode = ${JSON.stringify(mode)};
+  const deferClearToCdp = ${JSON.stringify(options.deferClearToCdp === true)};
   ${SCROLL_AND_CENTER_SNIPPET}
   const isContentEditableEl = (node) => {
     if (!node || node.nodeType !== 1) return false;
@@ -1171,7 +1178,8 @@ export function buildDomFillScript(
     };
   }
 
-  // ContentEditable rich-text editor path (background-tab safe, zero OS clipboard usage).
+  // ContentEditable rich-text editor path (WangEditor / Slate.js / ProseMirror / TipTap / Quill).
+  // Background-tab safe, zero OS clipboard mutation.
   const normalizeText = (raw) => String(raw || "").replace(/\\r\\n?/g, "\\n");
   const readEditableText = () => {
     const inner = typeof target.innerText === "string" ? target.innerText : null;
@@ -1187,28 +1195,112 @@ export function buildDomFillScript(
     return expectedLines.every((line) => actualText.includes(line));
   };
 
+  // Select all children on fill (cross-OS, no Ctrl vs Meta divergence) or collapse to end on type.
   try {
     const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
-    if (sel && typeof document.createRange === "function") {
-      const range = document.createRange();
-      range.selectNodeContents(target);
-      if (mode === "type") range.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(range);
+    if (sel) {
+      if (mode === "fill" && typeof sel.selectAllChildren === "function") {
+        sel.selectAllChildren(target);
+      } else if (typeof document.createRange === "function") {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        if (mode === "type") range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      if (typeof document.dispatchEvent === "function" && typeof Event === "function") {
+        try { document.dispatchEvent(new Event("selectionchange")); } catch {}
+      }
     }
   } catch {}
 
-  try {
-    if (typeof InputEvent === "function") {
-      target.dispatchEvent(new InputEvent("beforeinput", {
+  // When filling a non-empty rich editor from CDP, let the caller clear the AST cleanly via
+  // real CDP press_key("Backspace") on the selected children before dispatching paste.
+  if (mode === "fill" && deferClearToCdp && beforeText.trim() !== "") {
+    return {
+      ok: true,
+      kind: "contenteditable",
+      needsCdpClear: true,
+      length: beforeText.length,
+      tagName: target.tagName || ""
+    };
+  }
+
+  // Primary AST-Sync Insertion Path: synthetic ClipboardEvent("paste") with real DataTransfer.
+  // Slate.js / WangEditor v5 / ProseMirror / TipTap / Quill / Draft.js intercept paste via
+  // clipboardData.getData("text/plain"), call preventDefault(), and atomically sync internal AST + v-model.
+  if (
+    normalizedValue !== "" &&
+    typeof ClipboardEvent === "function" &&
+    typeof DataTransfer === "function"
+  ) {
+    try {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", normalizedValue);
+      const pasteEvent = new ClipboardEvent("paste", {
         bubbles: true,
         cancelable: true,
         composed: true,
-        inputType: mode === "fill" ? "insertReplacementText" : "insertText",
-        data: value
-      }));
+        clipboardData: dt
+      });
+      const notCancelled = target.dispatchEvent(pasteEvent);
+      const pastePrevented = notCancelled === false || pasteEvent.defaultPrevented === true;
+      const afterPaste = readEditableText();
+      const pasteChangedDom =
+        afterPaste !== beforeText &&
+        (mode === "type"
+          ? afterPaste.length >= beforeText.length + (expectedLines[0] ? expectedLines[0].length : normalizedValue.length)
+          : textReflectsExpected(afterPaste));
+      if (pastePrevented || pasteChangedDom) {
+        return {
+          ok: true,
+          kind: "contenteditable",
+          astSync: "paste",
+          verified: pastePrevented || textReflectsExpected(afterPaste),
+          usedFallback: false,
+          length: afterPaste.length,
+          tagName: target.tagName || ""
+        };
+      }
+    } catch {}
+  }
+
+  // Secondary AST-Sync Path: beforeinput -> execCommand("insertText") (strictly mutually exclusive
+  // so editors that intercept beforeinput never receive a duplicate execCommand insertion).
+  let beforeInputHandled = false;
+  try {
+    if (typeof InputEvent === "function") {
+      const biEvent = new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        inputType: mode === "fill"
+          ? (normalizedValue === "" ? "deleteContentBackward" : "insertReplacementText")
+          : "insertText",
+        data: normalizedValue === "" ? null : normalizedValue
+      });
+      const notCancelled = target.dispatchEvent(biEvent);
+      const afterBi = readEditableText();
+      beforeInputHandled =
+        notCancelled === false ||
+        biEvent.defaultPrevented === true ||
+        (normalizedValue !== "" && afterBi !== beforeText) ||
+        (mode === "fill" && normalizedValue === "" && beforeText.trim() !== "" && afterBi.trim() === "");
     }
   } catch {}
+
+  if (beforeInputHandled) {
+    const afterBi = readEditableText();
+    return {
+      ok: true,
+      kind: "contenteditable",
+      astSync: "beforeinput",
+      verified: textReflectsExpected(afterBi) || afterBi !== beforeText,
+      usedFallback: false,
+      length: afterBi.length,
+      tagName: target.tagName || ""
+    };
+  }
 
   let execOk = false;
   if (typeof document.execCommand === "function") {
@@ -1226,9 +1318,9 @@ export function buildDomFillScript(
   let afterExec = readEditableText();
   let usedFallback = false;
   const needsFallback =
-    !execOk ||
-    !textReflectsExpected(afterExec) ||
-    (mode === "type" && normalizedValue.length > 0 && afterExec === beforeText);
+    mode === "type"
+      ? (!execOk || (normalizedValue.length > 0 && afterExec === beforeText))
+      : (!execOk || !textReflectsExpected(afterExec));
 
   if (needsFallback) {
     usedFallback = true;
@@ -1262,6 +1354,7 @@ export function buildDomFillScript(
   return {
     ok: true,
     kind: "contenteditable",
+    astSync: usedFallback ? "dom_fallback" : "execCommand",
     verified: textReflectsExpected(finalText),
     usedFallback,
     length: finalText.length,
@@ -1477,5 +1570,114 @@ export function buildRestoreUploadScript(marker: string): string {
     else el.setAttribute("tabindex", orig.tabIndex);
   }
   return { ok: true, restored: true };
+}`;
+}
+
+/**
+ * Lightweight DOM check for `wait --selector <css>`.
+ * Matches visible elements (including inside open shadow roots), plus attached
+ * `<input type="file">` controls. Avoids expensive full AXTree snapshots.
+ */
+export function buildDomSelectorCheckScript(selector: string): string {
+  return `() => {
+  const selector = ${JSON.stringify(selector)};
+  ${RESOLVE_TARGET_SNIPPET}
+  const deep = queryAllDeep(selector);
+  if (deep.invalidSelector) return { ok: false, reason: "invalid_selector", message: deep.message };
+  const list = deep.list || [];
+  if (list.length === 0) return { ok: true, matched: false, visible: false };
+  for (let i = 0; i < list.length; i += 1) {
+    if (isVisibleElement(list[i])) return { ok: true, matched: true, visible: true };
+  }
+  if (list.some((el) => isFileInputNode(el) && el.isConnected !== false)) {
+    return { ok: true, matched: true, visible: false };
+  }
+  return { ok: true, matched: false, visible: false };
+}`;
+}
+
+export interface SomAnnotateRef {
+  ref: string;
+  key?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+}
+
+export const SOM_OVERLAY_ID = "__any_use_som_overlay__";
+
+/**
+ * Opt-in Set-of-Mark (SoM) overlay injector for `screenshot --annotate`.
+ * Draws non-interactive numbered `@eN` boxes (`pointer-events: none; z-index: 2147483647`)
+ * and must always be removed via `buildSomOverlayRemoveScript()` in a `finally` block.
+ */
+export function buildSomOverlayInjectScript(refs: readonly SomAnnotateRef[]): string {
+  return `() => {
+  const overlayId = ${JSON.stringify(SOM_OVERLAY_ID)};
+  const refs = ${JSON.stringify(refs)};
+  const existing = typeof document.getElementById === "function" ? document.getElementById(overlayId) : null;
+  if (existing) {
+    if (typeof existing.remove === "function") existing.remove();
+    else if (existing.parentNode && typeof existing.parentNode.removeChild === "function") existing.parentNode.removeChild(existing);
+  }
+  const host = document.documentElement || document.body;
+  if (!host || typeof document.createElement !== "function") return { ok: true, count: 0 };
+  const container = document.createElement("div");
+  container.setAttribute("id", overlayId);
+  container.setAttribute("data-any-use-som", "true");
+  if (container.style) {
+    container.style.cssText = "position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;overflow:visible;";
+  }
+  let count = 0;
+  for (let i = 0; i < refs.length; i += 1) {
+    const item = refs[i];
+    if (!item || typeof item.ref !== "string") continue;
+    let rect = item.rect || null;
+    if (typeof item.key === "string" && item.key.startsWith("dom:")) {
+      const domId = item.key.slice(4);
+      if (domId && typeof document.querySelector === "function") {
+        const el = document.querySelector('[data-any-ref="' + domId.replace(/"/g, '\\\\"') + '"]');
+        if (el && typeof el.getBoundingClientRect === "function") {
+          const r = el.getBoundingClientRect();
+          if (r && r.width > 0 && r.height > 0) {
+            rect = { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+          }
+        }
+      }
+    }
+    if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+    const box = document.createElement("div");
+    box.setAttribute("data-any-use-som-ref", item.ref);
+    if (box.style) {
+      box.style.cssText =
+        "position:fixed;box-sizing:border-box;pointer-events:none;border:2px solid #e11d48;border-radius:3px;" +
+        "left:" + Math.round(rect.x) + "px;top:" + Math.round(rect.y) + "px;" +
+        "width:" + Math.round(rect.width) + "px;height:" + Math.round(rect.height) + "px;";
+    }
+    const tag = document.createElement("span");
+    tag.textContent = item.ref;
+    if (tag.style) {
+      tag.style.cssText =
+        "position:absolute;top:-16px;left:0;background:#e11d48;color:#fff;font:700 11px/14px monospace;" +
+        "padding:1px 4px;border-radius:3px;white-space:nowrap;pointer-events:none;";
+    }
+    box.appendChild(tag);
+    container.appendChild(box);
+    count += 1;
+  }
+  host.appendChild(container);
+  return { ok: true, count };
+}`;
+}
+
+/** Remove the temporary Set-of-Mark overlay injected by `buildSomOverlayInjectScript`. */
+export function buildSomOverlayRemoveScript(): string {
+  return `() => {
+  const overlayId = ${JSON.stringify(SOM_OVERLAY_ID)};
+  const existing = typeof document.getElementById === "function" ? document.getElementById(overlayId) : null;
+  if (!existing) return { ok: true, removed: false };
+  if (typeof existing.remove === "function") existing.remove();
+  else if (existing.parentNode && typeof existing.parentNode.removeChild === "function") {
+    existing.parentNode.removeChild(existing);
+  }
+  return { ok: true, removed: true };
 }`;
 }

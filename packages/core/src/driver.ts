@@ -1,4 +1,5 @@
 import type { AnyErrorPayload, SideEffectDelivered } from "./errors.js";
+import type { SnapshotRefInfo, SnapshotView } from "./envelope.js";
 import type { SessionLease } from "./session.js";
 import type { Surface, ParsedTarget } from "./target.js";
 import type { SnapshotBuildResult, SnapshotOptions } from "./tree.js";
@@ -76,6 +77,10 @@ export interface ActRequest {
   paths?: string[];
   /** Optional CSS selector for browser actions (click, dblclick, hover, focus, fill, type, select, check, uncheck, upload) when no snapshot ref is available. */
   selector?: string;
+  /** Skip capturing a post-action snapshot (used for fast intermediate batch steps). */
+  skipPostSnapshot?: boolean;
+  /** Include newly revealed interactive refs diff (`addedRefs` / `*` markers) after browser clicks (default true when post-snapshot is enabled). */
+  revealDiff?: boolean;
   /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
   sessionId?: string;
 }
@@ -89,6 +94,8 @@ export interface ActResult {
   data?: Record<string, unknown>;
   /** Fresh post-action snapshot captured from the upstream response (avoids a second snapshot round-trip). */
   snapshot?: SnapshotBuildResult;
+  /** Newly revealed interactive `@eN` refs compared against the previous snapshot (e.g. custom dropdown options after click). */
+  addedRefs?: Record<string, SnapshotRefInfo>;
   /** True when the upstream explicitly reported the tree did not change (e.g. agent-browser unchanged / "No change"). */
   snapshotUnchanged?: boolean;
   /** Observable recovery metadata when a pinned handle was rescued from a stale_ref without side effects. */
@@ -108,6 +115,10 @@ export interface WaitRequest {
   text?: string;
   gone?: string;
   enabled?: string;
+  /** CSS selector to wait for until attached/visible in the DOM (browser). */
+  selector?: string;
+  /** Lightweight bounded settle delay in ms (<= 10000ms) for UI transitions inside batches. */
+  delayMs?: number;
   timeoutMs?: number;
   pollIntervalMs?: number;
 }
@@ -121,6 +132,8 @@ export interface WaitResult {
     gone?: string;
     enabledRef?: string;
     enabledKey?: string;
+    selector?: string;
+    delayMs?: number;
   };
 }
 
@@ -129,6 +142,8 @@ export type ScreenshotFormat = "png" | "jpeg" | "webp";
 export interface ScreenshotRequest {
   fullPage?: boolean;
   format?: ScreenshotFormat;
+  /** Opt-in Set-of-Mark overlay drawing numbered `@eN` boxes during capture (cleaned up in finally; default false). */
+  annotate?: boolean;
 }
 
 export interface ScreenshotResult {
@@ -156,14 +171,25 @@ export interface SnapshotRequestOptions extends SnapshotOptions {
  */
 export interface BatchStep {
   op: "act" | "wait" | "snapshot";
-  request: ActRequest | WaitRequest | SnapshotRequestOptions;
+  request?: ActRequest | WaitRequest | SnapshotRequestOptions;
+  /** Shorthand for lightweight `{ op: "wait", delayMs: number }` settle steps (<= 10000ms). */
+  delayMs?: number;
 }
+
+export type BatchPostSnapshotMode = "final" | "none" | "each";
 
 /** A small deterministic sequence (max 20 steps) executed atomically per step in order. */
 export interface BatchRequest {
   steps: readonly BatchStep[];
   /** Default true: stop immediately after the first failing step. */
   stopOnError?: boolean;
+  /**
+   * Snapshot capture strategy for the batch (default "final"):
+   * - "final": intermediate act steps skip post-action snapshots; one final snapshot is captured at the end.
+   * - "none": intermediate act steps skip post-action snapshots and no final snapshot is captured.
+   * - "each": each act step captures its own post-action snapshot as usual.
+   */
+  postSnapshot?: BatchPostSnapshotMode;
   /** Session lease id applied to every step. */
   sessionId?: string;
   /** Foreground fallback applied to act steps when they omit it. */
@@ -185,6 +211,8 @@ export interface BatchResult {
   total: number;
   stoppedEarly: boolean;
   results: BatchStepResult[];
+  /** Single post-batch snapshot captured when postSnapshot === "final" (default). */
+  snapshot?: SnapshotView;
   totalDurationMs: number;
 }
 

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
   readEnvWithFallback,
   toErrorEnvelope,
   type ActSecurityPolicy,
+  type BatchPostSnapshotMode,
   type BatchRequest,
   type BatchResult,
   type BatchStep,
@@ -56,6 +57,8 @@ export interface CliIO {
   cwd: string;
   env: NodeJS.ProcessEnv;
   homeDir: string;
+  /** Optional stdin reader used by `--steps-file -` (defaults to reading fd 0). */
+  readStdin?: () => string;
   /** Test hook: capture a started `relay serve` server instead of installing process signal handlers. */
   onRelayServer?: (running: RunningRelayServer) => void;
   /** Test hook: observe routers created for CLI commands (e.g. to assert close()). */
@@ -71,6 +74,7 @@ function createIO(io: IOInput = {}): CliIO {
     cwd: io.cwd ?? process.cwd(),
     env: io.env ?? process.env,
     homeDir: io.homeDir ?? os.homedir(),
+    ...(io.readStdin !== undefined ? { readStdin: io.readStdin } : {}),
     ...(io.onRelayServer !== undefined ? { onRelayServer: io.onRelayServer } : {}),
     ...(io.onRouter !== undefined ? { onRouter: io.onRouter } : {})
   };
@@ -387,16 +391,18 @@ Commands:
       navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload.
       Semantic locators (browser): --label, --placeholder, --near, --match-text (and --text on click/dblclick/hover/focus/check/uncheck/upload; on fill/type/select --text is input value, or pass --text <locator> --value <input>).
 
-  batch <target> --steps '<json>' [--session <id>] [--foreground] [--continue-on-error]
+  batch <target> (--steps '<json>' | --steps-file <path|->) [--post-snapshot final|none|each]
+      [--session <id>] [--foreground] [--continue-on-error]
       [--allow-eval] [--upload-dir <dir>]... [--json] [--mock]
       Execute a deterministic small sequence (max 20 act/wait/snapshot steps) in order on one target;
-      stops at the first failing step by default. Remote targets are forwarded in one relay request.
+      stops at the first failing step by default. Defaults to postSnapshot="final" (skips intermediate snapshots
+      and captures one clean post-batch snapshot). Remote targets are forwarded in one relay request.
 
-  wait <target> [--text <text>] [--gone <text>] [--enabled @e1|<text>] [--timeout <ms>] [--json] [--mock]
-      Declaratively wait for a condition. Never use sleep loops.
+  wait <target> [--text <text>] [--gone <text>] [--enabled @e1|<text>] [--selector <css>] [--timeout <ms>] [--json] [--mock]
+      Declaratively wait for a condition (including fast DOM CSS selector polling). Never use sleep loops.
 
-  screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--json] [--mock]
-      Capture a screenshot (saved to --out or ./any-use-screenshot.<format>).
+  screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--annotate] [--json] [--mock]
+      Capture a screenshot (saved to --out or ./any-use-screenshot.<format>). Pass --annotate for opt-in Set-of-Mark @eN boxes.
 
   session <acquire|release|list|status> [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--foreground] [--json]
       Manage cross-agent session leases for targets. Acquire with --foreground to let
@@ -744,30 +750,54 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   }
 }
 
-function parseBatchSteps(raw: string): BatchStep[] {
+function parseBatchPayload(
+  raw: string,
+  sourceLabel: string
+): { steps: BatchStep[]; postSnapshot?: BatchPostSnapshotMode; stopOnError?: boolean } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
   } catch (error) {
-    throw new AnyError("invalid_argument", `--steps must be valid JSON: ${error instanceof Error ? error.message : String(error)}`, {
-      hint: 'Example: --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\''
-    });
+    throw new AnyError(
+      "invalid_argument",
+      `${sourceLabel} must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      {
+        hint: 'Example: --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\''
+      }
+    );
   }
   let steps: unknown = parsed;
+  let postSnapshot: BatchPostSnapshotMode | undefined;
+  let stopOnError: boolean | undefined;
   if (
     typeof parsed === "object" &&
     parsed !== null &&
     !Array.isArray(parsed) &&
     Array.isArray((parsed as { steps?: unknown }).steps)
   ) {
-    steps = (parsed as { steps: unknown }).steps;
+    const obj = parsed as { steps: unknown; postSnapshot?: unknown; stopOnError?: unknown };
+    steps = obj.steps;
+    if (obj.postSnapshot !== undefined) {
+      if (obj.postSnapshot !== "final" && obj.postSnapshot !== "none" && obj.postSnapshot !== "each") {
+        throw new AnyError(
+          "invalid_argument",
+          `batch "postSnapshot" must be "final", "none", or "each", got ${JSON.stringify(obj.postSnapshot)}`
+        );
+      }
+      postSnapshot = obj.postSnapshot;
+    }
+    if (typeof obj.stopOnError === "boolean") stopOnError = obj.stopOnError;
   }
   if (!Array.isArray(steps)) {
-    throw new AnyError("invalid_argument", '--steps must be a JSON array of batch steps (or {"steps":[...]})', {
+    throw new AnyError("invalid_argument", `${sourceLabel} must be a JSON array of batch steps (or {"steps":[...]})`, {
       hint: 'Example: --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\''
     });
   }
-  return steps as BatchStep[];
+  return {
+    steps: steps as BatchStep[],
+    ...(postSnapshot !== undefined ? { postSnapshot } : {}),
+    ...(stopOnError !== undefined ? { stopOnError } : {})
+  };
 }
 
 function renderBatch(io: CliIO, result: BatchResult): void {
@@ -789,6 +819,8 @@ async function handleBatch(io: CliIO, argv: string[]): Promise<number> {
   const specs: OptionSpec[] = [
     ...COMMON_TARGET_SPECS,
     { name: "steps", type: "string" },
+    { name: "steps-file", type: "string" },
+    { name: "post-snapshot", type: "string" },
     { name: "foreground", type: "boolean" },
     { name: "continue-on-error", type: "boolean" },
     { name: "allow-eval", type: "boolean" },
@@ -806,26 +838,77 @@ async function handleBatch(io: CliIO, argv: string[]): Promise<number> {
     );
   }
   const stepsRaw = getString(parsed, "steps");
-  if (stepsRaw === undefined) {
+  const stepsFile = getString(parsed, "steps-file");
+  if (stepsRaw !== undefined && stepsFile !== undefined) {
+    return finishError(
+      io,
+      failure("invalid_argument", "Pass either --steps or --steps-file, not both.", undefined, target),
+      json
+    );
+  }
+  if (stepsRaw === undefined && stepsFile === undefined) {
     return finishError(
       io,
       failure(
         "invalid_argument",
-        "batch requires --steps '<json>'",
+        "batch requires --steps '<json>' or --steps-file <path|->",
         'Example: any-use batch browser:chrome:1 --steps \'[{"op":"act","request":{"kind":"click","ref":"@e1"}}]\' --mock --json'
       ),
       json
     );
   }
-  let steps: BatchStep[];
+  let payloadText: string;
+  let sourceLabel = "--steps";
+  if (stepsFile !== undefined) {
+    sourceLabel = "--steps-file";
+    try {
+      if (stepsFile === "-") {
+        payloadText = io.readStdin !== undefined ? io.readStdin() : readFileSync(0, "utf8");
+      } else {
+        const resolved = isAbsolute(stepsFile) ? stepsFile : resolve(io.cwd, stepsFile);
+        payloadText = readFileSync(resolved, "utf8");
+      }
+    } catch (error) {
+      return finishError(
+        io,
+        failure(
+          "not_found",
+          `Failed to read --steps-file "${stepsFile}": ${error instanceof Error ? error.message : String(error)}`,
+          "Provide an existing JSON file path or '-' to read from stdin.",
+          target
+        ),
+        json
+      );
+    }
+  } else {
+    payloadText = stepsRaw as string;
+  }
+  let parsedPayload: { steps: BatchStep[]; postSnapshot?: BatchPostSnapshotMode; stopOnError?: boolean };
   try {
-    steps = parseBatchSteps(stepsRaw);
+    parsedPayload = parseBatchPayload(payloadText, sourceLabel);
   } catch (error) {
     const envelope = errorEnvelope(
       error instanceof AnyError ? error.toPayload() : new AnyError("invalid_argument", String(error)).toPayload(),
       target
     );
     return finishError(io, envelope, json);
+  }
+  const postSnapshotFlag = getString(parsed, "post-snapshot");
+  let postSnapshot: BatchPostSnapshotMode | undefined = parsedPayload.postSnapshot;
+  if (postSnapshotFlag !== undefined) {
+    if (postSnapshotFlag !== "final" && postSnapshotFlag !== "none" && postSnapshotFlag !== "each") {
+      return finishError(
+        io,
+        failure(
+          "invalid_argument",
+          `--post-snapshot must be "final", "none", or "each", got "${postSnapshotFlag}"`,
+          undefined,
+          target
+        ),
+        json
+      );
+    }
+    postSnapshot = postSnapshotFlag;
   }
   const security = resolveCliActSecurity(
     io,
@@ -836,9 +919,12 @@ async function handleBatch(io: CliIO, argv: string[]): Promise<number> {
   if (typeof router === "number") return router;
   try {
     const sessionId = getString(parsed, "session");
+    const continueOnError = getBool(parsed, "continue-on-error");
+    const stopOnError = continueOnError ? false : (parsedPayload.stopOnError ?? true);
     const request: BatchRequest = {
-      steps,
-      stopOnError: !getBool(parsed, "continue-on-error"),
+      steps: parsedPayload.steps,
+      stopOnError,
+      ...(postSnapshot !== undefined ? { postSnapshot } : {}),
       ...(sessionId !== undefined ? { sessionId } : {}),
       ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {})
     };
@@ -857,6 +943,7 @@ async function handleWait(io: CliIO, argv: string[]): Promise<number> {
     { name: "text", type: "string" },
     { name: "gone", type: "string" },
     { name: "enabled", type: "string" },
+    { name: "selector", type: "string" },
     { name: "timeout", type: "string" }
   ];
   const parsed = parseArgs(argv, specs);
@@ -878,10 +965,12 @@ async function handleWait(io: CliIO, argv: string[]): Promise<number> {
   const router = routerFromParsed(io, parsed, json, target);
   if (typeof router === "number") return router;
   try {
+    const selector = getString(parsed, "selector");
     const envelope = await router.wait(target, {
       text: getString(parsed, "text"),
       gone: getString(parsed, "gone"),
       enabled: getString(parsed, "enabled"),
+      ...(selector !== undefined ? { selector } : {}),
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
       sessionId: getString(parsed, "session")
     });
@@ -898,7 +987,8 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
     ...COMMON_TARGET_SPECS,
     { name: "out", type: "string" },
     { name: "full-page", type: "boolean" },
-    { name: "format", type: "string" }
+    { name: "format", type: "string" },
+    { name: "annotate", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
@@ -911,9 +1001,11 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
   const router = routerFromParsed(io, parsed, json, target);
   if (typeof router === "number") return router;
   try {
+    const annotate = getBool(parsed, "annotate");
     const envelope = await router.screenshot(target, {
       fullPage: getBool(parsed, "full-page"),
       ...(format !== undefined ? { format: format as "png" | "jpeg" | "webp" } : {}),
+      ...(annotate ? { annotate: true } : {}),
       sessionId: getString(parsed, "session")
     });
     if (!envelope.ok) return finishFailure(io, envelope, json);
