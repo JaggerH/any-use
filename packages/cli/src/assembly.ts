@@ -3,6 +3,7 @@ import { delimiter, join } from "node:path";
 import {
   AnyError,
   readEnvWithFallback,
+  resolveCallerIdentity,
   type ActRequest,
   type ActResult,
   type DriverCapabilities,
@@ -69,6 +70,12 @@ export interface AssemblyOptions {
   relayFlags?: string[];
   relays?: RelayConfig;
   uploadDirs?: readonly string[];
+  /** Optional caller identity forwarded via X-Any-Use-Caller and browser connect audit logs. */
+  caller?: string;
+  /** Optional JSONL audit log path for browser MCP spawn/exit events (false disables). */
+  auditLogPath?: string | false;
+  /** Optional stderr sink for concise single-line browser MCP audit logs. */
+  auditStderr?: ((line: string) => void) | false;
 }
 
 export interface RelayEndpointConfig {
@@ -249,7 +256,8 @@ export function resolveRelayConfig(
 export function createRelayClient(
   io: Pick<CliRuntimeIO, "env">,
   config: RelayConfig,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  caller?: string
 ): RemoteRelayClient {
   const hosts: Record<string, { baseUrl: string; token?: string }> = {};
   for (const [host, endpoint] of Object.entries(config)) {
@@ -261,6 +269,11 @@ export function createRelayClient(
   return new RemoteRelayClient({
     hosts,
     env: io.env,
+    caller: resolveCallerIdentity({
+      ...(caller !== undefined ? { caller } : {}),
+      role: "cli",
+      env: io.env
+    }),
     ...(fetchImpl !== undefined ? { fetch: fetchImpl } : {})
   });
 }
@@ -295,7 +308,10 @@ export function resolveBrowserDriverOptions(
   return {
     ...(engine === "agent-browser" || engine === "chrome-devtools-mcp" ? { upstream: engine } : {}),
     ...(cdpUrl !== undefined && cdpUrl !== "" ? { cdpUrl } : {}),
-    ...(options.uploadDirs !== undefined || uploadDirs.length > 0 ? { uploadDirs } : {})
+    ...(options.uploadDirs !== undefined || uploadDirs.length > 0 ? { uploadDirs } : {}),
+    ...(options.auditLogPath !== undefined ? { auditLogPath: options.auditLogPath } : {}),
+    ...(options.auditStderr !== undefined ? { auditStderr: options.auditStderr } : {}),
+    ...(options.caller !== undefined ? { callerIdentity: options.caller } : {})
   };
 }
 
@@ -446,7 +462,7 @@ export function registerDefaultDrivers(
 ): DefaultDrivers {
   const drivers = createDefaultDrivers(io, options);
   const relays = resolveAssemblyRelays(io, options);
-  const client = createRelayClient(io, relays);
+  const client = createRelayClient(io, relays, undefined, options.caller);
   const proxy = new RemoteDriverProxy(client);
   attachRelayTargetsProvider(router, io, relays, proxy);
   router.registerDriver(new RemoteAwareDriver(drivers.browser, proxy));

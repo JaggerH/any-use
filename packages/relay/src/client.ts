@@ -1,9 +1,11 @@
 import {
   ANY_ERROR_CODES,
+  ANY_USE_CALLER_HEADER,
   AnyError,
   formatTarget,
   parseTarget,
   readEnvWithFallback,
+  resolveCallerIdentity,
   toErrorEnvelope,
   type ActRequest,
   type ActResult,
@@ -43,6 +45,8 @@ export interface RemoteRelayClientOptions {
   protocol?: "http" | "https";
   timeoutMs?: number;
   headers?: Record<string, string>;
+  /** Lightweight caller identity forwarded via `X-Any-Use-Caller` (defaults to ANY_USE_CALLER or `client@<host> (pid=<pid>)`). */
+  caller?: string;
   fetch?: typeof fetch;
   env?: NodeJS.ProcessEnv;
   /** Reuse pooled keep-alive TCP sockets via Node http/https Agents (default true). */
@@ -203,9 +207,15 @@ export class RemoteRelayClient {
   private etagCache = new Map<string, { etag: string; payload: unknown }>();
   private readCache = new Map<string, { expiresAt: number; value: unknown }>();
   private readCacheTtlMs: number;
+  private callerHeader: string;
 
   constructor(options: RemoteRelayClientOptions = {}) {
     this.options = options;
+    this.callerHeader = resolveCallerIdentity({
+      ...(options.caller !== undefined ? { caller: options.caller } : {}),
+      role: "client",
+      env: options.env
+    });
     const fetchSource = options.fetch ?? globalThis.fetch;
     this.useCustomFetch = options.fetch !== undefined;
     this.fetchImpl = (input, init) => fetchSource(input, init);
@@ -271,14 +281,20 @@ export class RemoteRelayClient {
       const channel = await this.openWebSocket(host, call);
       const response = await channel.request(path, (body ?? {}) as Record<string, unknown>, {
         ...(timeoutMs > 0 ? { timeoutMs } : {}),
-        ...(call?.signal !== undefined ? { signal: call.signal } : {})
+        ...(call?.signal !== undefined ? { signal: call.signal } : {}),
+        caller: this.callerHeader
       });
       return { status: response.status, ok: response.ok, payload: response.payload };
     }
 
+    const customHeaders = this.options.headers ?? {};
+    const hasCustomCallerHeader = Object.keys(customHeaders).some(
+      (key) => key.toLowerCase() === ANY_USE_CALLER_HEADER.toLowerCase()
+    );
     const headers: Record<string, string> = {
       Accept: "application/json",
-      ...(this.options.headers ?? {}),
+      ...(!hasCustomCallerHeader ? { [ANY_USE_CALLER_HEADER]: this.callerHeader } : {}),
+      ...customHeaders,
       ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(endpoint.token !== undefined ? { Authorization: `Bearer ${endpoint.token}` } : {})
     };

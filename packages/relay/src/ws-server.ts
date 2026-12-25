@@ -11,11 +11,27 @@ export interface WebSocketDispatchResult {
   payload: unknown;
 }
 
+export interface WebSocketAuthResult {
+  authorized: boolean;
+  evalAuthorized?: boolean;
+}
+
+export interface WebSocketDispatchContext {
+  remoteAddr: string;
+  caller?: string;
+  userAgent?: string;
+  evalAuthorized: boolean;
+}
+
 export interface WebSocketEndpointOptions {
-  /** Return true when the upgrade request is authorized. */
-  authorize(req: IncomingMessage, url: URL): boolean;
+  /** Return true (or `{ authorized: true, evalAuthorized? }`) when the upgrade request is authorized. */
+  authorize(req: IncomingMessage, url: URL): boolean | WebSocketAuthResult;
   /** Execute a routed relay request over the duplex channel. */
-  dispatch(path: string, body: Record<string, unknown>): Promise<WebSocketDispatchResult>;
+  dispatch(
+    path: string,
+    body: Record<string, unknown>,
+    context?: WebSocketDispatchContext
+  ): Promise<WebSocketDispatchResult>;
 }
 
 export interface WebSocketEndpoint {
@@ -57,7 +73,12 @@ interface ConnectionState {
 
 function createConnection(
   socket: Socket,
-  dispatch: (path: string, body: Record<string, unknown>) => Promise<WebSocketDispatchResult>,
+  dispatch: (
+    path: string,
+    body: Record<string, unknown>,
+    context?: WebSocketDispatchContext
+  ) => Promise<WebSocketDispatchResult>,
+  baseContext: WebSocketDispatchContext,
   onClosed: () => void
 ): ConnectionState {
   const state: ConnectionState = {
@@ -159,8 +180,13 @@ function createConnection(
       return;
     }
     let result: WebSocketDispatchResult;
+    const frameCaller = typeof record.caller === "string" && record.caller.trim() !== "" ? record.caller : undefined;
+    const callContext: WebSocketDispatchContext = {
+      ...baseContext,
+      ...(frameCaller !== undefined ? { caller: frameCaller } : {})
+    };
     try {
-      result = await dispatch(path, rawBody as Record<string, unknown>);
+      result = await dispatch(path, rawBody as Record<string, unknown>, callContext);
     } catch (error) {
       result = {
         status: 500,
@@ -329,7 +355,10 @@ export function attachWebSocketEndpoint(
       writeHttpRejection(socket, "400 Bad Request");
       return;
     }
-    if (!options.authorize(req, url)) {
+    const authRaw = options.authorize(req, url);
+    const authorized = typeof authRaw === "boolean" ? authRaw : authRaw.authorized;
+    const evalAuthorized = typeof authRaw === "boolean" ? false : authRaw.evalAuthorized === true;
+    if (!authorized) {
       writeHttpRejection(socket, "401 Unauthorized");
       return;
     }
@@ -346,9 +375,20 @@ export function attachWebSocketEndpoint(
         `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
     );
     socket.setNoDelay?.(true);
+    const rawCallerHeader = req.headers["x-any-use-caller"];
+    const headerCaller = Array.isArray(rawCallerHeader) ? rawCallerHeader[0] : rawCallerHeader;
+    const rawUserAgent = req.headers["user-agent"];
+    const headerUserAgent = Array.isArray(rawUserAgent) ? rawUserAgent[0] : rawUserAgent;
+    const baseContext: WebSocketDispatchContext = {
+      remoteAddr: req.socket?.remoteAddress ?? "unknown",
+      ...(typeof headerCaller === "string" && headerCaller.trim() !== "" ? { caller: headerCaller } : {}),
+      ...(typeof headerUserAgent === "string" ? { userAgent: headerUserAgent } : {}),
+      evalAuthorized
+    };
     const connection = createConnection(
       socket,
       options.dispatch,
+      baseContext,
       () => {
         connections.delete(connection);
       }
