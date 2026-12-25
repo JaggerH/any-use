@@ -5,18 +5,23 @@ import { hostname as osHostname } from "node:os";
 import { attachWebSocketEndpoint, type WebSocketEndpoint } from "./ws-server.js";
 import {
   AnyError,
+  BrowserAuditWriter,
   CHALLENGE_WEBHOOK_ENV,
   ChallengeWebhookNotifier,
   LEGACY_CHALLENGE_WEBHOOK_ENV,
   assertActSecurity,
   normalizeChallengeWebhookUrl,
   readEnvWithFallback,
+  resolveAuditLogPath,
   resolveServerActSecurity,
+  runWithBrowserAuditContext,
+  sanitizeCallerIdentity,
   toErrorEnvelope,
   type ActRequest,
   type ActSecurityPolicy,
   type BatchRequest,
   type AnyEnvelope,
+  type RelayBrowserRequestAuditEvent,
   type ScreenshotRequest,
   type SessionRequest,
   type SnapshotRequestOptions,
@@ -33,6 +38,8 @@ export const RELAY_SERVER_VERSION = "0.1.0";
 export const RELAY_MAX_BODY_BYTES = 5 * 1024 * 1024;
 export const RELAY_TOKEN_ENV = "ANY_USE_RELAY_TOKEN";
 export const LEGACY_RELAY_TOKEN_ENV = "OMNI_USE_RELAY_TOKEN";
+export const RELAY_EVAL_TOKEN_ENV = "ANY_USE_EVAL_TOKEN";
+export const LEGACY_RELAY_EVAL_TOKEN_ENV = "OMNI_USE_EVAL_TOKEN";
 
 /** Minimal router surface required by the relay server (satisfied by AnyRouter). */
 export interface RelayRouter {
@@ -56,6 +63,13 @@ export interface RelayRouter {
 export interface RelayServerOptions {
   /** Bearer token; defaults to options.env/process.env ANY_USE_RELAY_TOKEN (fallback OMNI_USE_RELAY_TOKEN). */
   token?: string;
+  /**
+   * Optional loopback-only bearer token that authorizes `eval` (/v1/act and /v1/batch)
+   * ONLY when the underlying TCP socket remoteAddress is strictly loopback
+   * (`127.0.0.1`, `::1`, or `::ffff:127.0.0.1`). Defaults to ANY_USE_EVAL_TOKEN
+   * (fallback OMNI_USE_EVAL_TOKEN). Never trusts X-Forwarded-For.
+   */
+  evalToken?: string;
   /** Bind host; defaults to 127.0.0.1. */
   host?: string;
   /** Bind port; defaults to 8766 (pass 0 for an ephemeral port). */
@@ -69,6 +83,14 @@ export interface RelayServerOptions {
   env?: NodeJS.ProcessEnv;
   /** Default-safe policy for `eval`/`upload` (denies both unless explicitly enabled). */
   security?: ActSecurityPolicy;
+  /** Optional JSONL audit log path for browser requests (defaults to ANY_USE_AUDIT_LOG or <tmpdir>/any-use-browser-connect.jsonl; false disables). */
+  auditLogPath?: string | false;
+  /** Max audit log file size in bytes before `.1` rotation (default 5 MiB). */
+  auditMaxBytes?: number;
+  /** Optional stderr writer for concise single-line browser audit logs (defaults to process.stderr.write; false disables). */
+  auditStderr?: ((line: string) => void) | false;
+  /** Optional observer called with every structured relay_browser_request audit event. */
+  onAuditEvent?: (event: RelayBrowserRequestAuditEvent) => void;
   /** Optional L0 HTTP(S) webhook URL notified on challenge_detected when the router does not already own one. */
   challengeWebhookUrl?: string;
   /** Optional fetch implementation for challenge webhook POSTs (injectable for tests). */
@@ -83,6 +105,7 @@ export interface RelayServerInfo {
   host: string;
   port: number;
   authRequired: boolean;
+  evalTokenConfigured: boolean;
   allowInsecureLocalhost: boolean;
   hostName: string;
   version: string;
@@ -128,6 +151,15 @@ const PROTECTED_ROUTES = new Set([
   "/v1/session"
 ]);
 
+const BROWSER_AUDIT_ROUTES = new Set([
+  "/v1/targets",
+  "/v1/snapshot",
+  "/v1/act",
+  "/v1/batch",
+  "/v1/wait",
+  "/v1/screenshot"
+]);
+
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
 function isLoopbackHost(host: string): boolean {
@@ -136,11 +168,28 @@ function isLoopbackHost(host: string): boolean {
   return LOOPBACK_HOSTS.has(normalized);
 }
 
+/**
+ * Strictly verify that a TCP socket `remoteAddress` is local loopback
+ * (`127.0.0.1`, `::1`, or `::ffff:127.0.0.1`). Never consults proxy headers.
+ */
+export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  if (typeof remoteAddress !== "string" || remoteAddress.trim() === "") return false;
+  return isLoopbackHost(remoteAddress);
+}
+
 function resolveToken(options: RelayServerOptions): string | undefined {
   if (options.token !== undefined) {
     return options.token !== "" ? options.token : undefined;
   }
   return readEnvWithFallback(RELAY_TOKEN_ENV, LEGACY_RELAY_TOKEN_ENV, options.env, true);
+}
+
+function resolveEvalToken(options: RelayServerOptions): string | undefined {
+  if (options.evalToken !== undefined) {
+    return options.evalToken.trim() !== "" ? options.evalToken : undefined;
+  }
+  const raw = readEnvWithFallback(RELAY_EVAL_TOKEN_ENV, LEGACY_RELAY_EVAL_TOKEN_ENV, options.env, true);
+  return raw !== undefined && raw.trim() !== "" ? raw : undefined;
 }
 
 function validateTokenPolicy(token: string | undefined, host: string, allowInsecureLocalhost: boolean): void {
@@ -174,11 +223,54 @@ function extractBearerToken(header: string | undefined): string | undefined {
   return token === "" ? undefined : token;
 }
 
-function isAuthorized(req: IncomingMessage, token: string | undefined): boolean {
-  if (token === undefined) return true;
+interface RequestAuthResult {
+  authorized: boolean;
+  evalAuthorized: boolean;
+}
+
+function evaluateAuth(
+  provided: string | undefined,
+  remoteAddress: string | undefined,
+  token: string | undefined,
+  evalToken: string | undefined
+): RequestAuthResult {
+  const loopback = isLoopbackRemoteAddress(remoteAddress);
+  const matchesEvalToken =
+    evalToken !== undefined && provided !== undefined && tokenEquals(evalToken, provided);
+  const evalAuthorized = matchesEvalToken && loopback;
+  if (token === undefined) {
+    return { authorized: true, evalAuthorized };
+  }
+  if (provided !== undefined && tokenEquals(token, provided)) {
+    return { authorized: true, evalAuthorized };
+  }
+  if (evalAuthorized) {
+    return { authorized: true, evalAuthorized: true };
+  }
+  return { authorized: false, evalAuthorized: false };
+}
+
+function authorizeHttpRequest(
+  req: IncomingMessage,
+  token: string | undefined,
+  evalToken: string | undefined
+): RequestAuthResult {
   const provided = extractBearerToken(req.headers.authorization);
-  if (provided === undefined) return false;
-  return tokenEquals(token, provided);
+  // Strictly use the underlying TCP socket address; NEVER trust X-Forwarded-For.
+  return evaluateAuth(provided, req.socket?.remoteAddress, token, evalToken);
+}
+
+function firstHeader(req: IncomingMessage, name: string): string | undefined {
+  const value = req.headers[name.toLowerCase()];
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return undefined;
+}
+
+function isBrowserTargetString(target: string | undefined): boolean {
+  if (typeof target !== "string") return false;
+  const trimmed = target.trim().toLowerCase();
+  return trimmed.startsWith("browser:") || /^remote:[^/]+\/browser:/.test(trimmed);
 }
 
 function unauthorizedEnvelope(): AnyEnvelope<never> {
@@ -317,6 +409,7 @@ function envelopeError(error: unknown, target?: string): AnyEnvelope<never> {
  */
 export function createRelayServer(router: RelayRouter, options: RelayServerOptions = {}): RelayHttpServer {
   const token = resolveToken(options);
+  const evalToken = resolveEvalToken(options);
   const bindHost = options.host ?? RELAY_DEFAULT_HOST;
   const allowInsecureLocalhost = options.allowInsecureLocalhost === true;
   validateTokenPolicy(token, bindHost, allowInsecureLocalhost);
@@ -325,6 +418,28 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   const version = options.version ?? RELAY_SERVER_VERSION;
   const maxBodyBytes = options.maxBodyBytes ?? RELAY_MAX_BODY_BYTES;
   const actSecurity = resolveServerActSecurity(options.security);
+  const auditFilePath = resolveAuditLogPath({
+    ...(options.auditLogPath !== undefined ? { auditLogPath: options.auditLogPath } : {}),
+    ...(options.env !== undefined ? { env: options.env } : {})
+  });
+  const auditStderr =
+    options.auditStderr === false
+      ? undefined
+      : options.auditStderr ?? ((line: string) => { process.stderr.write(line); });
+  const auditWriter = new BrowserAuditWriter({
+    filePath: auditFilePath,
+    ...(options.auditMaxBytes !== undefined ? { maxBytes: options.auditMaxBytes } : {}),
+    ...(auditStderr !== undefined ? { stderr: auditStderr } : {}),
+    ...(options.onAuditEvent !== undefined
+      ? {
+          onEvent: (event) => {
+            if (event.event === "relay_browser_request") {
+              options.onAuditEvent?.(event);
+            }
+          }
+        }
+      : {})
+  });
   const rawWebhookUrl =
     options.challengeWebhookUrl !== undefined
       ? options.challengeWebhookUrl
@@ -358,11 +473,14 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
     host: bindHost,
     port: options.port ?? RELAY_DEFAULT_PORT,
     authRequired: token !== undefined,
+    evalTokenConfigured: evalToken !== undefined,
     allowInsecureLocalhost,
     hostName,
     version,
     maxBodyBytes
   };
+
+  let boundPort = info.port;
 
   const surfaces = (): Surface[] => {
     try {
@@ -372,10 +490,74 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
     }
   };
 
+  interface DispatchRequestMeta {
+    remoteAddr: string;
+    caller: string;
+    userAgent: string;
+    evalAuthorized: boolean;
+  }
+
+  const classifyBrowserAudit = (
+    pathname: string,
+    body: Record<string, unknown>
+  ): { isBrowser: boolean; op: string; target: string } => {
+    const op = pathname.startsWith("/v1/") ? pathname.slice("/v1/".length) : pathname;
+    if (!BROWSER_AUDIT_ROUTES.has(pathname)) {
+      return { isBrowser: false, op, target: "" };
+    }
+    const nested = nestedRequest(body);
+    if (pathname === "/v1/targets") {
+      const source = isRecord(body.options) ? body.options : (nested ?? body);
+      const surface = typeof source.surface === "string" ? source.surface : undefined;
+      const registered = surfaces();
+      const hitsBrowser =
+        surface === "browser" ||
+        (surface === undefined && (registered.length === 0 || registered.includes("browser")));
+      return { isBrowser: hitsBrowser, op: "targets", target: "browser:*" };
+    }
+    const direct = typeof body.target === "string" ? body.target : undefined;
+    const nestedTarget = nested !== undefined && typeof nested.target === "string" ? nested.target : undefined;
+    const target = direct ?? nestedTarget ?? "";
+    return { isBrowser: isBrowserTargetString(target), op, target };
+  };
+
+  const emitRelayBrowserAudit = (
+    meta: DispatchRequestMeta,
+    op: string,
+    target: string,
+    startedAt: number,
+    payload: unknown
+  ): void => {
+    const ok = isRecord(payload) && payload.ok === true;
+    const errorCode =
+      !ok && isRecord(payload) && isRecord(payload.error) && typeof payload.error.code === "string"
+        ? payload.error.code
+        : null;
+    auditWriter.write({
+      ts: new Date().toISOString(),
+      event: "relay_browser_request",
+      port: boundPort,
+      remoteAddr: meta.remoteAddr,
+      caller: meta.caller,
+      userAgent: meta.userAgent,
+      op,
+      target,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      ok,
+      errorCode
+    });
+  };
+
   const dispatchApi = async (
     method: string,
     pathname: string,
-    body: Record<string, unknown>
+    body: Record<string, unknown>,
+    meta: DispatchRequestMeta = {
+      remoteAddr: "unknown",
+      caller: "unknown",
+      userAgent: "",
+      evalAuthorized: false
+    }
   ): Promise<{ status: number; payload: unknown }> => {
     if (!PROTECTED_ROUTES.has(pathname)) {
       return {
@@ -395,107 +577,128 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
         )
       };
     }
-    const nested = nestedRequest(body);
-    let routeTarget: string | undefined;
-    try {
-      let payload: unknown;
-      switch (pathname) {
-        case "/v1/targets": {
-          const source = isRecord(body.options) ? body.options : (nested ?? body);
-          const targetsOptions: TargetsOptions = {};
-          if (typeof source.surface === "string") targetsOptions.surface = source.surface as Surface;
-          if (typeof source.includeCapabilities === "boolean") {
-            targetsOptions.includeCapabilities = source.includeCapabilities;
-          }
-          payload = await router.targets(targetsOptions);
-          break;
-        }
-        case "/v1/snapshot": {
-          const target = targetFromBody(body, nested);
-          routeTarget = target;
-          const snapshotOptions = optionsFromBody(body, undefined) as SnapshotRequestOptions & {
-            sessionId?: string;
-          };
-          if (nested !== undefined) {
-            for (const [key, value] of Object.entries(nested)) {
-              if (key === "target" || value === undefined) continue;
-              (snapshotOptions as Record<string, unknown>)[key] = value;
+    const auditInfo = classifyBrowserAudit(pathname, body);
+    const startedAt = Date.now();
+    const requestSecurity: ActSecurityPolicy = meta.evalAuthorized
+      ? { ...actSecurity, allowEval: true }
+      : actSecurity;
+
+    const execute = async (): Promise<{ status: number; payload: unknown }> => {
+      const nested = nestedRequest(body);
+      let routeTarget: string | undefined;
+      try {
+        let payload: unknown;
+        switch (pathname) {
+          case "/v1/targets": {
+            const source = isRecord(body.options) ? body.options : (nested ?? body);
+            const targetsOptions: TargetsOptions = {};
+            if (typeof source.surface === "string") targetsOptions.surface = source.surface as Surface;
+            if (typeof source.includeCapabilities === "boolean") {
+              targetsOptions.includeCapabilities = source.includeCapabilities;
             }
+            payload = await router.targets(targetsOptions);
+            break;
           }
-          payload = await router.snapshot(target, snapshotOptions);
-          break;
-        }
-        case "/v1/act": {
-          const target = targetFromBody(body, nested);
-          routeTarget = target;
-          const actReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
-          try {
-            assertActSecurity(actSecurity, actReq);
-          } catch (error) {
-            return { status: 200, payload: envelopeError(error, target) };
+          case "/v1/snapshot": {
+            const target = targetFromBody(body, nested);
+            routeTarget = target;
+            const snapshotOptions = optionsFromBody(body, undefined) as SnapshotRequestOptions & {
+              sessionId?: string;
+            };
+            if (nested !== undefined) {
+              for (const [key, value] of Object.entries(nested)) {
+                if (key === "target" || value === undefined) continue;
+                (snapshotOptions as Record<string, unknown>)[key] = value;
+              }
+            }
+            payload = await router.snapshot(target, snapshotOptions);
+            break;
           }
-          payload = await router.act(target, actReq);
-          break;
-        }
-        case "/v1/batch": {
-          const target = targetFromBody(body, nested);
-          routeTarget = target;
-          const batchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
-          if (Array.isArray(batchReq.steps)) {
-            for (const step of batchReq.steps) {
-              if (isRecord(step) && step.op === "act" && isRecord(step.request)) {
-                try {
-                  assertActSecurity(actSecurity, step.request as unknown as ActRequest);
-                } catch (error) {
-                  return { status: 200, payload: envelopeError(error, target) };
+          case "/v1/act": {
+            const target = targetFromBody(body, nested);
+            routeTarget = target;
+            const actReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
+            try {
+              assertActSecurity(requestSecurity, actReq);
+            } catch (error) {
+              return { status: 200, payload: envelopeError(error, target) };
+            }
+            payload = await router.act(target, actReq);
+            break;
+          }
+          case "/v1/batch": {
+            const target = targetFromBody(body, nested);
+            routeTarget = target;
+            const batchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
+            if (Array.isArray(batchReq.steps)) {
+              for (const step of batchReq.steps) {
+                if (isRecord(step) && step.op === "act" && isRecord(step.request)) {
+                  try {
+                    assertActSecurity(requestSecurity, step.request as unknown as ActRequest);
+                  } catch (error) {
+                    return { status: 200, payload: envelopeError(error, target) };
+                  }
                 }
               }
             }
+            if (typeof router.batch !== "function") {
+              return {
+                status: 200,
+                payload: envelopeError(
+                  new AnyError("unsupported_capability", "Relay router does not support POST /v1/batch."),
+                  target
+                )
+              };
+            }
+            payload = await router.batch(target, batchReq);
+            break;
           }
-          if (typeof router.batch !== "function") {
+          case "/v1/wait": {
+            const target = targetFromBody(body, nested);
+            routeTarget = target;
+            const waitReq = optionsFromBody(body, nested) as WaitRequest & { sessionId?: string };
+            payload = await router.wait(target, waitReq);
+            break;
+          }
+          case "/v1/screenshot": {
+            const target = targetFromBody(body, nested);
+            routeTarget = target;
+            const shotReq = optionsFromBody(body, nested) as ScreenshotRequest & { sessionId?: string };
+            payload = await router.screenshot(target, shotReq);
+            break;
+          }
+          case "/v1/session": {
+            const sessionReq = { ...body, ...(nested ?? {}) } as unknown as SessionRequest;
+            payload = await router.session(sessionReq);
+            break;
+          }
+          default:
             return {
-              status: 200,
-              payload: envelopeError(
-                new AnyError("unsupported_capability", "Relay router does not support POST /v1/batch."),
-                target
-              )
+              status: 404,
+              payload: toErrorEnvelope(new AnyError("not_found", `Unknown relay route ${method} ${pathname}.`))
             };
-          }
-          payload = await router.batch(target, batchReq);
-          break;
         }
-        case "/v1/wait": {
-          const target = targetFromBody(body, nested);
-          routeTarget = target;
-          const waitReq = optionsFromBody(body, nested) as WaitRequest & { sessionId?: string };
-          payload = await router.wait(target, waitReq);
-          break;
-        }
-        case "/v1/screenshot": {
-          const target = targetFromBody(body, nested);
-          routeTarget = target;
-          const shotReq = optionsFromBody(body, nested) as ScreenshotRequest & { sessionId?: string };
-          payload = await router.screenshot(target, shotReq);
-          break;
-        }
-        case "/v1/session": {
-          const sessionReq = { ...body, ...(nested ?? {}) } as unknown as SessionRequest;
-          payload = await router.session(sessionReq);
-          break;
-        }
-        default:
-          return {
-            status: 404,
-            payload: toErrorEnvelope(new AnyError("not_found", `Unknown relay route ${method} ${pathname}.`))
-          };
+        notifyIfChallenge(payload, routeTarget);
+        return { status: 200, payload };
+      } catch (error) {
+        const payload = envelopeError(error, routeTarget);
+        notifyIfChallenge(payload, routeTarget);
+        return { status: 200, payload };
       }
-      notifyIfChallenge(payload, routeTarget);
-      return { status: 200, payload };
-    } catch (error) {
-      const payload = envelopeError(error, routeTarget);
-      notifyIfChallenge(payload, routeTarget);
-      return { status: 200, payload };
+    };
+
+    const result = await runWithBrowserAuditContext(
+      {
+        caller: meta.caller,
+        triggerOp: auditInfo.op,
+        ...(auditInfo.target !== "" ? { triggerTarget: auditInfo.target } : {})
+      },
+      execute
+    );
+    if (auditInfo.isBrowser) {
+      emitRelayBrowserAudit(meta, auditInfo.op, auditInfo.target, startedAt, result.payload);
     }
+    return result;
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -509,7 +712,8 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
       return;
     }
 
-    if (!isAuthorized(req, token)) {
+    const auth = authorizeHttpRequest(req, token, evalToken);
+    if (!auth.authorized) {
       sendJson(res, 401, unauthorizedEnvelope());
       return;
     }
@@ -547,7 +751,13 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
       return;
     }
 
-    const result = await dispatchApi("POST", pathname, body);
+    const meta: DispatchRequestMeta = {
+      remoteAddr: req.socket?.remoteAddress ?? "unknown",
+      caller: sanitizeCallerIdentity(firstHeader(req, "x-any-use-caller")) ?? "unknown",
+      userAgent: sanitizeCallerIdentity(firstHeader(req, "user-agent")) ?? "",
+      evalAuthorized: auth.evalAuthorized
+    };
+    const result = await dispatchApi("POST", pathname, body, meta);
     sendJson(
       res,
       result.status,
@@ -567,19 +777,23 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   server.headersTimeout = RELAY_HEADERS_TIMEOUT_MS;
 
   const webSocketEndpoint = attachWebSocketEndpoint(server, {
-    authorize: (req: IncomingMessage, url: URL): boolean => {
-      if (token === undefined) return true;
+    authorize: (req: IncomingMessage, url: URL) => {
       const headerToken = extractBearerToken(req.headers.authorization);
-      if (headerToken !== undefined && tokenEquals(token, headerToken)) return true;
-      const queryToken = url.searchParams.get("token");
-      return typeof queryToken === "string" && queryToken !== "" && tokenEquals(token, queryToken);
+      const queryToken = url.searchParams.get("token") ?? undefined;
+      const provided = headerToken ?? (queryToken !== undefined && queryToken !== "" ? queryToken : undefined);
+      return evaluateAuth(provided, req.socket?.remoteAddress, token, evalToken);
     },
-    dispatch: async (path, body) => {
+    dispatch: async (path, body, context) => {
       if (path === "/health") {
         const health: RelayHealth = { ok: true, host: hostName, surfaces: surfaces(), version };
         return { status: 200, payload: health };
       }
-      return dispatchApi("POST", path, body);
+      return dispatchApi("POST", path, body, {
+        remoteAddr: context?.remoteAddr ?? "unknown",
+        caller: sanitizeCallerIdentity(context?.caller) ?? "unknown",
+        userAgent: sanitizeCallerIdentity(context?.userAgent) ?? "",
+        evalAuthorized: context?.evalAuthorized === true
+      });
     }
   });
 
@@ -588,6 +802,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
     if (raw === null || typeof raw === "string") return null;
     const host = raw.address;
     const port = raw.port;
+    boundPort = port;
     return { host, port, url: `http://${formatUrlHost(host)}:${port}` };
   };
 

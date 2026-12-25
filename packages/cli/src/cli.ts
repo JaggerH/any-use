@@ -14,6 +14,8 @@ import {
   errorEnvelope,
   normalizeChallengeWebhookUrl,
   readEnvWithFallback,
+  resolveCallerIdentity,
+  runWithBrowserAuditContext,
   toErrorEnvelope,
   type ActSecurityPolicy,
   type BatchPostSnapshotMode,
@@ -30,8 +32,10 @@ import {
 } from "@any-use/core";
 import { startHttpServer, startStdioServer } from "@any-use/mcp";
 import {
+  LEGACY_RELAY_EVAL_TOKEN_ENV,
   RELAY_DEFAULT_HOST,
   RELAY_DEFAULT_PORT,
+  RELAY_EVAL_TOKEN_ENV,
   startRelayServer,
   type RunningRelayServer
 } from "@any-use/relay";
@@ -274,6 +278,9 @@ export interface CliRouterOptions {
   relayFlags?: string[];
   security?: ActSecurityPolicy;
   challengeWebhookUrl?: string;
+  caller?: string;
+  auditLogPath?: string | false;
+  auditStderr?: ((line: string) => void) | false;
 }
 
 function resolveChallengeWebhookUrl(io: CliIO, flagValue?: string): string | undefined {
@@ -353,7 +360,10 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
   registerDefaultDrivers(router, io, {
     ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}),
     ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {}),
-    ...(options.security?.uploadDirs !== undefined ? { uploadDirs: options.security.uploadDirs } : {})
+    ...(options.security?.uploadDirs !== undefined ? { uploadDirs: options.security.uploadDirs } : {}),
+    ...(options.caller !== undefined ? { caller: options.caller } : {}),
+    ...(options.auditLogPath !== undefined ? { auditLogPath: options.auditLogPath } : {}),
+    ...(options.auditStderr !== undefined ? { auditStderr: options.auditStderr } : {})
   });
   io.onRouter?.(router);
   return router;
@@ -365,7 +375,8 @@ function routerFromParsed(
   parsed: ParsedArgs,
   json: boolean,
   target?: string,
-  security?: ActSecurityPolicy
+  security?: ActSecurityPolicy,
+  extra?: Pick<CliRouterOptions, "caller" | "auditLogPath" | "auditStderr">
 ): AnyRouter | number {
   const mock = getBool(parsed, "mock");
   const cdpUrl = getString(parsed, "cdp-url");
@@ -376,7 +387,10 @@ function routerFromParsed(
       ...(cdpUrl !== undefined ? { cdpUrl } : {}),
       ...(relayFlags.length > 0 ? { relayFlags } : {}),
       ...(security !== undefined ? { security } : {}),
-      ...(challengeWebhookUrl !== undefined ? { challengeWebhookUrl } : {})
+      ...(challengeWebhookUrl !== undefined ? { challengeWebhookUrl } : {}),
+      ...(extra?.caller !== undefined ? { caller: extra.caller } : {}),
+      ...(extra?.auditLogPath !== undefined ? { auditLogPath: extra.auditLogPath } : {}),
+      ...(extra?.auditStderr !== undefined ? { auditStderr: extra.auditStderr } : {})
     });
   } catch (error) {
     finishError(io, toErrorEnvelope(error, target), json);
@@ -427,8 +441,9 @@ Commands:
   doctor [--json]
       Diagnose Node version, all 4 official upstream drivers, and configured relays.
 
-  relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--challenge-webhook <url>] [--mock]
+  relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--eval-token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--audit-log <path>] [--challenge-webhook <url>] [--mock]
       Start the cross-machine HTTP relay exposing local drivers (GET /health, POST /v1/*).
+      --eval-token <secret> (or ANY_USE_EVAL_TOKEN) allows eval (/v1/act, /v1/batch) ONLY for loopback TCP clients (127.0.0.1 / ::1).
 
   skills print
       Print the bundled SKILL.md agent guide.
@@ -460,7 +475,10 @@ Environment:
   ANY_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser   (default: chrome-devtools-mcp hot channel; agent-browser fallback)
   ANY_USE_CDP_URL=http://127.0.0.1:9222
   ANY_USE_ALLOW_EVAL=1                  Allow eval on relay/mcp (denied by default)
+  ANY_USE_EVAL_TOKEN=<secret>           Loopback-only bearer token allowing eval on relay serve
   ANY_USE_UPLOAD_DIRS=/a:/b             Allowed upload dirs on relay/mcp (empty = denied)
+  ANY_USE_CALLER=<label>                Caller label sent in X-Any-Use-Caller and audit logs
+  ANY_USE_AUDIT_LOG=<path|off>          JSONL audit log for browser requests & MCP spawns (default: <tmpdir>/any-use-browser-connect.jsonl)
   ANY_USE_CHALLENGE_WEBHOOK=https://... Optional HTTP(S) webhook notified when challenge_detected triggers
   ANY_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
   (~/.config/any-use/relays.json is auto-loaded when ANY_USE_RELAYS is unset; falls back to ~/.config/omni-use/relays.json; legacy OMNI_USE_* env vars remain supported)
@@ -1161,6 +1179,7 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     { name: "port", type: "string" },
     { name: "allow-eval", type: "boolean" },
     { name: "upload-dir", type: "string" },
+    { name: "audit-log", type: "string" },
     { name: "mock", type: "boolean" },
     { name: "cdp-url", type: "string" },
     { name: "relay", type: "string" },
@@ -1190,13 +1209,18 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     { allowEval: getBool(parsed, "allow-eval"), uploadDirs: getStrings(parsed, "upload-dir") },
     true
   ) as ActSecurityPolicy;
-  const router = routerFromParsed(io, parsed, false, undefined, security);
+  const auditLog = getString(parsed, "audit-log");
+  const mcpCaller = resolveCallerIdentity({ role: "mcp", env: io.env });
+  const router = routerFromParsed(io, parsed, false, undefined, security, {
+    caller: mcpCaller,
+    ...(auditLog !== undefined ? { auditLogPath: auditLog } : {})
+  });
   if (typeof router === "number") return router;
   if (transport === "http") {
     const running = await startHttpServer(router, { host, port, security });
     io.stderr(`any-use MCP Streamable HTTP server listening on ${running.url}\n`);
     const shutdown = (): void => {
-      void running.close().finally(() => {
+      void Promise.allSettled([running.close(), router.close()]).finally(() => {
         process.exit(0);
       });
     };
@@ -1300,9 +1324,11 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
     { name: "host", type: "string" },
     { name: "port", type: "string" },
     { name: "token", type: "string" },
+    { name: "eval-token", type: "string" },
     { name: "allow-insecure-localhost", type: "boolean" },
     { name: "allow-eval", type: "boolean" },
     { name: "upload-dir", type: "string" },
+    { name: "audit-log", type: "string" },
     { name: "mock", type: "boolean" },
     { name: "cdp-url", type: "string" },
     { name: "relay", type: "string" },
@@ -1324,13 +1350,35 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   }
   const host = getString(parsed, "host") ?? RELAY_DEFAULT_HOST;
   const token = getString(parsed, "token");
+  const evalTokenFlag = getString(parsed, "eval-token");
+  const envEvalToken = readEnvWithFallback(RELAY_EVAL_TOKEN_ENV, LEGACY_RELAY_EVAL_TOKEN_ENV, io.env, false);
+  const evalToken =
+    evalTokenFlag !== undefined && evalTokenFlag.trim() !== ""
+      ? evalTokenFlag
+      : envEvalToken !== undefined && envEvalToken.trim() !== ""
+        ? envEvalToken
+        : undefined;
   const allowInsecureLocalhost = getBool(parsed, "allow-insecure-localhost");
   const security = resolveCliActSecurity(
     io,
     { allowEval: getBool(parsed, "allow-eval"), uploadDirs: getStrings(parsed, "upload-dir") },
     true
   ) as ActSecurityPolicy;
-  const router = routerFromParsed(io, parsed, false, undefined, security);
+  // When --eval-token is configured, RelayServer enforces per-request allowEval
+  // (true ONLY for strict loopback + timing-safe evalToken match; false for all
+  // other requests). The private router keeps uploadDirs enforcement while
+  // delegating the per-request allowEval gate to RelayServer.
+  const routerSecurity: ActSecurityPolicy =
+    evalToken !== undefined ? { ...security, allowEval: true } : security;
+  const auditLog = getString(parsed, "audit-log");
+  const auditStderr = (line: string): void => {
+    io.stderr(line);
+  };
+  const router = routerFromParsed(io, parsed, false, undefined, routerSecurity, {
+    caller: resolveCallerIdentity({ role: "relay", env: io.env }),
+    ...(auditLog !== undefined ? { auditLogPath: auditLog } : {}),
+    auditStderr
+  });
   if (typeof router === "number") return router;
   let running: RunningRelayServer;
   try {
@@ -1341,10 +1389,14 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
       allowInsecureLocalhost,
       env: io.env,
       security,
+      auditStderr,
+      ...(auditLog !== undefined ? { auditLogPath: auditLog } : {}),
       ...(challengeWebhookUrl !== undefined ? { challengeWebhookUrl } : {}),
-      ...(token !== undefined && token !== "" ? { token } : {})
+      ...(token !== undefined && token !== "" ? { token } : {}),
+      ...(evalToken !== undefined ? { evalToken } : {})
     });
   } catch (error) {
+    await router.close();
     return finishFailure(io, toErrorEnvelope(error), false);
   }
   emit(io, `any-use relay server listening on ${running.url}`);
@@ -1357,7 +1409,7 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   const shutdown = (): void => {
     if (closing) return;
     closing = true;
-    void running.close().then(
+    void Promise.allSettled([running.close(), router.close()]).then(
       () => process.exit(0),
       () => process.exit(0)
     );
@@ -1388,19 +1440,22 @@ export async function runCli(argv: string[], ioInput: IOInput = {}): Promise<num
     return 0;
   }
   const rest = argv.slice(1);
+  const cliCaller = resolveCallerIdentity({ role: "cli", env: io.env });
+  const runWithCliCaller = <T>(fn: () => Promise<T>): Promise<T> =>
+    runWithBrowserAuditContext({ caller: cliCaller }, fn);
   switch (first) {
     case "targets":
-      return handleTargets(io, rest);
+      return runWithCliCaller(() => handleTargets(io, rest));
     case "snapshot":
-      return handleSnapshot(io, rest);
+      return runWithCliCaller(() => handleSnapshot(io, rest));
     case "act":
-      return handleAct(io, rest);
+      return runWithCliCaller(() => handleAct(io, rest));
     case "batch":
-      return handleBatch(io, rest);
+      return runWithCliCaller(() => handleBatch(io, rest));
     case "wait":
-      return handleWait(io, rest);
+      return runWithCliCaller(() => handleWait(io, rest));
     case "screenshot":
-      return handleScreenshot(io, rest);
+      return runWithCliCaller(() => handleScreenshot(io, rest));
     case "session":
       return handleSession(io, rest);
     case "skills":

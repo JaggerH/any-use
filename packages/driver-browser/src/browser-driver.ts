@@ -8,6 +8,7 @@ import {
   type A11yNode,
   type ActRequest,
   type ActResult,
+  type BrowserMcpProcessAuditEvent,
   type BrowserTarget,
   type DriverCapabilities,
   type DriverTargetInfo,
@@ -26,7 +27,11 @@ import {
 } from "@any-use/core";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { AgentBrowserUpstream } from "./agent-browser.js";
-import { ChromeDevtoolsMcpUpstream, normalizeUploadDirs } from "./chrome-devtools-mcp.js";
+import {
+  ChromeDevtoolsMcpUpstream,
+  normalizeUploadDirs,
+  type OwnedChromeDevtoolsMcpCaller
+} from "./chrome-devtools-mcp.js";
 import {
   defaultExecCommand,
   defaultSleep,
@@ -59,12 +64,22 @@ export interface BrowserDriverOptions {
   exec?: ExecCommandFn;
   mcpToolCaller?: McpToolCaller;
   /** Injectable factory for the owned chrome-devtools-mcp stdio client (rebuild-after-crash tests). */
-  mcpCallerFactory?: () => Promise<McpToolCaller & { close(): Promise<void> }>;
+  mcpCallerFactory?: () => Promise<OwnedChromeDevtoolsMcpCaller>;
   mcpCommand?: string;
   mcpArgs?: string[];
   mcpPrefixArgs?: string[];
   /** Explicitly allowed upload directories forwarded to chrome-devtools-mcp (`--filesystem-root` + MCP `roots/list`). */
   uploadDirs?: readonly string[];
+  /** Optional JSONL audit log path for chrome-devtools-mcp spawn/exit events (false disables). */
+  auditLogPath?: string | false;
+  /** Max audit log file size in bytes before simple `.1` rotation (default 5 MiB). */
+  auditMaxBytes?: number;
+  /** Optional stderr sink for concise single-line process audit logs. */
+  auditStderr?: ((line: string) => void) | false;
+  /** Optional observer for structured browser_mcp_spawn / browser_mcp_exit events. */
+  onAuditEvent?: (event: BrowserMcpProcessAuditEvent) => void;
+  /** Optional fallback caller label when no async audit context is active. */
+  callerIdentity?: string;
   env?: NodeJS.ProcessEnv;
   detect?: () => BrowserUpstreamDetection | Promise<BrowserUpstreamDetection>;
   timeoutMs?: number;
@@ -321,6 +336,12 @@ export class BrowserDriver implements AnyDriver {
       args: mcpBin.args,
       prefixArgs: mcpBin.prefixArgs,
       ...(uploadDirs.length > 0 ? { uploadDirs } : {}),
+      ...(options.auditLogPath !== undefined ? { auditLogPath: options.auditLogPath } : {}),
+      ...(options.auditMaxBytes !== undefined ? { auditMaxBytes: options.auditMaxBytes } : {}),
+      ...(options.auditStderr !== undefined ? { auditStderr: options.auditStderr } : {}),
+      ...(options.onAuditEvent !== undefined ? { onAuditEvent: options.onAuditEvent } : {}),
+      ...(options.callerIdentity !== undefined ? { callerIdentity: options.callerIdentity } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
       exec,
       timeoutMs,
       onTargetChange: (target) => this.emitTargetChange(target)

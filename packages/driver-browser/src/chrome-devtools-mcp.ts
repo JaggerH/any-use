@@ -6,16 +6,23 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ListRootsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
+  BrowserAuditWriter,
   closeStdioClient,
   buildSnapshot,
   deriveNodeDisplayName,
+  getBrowserAuditContext,
   GRID_CONTAINER_ROLES,
   isInteractiveNode,
   AnyError,
+  redactAuditArgs,
+  resolveAuditLogPath,
+  resolveCallerIdentity,
+  runWithBrowserAuditContext,
   type A11yNode,
   type A11yRect,
   type ActRequest,
   type ActResult,
+  type BrowserMcpProcessAuditEvent,
   type BrowserTarget,
   type DriverTargetInfo,
   type ScreenshotRequest,
@@ -80,7 +87,15 @@ export interface ChromeDevtoolsMcpCallerOptions {
   timeoutMs?: number;
   /** Optional upstream notification sink (e.g. MCP notifications/resources/updated). */
   onNotification?: (method: string, params?: unknown) => void;
+  /** Optional lifecycle hook fired at most once when the child stdio transport closes/exits. */
+  onExit?: (info: { pid: number | null; reason: string }) => void;
 }
+
+export type OwnedChromeDevtoolsMcpCaller = McpToolCaller & {
+  close(): Promise<void>;
+  readonly pid?: number | null;
+  isClosed?: () => boolean;
+};
 
 export interface McpFilesystemRoot {
   uri: string;
@@ -320,21 +335,42 @@ function isTimeoutFailure(error: unknown): boolean {
   return false;
 }
 
-function isTransportDeathError(error: unknown): boolean {
+const TRANSPORT_DEATH_MESSAGE_RE =
+  /\b(?:connection closed|not connected|transport(?: is)? closed|closed(?: mcp)? transport|broken pipe|epipe|stream (?:was )?destroyed|write after end|child(?: process)? exited|process exited|stdio.*closed)\b/i;
+
+const REQUEST_CANCELLED_MESSAGE_RE = /\brequest(?:\s+was)?\s+cancel(?:led|ed)\b/i;
+
+function isTransportDeathError(
+  error: unknown,
+  options?: { transportClosed?: boolean }
+): boolean {
   if (error instanceof AnyError || isTimeoutFailure(error)) return false;
-  if (isRecord(error)) {
-    if (error.code === -32000) return true;
-    if (typeof error.code === "string" && TRANSPORT_DEATH_CODES.has(error.code)) return true;
+  const message =
+    error instanceof Error
+      ? error.message
+      : isRecord(error) && typeof error.message === "string"
+        ? error.message
+        : "";
+  // @modelcontextprotocol/sdk reuses ErrorCode.ConnectionClosed (-32000) for
+  // "Request was cancelled" even when the stdio child is completely alive.
+  // Never kill or respawn --autoConnect on a cancelled request.
+  if (REQUEST_CANCELLED_MESSAGE_RE.test(message)) return false;
+  const code =
+    error instanceof Error
+      ? (error as { code?: unknown }).code
+      : isRecord(error)
+        ? error.code
+        : undefined;
+  if (typeof code === "string" && TRANSPORT_DEATH_CODES.has(code)) return true;
+  if (code === -32000) {
+    // When we know the stdio transport is still open, only treat -32000 as
+    // transport death if the message explicitly reports a closed/broken transport.
+    if (options?.transportClosed === false && !TRANSPORT_DEATH_MESSAGE_RE.test(message)) {
+      return false;
+    }
+    return true;
   }
-  if (error instanceof Error) {
-    const code = (error as { code?: unknown }).code;
-    if (code === -32000) return true;
-    if (typeof code === "string" && TRANSPORT_DEATH_CODES.has(code)) return true;
-    return /\b(?:connection closed|not connected|transport(?: is)? closed|closed(?: mcp)? transport|broken pipe|epipe|stream (?:was )?destroyed|write after end|child(?: process)? exited|process exited|stdio.*closed)\b/i.test(
-      error.message
-    );
-  }
-  return false;
+  return message !== "" && TRANSPORT_DEATH_MESSAGE_RE.test(message);
 }
 
 function normalizeUrlPath(pathname: string): string {
@@ -374,7 +410,7 @@ function matchesOpenedUrl(
 /** Default stdio MCP client for official Google `chrome-devtools-mcp`. */
 export async function createChromeDevtoolsMcpCaller(
   options: ChromeDevtoolsMcpCallerOptions = {}
-): Promise<McpToolCaller & { close(): Promise<void> }> {
+): Promise<OwnedChromeDevtoolsMcpCaller> {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_MCP_TOOL_TIMEOUT_MS;
   const uploadDirs = normalizeUploadDirs(options.uploadDirs);
   const baseArgs = options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"];
@@ -415,6 +451,37 @@ export async function createChromeDevtoolsMcpCaller(
     const message = error instanceof Error ? error.message : String(error);
     throw detail !== "" ? new Error(`${message} (stderr: ${detail})`, { cause: error }) : error;
   }
+  let capturedPid: number | null =
+    typeof transport.pid === "number" && Number.isInteger(transport.pid) && transport.pid > 0
+      ? transport.pid
+      : null;
+  const currentPid = (): number | null => {
+    if (typeof transport.pid === "number" && Number.isInteger(transport.pid) && transport.pid > 0) {
+      capturedPid = transport.pid;
+    }
+    return capturedPid;
+  };
+  let transportClosed = false;
+  let closingExplicitly = false;
+  let exitNotified = false;
+  const notifyExit = (reason: string): void => {
+    if (exitNotified) return;
+    exitNotified = true;
+    try {
+      options.onExit?.({ pid: currentPid(), reason });
+    } catch {
+      /* exit hooks must never throw */
+    }
+  };
+  const sdkOnClose = transport.onclose;
+  transport.onclose = () => {
+    transportClosed = true;
+    try {
+      sdkOnClose?.();
+    } finally {
+      notifyExit(closingExplicitly ? "explicit_close" : "transport_closed");
+    }
+  };
   const caller = (async (
     name: string,
     args?: Record<string, unknown>,
@@ -426,11 +493,20 @@ export async function createChromeDevtoolsMcpCaller(
       undefined,
       timeout > 0 ? { timeout } : undefined
     )) as unknown as McpToolResult;
-  }) as McpToolCaller & {
-    close(): Promise<void>;
-  };
+  }) as OwnedChromeDevtoolsMcpCaller;
+  Object.defineProperty(caller, "pid", {
+    get: () => currentPid(),
+    enumerable: true
+  });
+  caller.isClosed = (): boolean => transportClosed;
   caller.close = async (): Promise<void> => {
-    await closeStdioClient(client, transport);
+    closingExplicitly = true;
+    transportClosed = true;
+    try {
+      await closeStdioClient(client, transport);
+    } finally {
+      notifyExit("explicit_close");
+    }
   };
   return caller;
 }
@@ -439,7 +515,7 @@ export interface ChromeDevtoolsMcpOptions {
   browser: "chrome" | "edge";
   caller?: McpToolCaller;
   /** Injectable factory for the owned stdio client (used to rebuild after an abnormal exit). */
-  callerFactory?: () => Promise<McpToolCaller & { close(): Promise<void> }>;
+  callerFactory?: () => Promise<OwnedChromeDevtoolsMcpCaller>;
   command: string;
   args: string[];
   prefixArgs?: string[];
@@ -449,6 +525,18 @@ export interface ChromeDevtoolsMcpOptions {
   timeoutMs: number;
   /** Receives invalidation hints when upstream pushes resource updates or URL/title changes. */
   onTargetChange?: (target?: string) => void;
+  /** Optional JSONL audit log path (defaults to ANY_USE_AUDIT_LOG or <tmpdir>/any-use-browser-connect.jsonl; false disables). */
+  auditLogPath?: string | false;
+  /** Max audit log file size in bytes before simple `.1` rotation (default 5 MiB). */
+  auditMaxBytes?: number;
+  /** Optional stderr line sink for concise audit logging. */
+  auditStderr?: ((line: string) => void) | false;
+  /** Optional structured audit event observer (browser_mcp_spawn / browser_mcp_exit). */
+  onAuditEvent?: (event: BrowserMcpProcessAuditEvent) => void;
+  /** Optional fallback caller label when no async audit context is active. */
+  callerIdentity?: string;
+  /** Optional environment map for resolving audit log path and caller identity. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface ChromeDevtoolsActResult extends ActResult {
@@ -860,10 +948,17 @@ export function mergeDomInteractiveNodes(
 
 export class ChromeDevtoolsMcpUpstream {
   private caller: McpToolCaller | undefined;
-  private ownedCaller: (McpToolCaller & { close(): Promise<void> }) | undefined;
+  private ownedCaller: OwnedChromeDevtoolsMcpCaller | undefined;
   private connectingPromise: Promise<McpToolCaller> | undefined;
+  private closingPromise: Promise<void> | undefined;
   private readonly pageIdByTab = new Map<string, number>();
   private readonly uploadDirs: readonly string[];
+  private readonly auditWriter: BrowserAuditWriter;
+  private spawnCount = 0;
+  private activeSpawnCount = 0;
+  private activePid: number | null = null;
+  private activeExitLogged = false;
+  private nextSpawnReason = "initial";
   private lastSelectedPageId?: number;
   private pageMeta = new Map<string, string>();
   private pageInfoById = new Map<number, { title?: string; url?: string }>();
@@ -873,6 +968,78 @@ export class ChromeDevtoolsMcpUpstream {
   constructor(private readonly opts: ChromeDevtoolsMcpOptions) {
     this.caller = opts.caller;
     this.uploadDirs = normalizeUploadDirs(opts.uploadDirs);
+    const auditFilePath = resolveAuditLogPath({
+      ...(opts.auditLogPath !== undefined ? { auditLogPath: opts.auditLogPath } : {}),
+      ...(opts.env !== undefined ? { env: opts.env } : {})
+    });
+    this.auditWriter = new BrowserAuditWriter({
+      filePath: auditFilePath,
+      ...(opts.auditMaxBytes !== undefined ? { maxBytes: opts.auditMaxBytes } : {}),
+      ...(typeof opts.auditStderr === "function" ? { stderr: opts.auditStderr } : {}),
+      ...(opts.onAuditEvent !== undefined
+        ? {
+            onEvent: (event) => {
+              if (event.event === "browser_mcp_spawn" || event.event === "browser_mcp_exit") {
+                opts.onAuditEvent?.(event);
+              }
+            }
+          }
+        : {})
+    });
+  }
+
+  private auditContextSnapshot(): {
+    triggerOp: string | null;
+    triggerTarget: string | null;
+    caller: string | null;
+  } {
+    const ctx = getBrowserAuditContext();
+    const caller =
+      ctx?.caller ??
+      this.opts.callerIdentity ??
+      resolveCallerIdentity({ role: "local", env: this.opts.env });
+    return {
+      triggerOp: ctx?.triggerOp ?? null,
+      triggerTarget: ctx?.triggerTarget ?? null,
+      caller
+    };
+  }
+
+  private withDriverAuditContext<T>(op: string, target: string, fn: () => T): T {
+    const outer = getBrowserAuditContext();
+    const triggerOp = outer?.triggerOp ?? op;
+    const triggerTarget = outer?.triggerTarget ?? target;
+    const caller =
+      outer?.caller ??
+      this.opts.callerIdentity ??
+      resolveCallerIdentity({ role: "local", env: this.opts.env });
+    return runWithBrowserAuditContext({ caller, triggerOp, triggerTarget }, fn);
+  }
+
+  private emitProcessAudit(
+    event: "browser_mcp_spawn" | "browser_mcp_exit",
+    info: {
+      pid: number | null;
+      spawnCount: number;
+      reason: string;
+      triggerOp?: string | null;
+      triggerTarget?: string | null;
+      caller?: string | null;
+    }
+  ): void {
+    const fallback = this.auditContextSnapshot();
+    const payload: BrowserMcpProcessAuditEvent = {
+      ts: new Date().toISOString(),
+      event,
+      pid: info.pid,
+      spawnCount: info.spawnCount,
+      reason: info.reason,
+      args: redactAuditArgs(this.resolvedSpawnArgs()),
+      triggerOp: info.triggerOp !== undefined ? info.triggerOp : fallback.triggerOp,
+      triggerTarget: info.triggerTarget !== undefined ? info.triggerTarget : fallback.triggerTarget,
+      caller: info.caller !== undefined ? info.caller : fallback.caller
+    };
+    this.auditWriter.write(payload);
   }
 
   /** Normalized upload directories forwarded to chrome-devtools-mcp. */
@@ -905,25 +1072,102 @@ export class ChromeDevtoolsMcpUpstream {
   }
 
   async close(): Promise<void> {
-    await this.dropOwnedCaller();
+    await this.dropOwnedCaller(undefined, "explicit_close");
   }
 
   private async ensureCaller(): Promise<McpToolCaller> {
+    if (this.closingPromise !== undefined) {
+      await this.closingPromise;
+    }
+    if (this.ownedCaller !== undefined && this.ownedCaller.isClosed?.() === true) {
+      const dead = this.ownedCaller;
+      this.ownedCaller = undefined;
+      if (this.caller === dead) this.caller = undefined;
+      this.lastSelectedPageId = undefined;
+      this.clickAtAvailable = undefined;
+      this.pageMeta.clear();
+      this.pageInfoById.clear();
+      if (!this.activeExitLogged && this.activeSpawnCount > 0) {
+        this.activeExitLogged = true;
+        this.nextSpawnReason = "respawn_after_exit";
+        this.emitProcessAudit("browser_mcp_exit", {
+          pid: this.activePid,
+          spawnCount: this.activeSpawnCount,
+          reason: "transport_closed"
+        });
+      }
+    }
     if (this.caller !== undefined) return this.caller;
     if (this.connectingPromise !== undefined) return this.connectingPromise;
+    const spawnCount = ++this.spawnCount;
+    const reason = this.nextSpawnReason;
+    const triggerCtx = this.auditContextSnapshot();
+    let createdRef: OwnedChromeDevtoolsMcpCaller | undefined;
     const factory = this.opts.callerFactory ?? (() => createChromeDevtoolsMcpCaller({
       command: this.opts.command,
       args: this.opts.args,
       ...(this.opts.prefixArgs !== undefined ? { prefixArgs: this.opts.prefixArgs } : {}),
       ...(this.uploadDirs.length > 0 ? { uploadDirs: this.uploadDirs } : {}),
       timeoutMs: this.callTimeoutFor("take_snapshot"),
-      onNotification: (method, params) => this.handleNotification(method, params)
+      onNotification: (method, params) => this.handleNotification(method, params),
+      onExit: (exitInfo) => {
+        if (createdRef !== undefined && this.ownedCaller === createdRef) {
+          this.ownedCaller = undefined;
+          if (this.caller === createdRef) this.caller = undefined;
+          this.lastSelectedPageId = undefined;
+          this.clickAtAvailable = undefined;
+          this.pageMeta.clear();
+          this.pageInfoById.clear();
+        }
+        if (this.activeSpawnCount === spawnCount && !this.activeExitLogged) {
+          this.activeExitLogged = true;
+          this.nextSpawnReason =
+            exitInfo.reason === "explicit_close" ? "respawn_after_close" : "respawn_after_exit";
+          this.emitProcessAudit("browser_mcp_exit", {
+            pid: exitInfo.pid,
+            spawnCount,
+            reason: exitInfo.reason
+          });
+        }
+      }
     }));
-    const pending = factory().then((created) => {
-      this.ownedCaller = created;
-      this.caller = created;
-      return created;
-    });
+    const pending = factory().then(
+      (created) => {
+        createdRef = created;
+        const pid =
+          typeof created.pid === "number" && Number.isInteger(created.pid) && created.pid > 0
+            ? created.pid
+            : null;
+        this.ownedCaller = created;
+        this.caller = created;
+        this.activeSpawnCount = spawnCount;
+        this.activePid = pid;
+        this.activeExitLogged = false;
+        this.emitProcessAudit("browser_mcp_spawn", {
+          pid,
+          spawnCount,
+          reason,
+          ...triggerCtx
+        });
+        return created;
+      },
+      (error) => {
+        this.nextSpawnReason = "respawn_after_connect_error";
+        this.emitProcessAudit("browser_mcp_spawn", {
+          pid: null,
+          spawnCount,
+          reason,
+          ...triggerCtx
+        });
+        this.emitProcessAudit("browser_mcp_exit", {
+          pid: null,
+          spawnCount,
+          reason: "connect_failed",
+          ...triggerCtx
+        });
+        throw error;
+      }
+    );
     this.connectingPromise = pending;
     try {
       return await pending;
@@ -932,17 +1176,49 @@ export class ChromeDevtoolsMcpUpstream {
     }
   }
 
-  private async dropOwnedCaller(expectedCaller?: McpToolCaller): Promise<void> {
+  private async dropOwnedCaller(
+    expectedCaller?: McpToolCaller,
+    reason = "explicit_close"
+  ): Promise<void> {
     const owned = this.ownedCaller;
     if (expectedCaller !== undefined && owned !== expectedCaller) return;
+    const spawnCount = this.activeSpawnCount;
+    const pid =
+      owned !== undefined && typeof owned.pid === "number" && owned.pid > 0
+        ? owned.pid
+        : this.activePid;
+    const shouldLogExit = owned !== undefined && !this.activeExitLogged && spawnCount > 0;
     this.ownedCaller = undefined;
     if (this.caller === owned) this.caller = undefined;
+    if (shouldLogExit) this.activeExitLogged = true;
+    this.nextSpawnReason =
+      reason === "transport_death_rebuild" ? "respawn_after_transport_death" : "respawn_after_close";
     this.lastSelectedPageId = undefined;
     this.clickAtAvailable = undefined;
     this.pageMeta.clear();
     this.pageInfoById.clear();
     if (owned !== undefined) {
-      try { await owned.close(); } catch { /* already gone */ }
+      const closing = (async (): Promise<void> => {
+        try {
+          await owned.close();
+        } catch {
+          /* already gone */
+        } finally {
+          if (shouldLogExit) {
+            this.emitProcessAudit("browser_mcp_exit", {
+              pid,
+              spawnCount,
+              reason
+            });
+          }
+        }
+      })();
+      this.closingPromise = closing;
+      try {
+        await closing;
+      } finally {
+        if (this.closingPromise === closing) this.closingPromise = undefined;
+      }
     }
   }
 
@@ -1165,6 +1441,10 @@ export class ChromeDevtoolsMcpUpstream {
       return await this.invokeTool(caller, name, args, timeoutMs);
     } catch (error) {
       const owned = this.ownedCaller !== undefined && caller === this.ownedCaller;
+      const transportClosed =
+        owned && typeof this.ownedCaller?.isClosed === "function"
+          ? this.ownedCaller.isClosed()
+          : undefined;
       if (isTimeoutFailure(error)) {
         // NEVER kill or reset the owned --autoConnect child process on a
         // per-tool timeout: spawning a new --autoConnect process re-triggers
@@ -1173,19 +1453,24 @@ export class ChromeDevtoolsMcpUpstream {
         throw this.timeoutError(name, timeoutMs, error);
       }
       // Only reset/rebuild on an actual transport/process death (child exited,
-      // EPIPE/broken stdio pipe, closed MCP transport). Semantic errors are final.
-      if (!owned || !isTransportDeathError(error)) throw mapUpstreamError(error);
-      await this.dropOwnedCaller(caller);
+      // EPIPE/broken stdio pipe, closed MCP transport). Semantic errors and
+      // cancelled requests are final and never respawn --autoConnect.
+      if (!owned || !isTransportDeathError(error, { transportClosed })) throw mapUpstreamError(error);
+      await this.dropOwnedCaller(caller, "transport_death_rebuild");
       const rebuilt = await this.ensureCaller();
       try {
         return await this.invokeTool(rebuilt, name, args, timeoutMs);
       } catch (retryError) {
+        const retryTransportClosed =
+          this.ownedCaller === rebuilt && typeof this.ownedCaller?.isClosed === "function"
+            ? this.ownedCaller.isClosed()
+            : undefined;
         if (isTimeoutFailure(retryError)) {
           this.lastSelectedPageId = undefined;
           throw this.timeoutError(name, timeoutMs, retryError);
         }
-        if (isTransportDeathError(retryError)) {
-          await this.dropOwnedCaller(rebuilt);
+        if (isTransportDeathError(retryError, { transportClosed: retryTransportClosed })) {
+          await this.dropOwnedCaller(rebuilt, "transport_death_rebuild");
         }
         throw mapUpstreamError(retryError);
       }
@@ -1326,17 +1611,19 @@ export class ChromeDevtoolsMcpUpstream {
   }
 
   async targets(): Promise<DriverTargetInfo[]> {
-    const pages = await this.listPages();
-    return pages.map((page) => {
-      const info: DriverTargetInfo = {
-        target: `browser:${this.opts.browser}:${page.id}`,
-        surface: "browser",
-        active: page.selected,
-        meta: { pageId: page.pageId, upstream: "chrome-devtools-mcp" }
-      };
-      if (page.title !== undefined) info.title = page.title;
-      if (page.url !== undefined) info.url = page.url;
-      return info;
+    return this.withDriverAuditContext("targets", `browser:${this.opts.browser}`, async () => {
+      const pages = await this.listPages();
+      return pages.map((page) => {
+        const info: DriverTargetInfo = {
+          target: `browser:${this.opts.browser}:${page.id}`,
+          surface: "browser",
+          active: page.selected,
+          meta: { pageId: page.pageId, upstream: "chrome-devtools-mcp" }
+        };
+        if (page.title !== undefined) info.title = page.title;
+        if (page.url !== undefined) info.url = page.url;
+        return info;
+      });
     });
   }
 
@@ -1400,34 +1687,42 @@ export class ChromeDevtoolsMcpUpstream {
     }
   }
 
+  private targetLabel(target: BrowserTarget): string {
+    return target.tabId !== undefined
+      ? `browser:${target.browser}:${target.tabId}`
+      : `browser:${target.browser}`;
+  }
+
   async snapshot(
     target: BrowserTarget,
     opts: SnapshotRequestOptions
   ): Promise<{ result: SnapshotBuildResult; nodes: A11yNode[]; rawText?: string }> {
-    const pageId = await this.pageIdFor(target);
-    await this.selectPage(target, pageId);
-    // Keep interactive (-i) snapshots compact and fast, while default snapshots
-    // and --full-tree request verbose: true so full AX nodes (paragraphs, body
-    // StaticText, ARIA grid rows/cells) are faithfully included without eval.
-    const verbose = opts.fullTree === true || opts.interactive !== true;
-    const result = await this.tool("take_snapshot", {
-      pageId,
-      ...(verbose ? { verbose: true } : {})
+    return this.withDriverAuditContext("snapshot", this.targetLabel(target), async () => {
+      const pageId = await this.pageIdFor(target);
+      await this.selectPage(target, pageId);
+      // Keep interactive (-i) snapshots compact and fast, while default snapshots
+      // and --full-tree request verbose: true so full AX nodes (paragraphs, body
+      // StaticText, ARIA grid rows/cells) are faithfully included without eval.
+      const verbose = opts.fullTree === true || opts.interactive !== true;
+      const result = await this.tool("take_snapshot", {
+        pageId,
+        ...(verbose ? { verbose: true } : {})
+      });
+      const data = mcpData(result);
+      const text = mcpText(result);
+      this.assertNoToolChallenge(pageId, result, typeof data === "string" ? [data] : undefined);
+      const source =
+        data !== undefined && typeof data !== "string"
+          ? data
+          : extractSnapshotSection(typeof data === "string" ? data : text);
+      const axNodes = nodesFromAny(source);
+      const domScan = await this.scanDomInteractiveNodes(pageId);
+      if (domScan.challenge !== null) {
+        this.throwDomChallenge(pageId, domScan.challenge);
+      }
+      const nodes = mergeDomInteractiveNodes(axNodes, domScan.items);
+      return { result: buildSnapshot(nodes, opts), nodes };
     });
-    const data = mcpData(result);
-    const text = mcpText(result);
-    this.assertNoToolChallenge(pageId, result, typeof data === "string" ? [data] : undefined);
-    const source =
-      data !== undefined && typeof data !== "string"
-        ? data
-        : extractSnapshotSection(typeof data === "string" ? data : text);
-    const axNodes = nodesFromAny(source);
-    const domScan = await this.scanDomInteractiveNodes(pageId);
-    if (domScan.challenge !== null) {
-      this.throwDomChallenge(pageId, domScan.challenge);
-    }
-    const nodes = mergeDomInteractiveNodes(axNodes, domScan.items);
-    return { result: buildSnapshot(nodes, opts), nodes };
   }
 
   private findRecoveredTab(
@@ -2018,6 +2313,22 @@ export class ChromeDevtoolsMcpUpstream {
       targetNodeRole?: string;
     }
   ): Promise<ChromeDevtoolsActResult> {
+    return this.withDriverAuditContext(`act:${req.kind}`, this.targetLabel(target), () =>
+      this.actInternal(target, req, upstreamRef, state)
+    );
+  }
+
+  private async actInternal(
+    target: BrowserTarget,
+    req: ActRequest,
+    upstreamRef: string | undefined,
+    state?: {
+      previousText?: string;
+      previousNodes?: A11yNode[];
+      targetNodeEditable?: boolean;
+      targetNodeRole?: string;
+    }
+  ): Promise<ChromeDevtoolsActResult> {
     if (req.kind === "tab-open") return this.openTab(req);
     if (req.kind === "tab-close") return this.closeTab(target, req);
     if (req.kind === "open" && target.tabId === undefined) {
@@ -2358,6 +2669,12 @@ export class ChromeDevtoolsMcpUpstream {
   }
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
+    return this.withDriverAuditContext("wait", this.targetLabel(target), () =>
+      this.waitInternal(target, req, clock)
+    );
+  }
+
+  private async waitInternal(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
     const conditions = waitConditions(req);
     if (conditions.length === 0) {
       throw new AnyError("invalid_argument", "wait requires at least one of: text, gone, enabled, selector, delayMs");
@@ -2504,6 +2821,16 @@ export class ChromeDevtoolsMcpUpstream {
   }
 
   async screenshot(
+    target: BrowserTarget,
+    req: ScreenshotRequest,
+    annotateRefs?: readonly SomAnnotateRef[]
+  ): Promise<ScreenshotResult> {
+    return this.withDriverAuditContext("screenshot", this.targetLabel(target), () =>
+      this.screenshotInternal(target, req, annotateRefs)
+    );
+  }
+
+  private async screenshotInternal(
     target: BrowserTarget,
     req: ScreenshotRequest,
     annotateRefs?: readonly SomAnnotateRef[]

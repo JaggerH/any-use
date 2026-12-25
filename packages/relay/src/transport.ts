@@ -382,7 +382,7 @@ export class RelayWebSocketChannel {
   async request(
     path: string,
     body: Record<string, unknown> = {},
-    options: { timeoutMs?: number; signal?: AbortSignal } = {}
+    options: { timeoutMs?: number; signal?: AbortSignal; caller?: string } = {}
   ): Promise<RelayChannelResponse> {
     try {
       await this.connect();
@@ -464,7 +464,14 @@ export class RelayWebSocketChannel {
       }
       this.pending.set(id, pending);
       try {
-        ws.send(JSON.stringify({ id, path, body }));
+        ws.send(
+          JSON.stringify({
+            id,
+            path,
+            body,
+            ...(options.caller !== undefined ? { caller: options.caller } : {})
+          })
+        );
       } catch (error) {
         this.pending.delete(id);
         settleReject(
