@@ -77,7 +77,6 @@ export const BROWSER_INSTALL_HINT =
   "Enable remote debugging in Chrome/Edge at chrome://inspect/#remote-debugging (or pass cdpUrl / --cdp <url>). " +
   "Optional PATH overrides/fallbacks: install `npm i -g agent-browser` or run `npx -y chrome-devtools-mcp@latest --autoConnect`.";
 
-const DEFAULT_MCP_ARGS = ["-y", "chrome-devtools-mcp@latest", "--autoConnect"];
 const AGENT_BROWSER_BIN_ENV = "ANY_USE_AGENT_BROWSER_BIN";
 const LEGACY_AGENT_BROWSER_BIN_ENV = "OMNI_USE_AGENT_BROWSER_BIN";
 const CHROME_DEVTOOLS_MCP_BIN_ENV = "ANY_USE_CHROME_DEVTOOLS_MCP_BIN";
@@ -153,20 +152,35 @@ export interface ResolvedChromeDevtoolsMcp {
   bundled: boolean;
 }
 
+export function buildChromeDevtoolsConnectionArgs(cdpUrl?: string): string[] {
+  const trimmed = cdpUrl?.trim();
+  if (trimmed === undefined || trimmed === "") {
+    return ["--autoConnect"];
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return ["--browserUrl", `http://127.0.0.1:${trimmed}`];
+  }
+  if (/^wss?:\/\//i.test(trimmed)) {
+    return ["--wsEndpoint", trimmed];
+  }
+  return ["--browserUrl", trimmed];
+}
+
 export function resolveChromeDevtoolsMcpBin(
-  options: Pick<BrowserDriverOptions, "mcpCommand" | "mcpArgs" | "mcpPrefixArgs" | "exec" | "env"> = {}
+  options: Pick<BrowserDriverOptions, "mcpCommand" | "mcpArgs" | "mcpPrefixArgs" | "cdpUrl" | "exec" | "env"> = {}
 ): ResolvedChromeDevtoolsMcp {
+  const connectionArgs = buildChromeDevtoolsConnectionArgs(options.cdpUrl);
   if (options.mcpCommand !== undefined || options.mcpArgs !== undefined) {
     return {
       command: options.mcpCommand ?? "npx",
-      args: options.mcpArgs ?? DEFAULT_MCP_ARGS,
+      args: options.mcpArgs ?? ["-y", "chrome-devtools-mcp@latest", ...connectionArgs],
       prefixArgs: options.mcpPrefixArgs ?? [],
       bundled: false
     };
   }
   const envBin = envOverride(options.env, CHROME_DEVTOOLS_MCP_BIN_ENV, LEGACY_CHROME_DEVTOOLS_MCP_BIN_ENV, true);
   if (envBin !== undefined) {
-    const spec = commandSpec(envBin, ["--autoConnect"]);
+    const spec = commandSpec(envBin, connectionArgs);
     return { command: spec.command, args: spec.args, prefixArgs: spec.prefixArgs, bundled: false };
   }
   if (options.exec === undefined) {
@@ -176,10 +190,10 @@ export function resolveChromeDevtoolsMcpBin(
       import.meta.url
     );
     if (bundled !== undefined) {
-      return { command: bundled.command, args: ["--autoConnect"], prefixArgs: bundled.prefixArgs, bundled: true };
+      return { command: bundled.command, args: connectionArgs, prefixArgs: bundled.prefixArgs, bundled: true };
     }
   }
-  return { command: "npx", args: DEFAULT_MCP_ARGS, prefixArgs: [], bundled: false };
+  return { command: "npx", args: ["-y", "chrome-devtools-mcp@latest", ...connectionArgs], prefixArgs: [], bundled: false };
 }
 
 interface StoredBrowserSnapshot {

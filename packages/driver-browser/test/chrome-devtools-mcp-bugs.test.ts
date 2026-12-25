@@ -59,20 +59,21 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
     await driver.snapshot(target, { interactive: true });
     expect(calls.filter((c) => c.name === "select_page").at(-1)?.args).toEqual({ pageId: 14 });
 
-    // Screenshot MUST still call select_page with bringToFront: true so headful
-    // Chrome activates the tab's compositor surface instead of hanging forever.
+    // Default background screenshot MUST NOT pass bringToFront: true; it uses a 4s probe budget.
     const shot1 = await driver.screenshot(target, {});
     expect(shot1).toMatchObject({ data: TINY_PNG_BASE64, format: "png", width: 1, height: 1 });
-    const selectBeforeShot = calls.filter((c) => c.name === "select_page").at(-1);
-    expect(selectBeforeShot?.args).toEqual({ pageId: 14, bringToFront: true });
-    expect(selectBeforeShot?.timeoutMs).toBe(5_000);
-    // Bounded strictly below the 40s screenshot HTTP relay timeout (5s select_page + 15s take_screenshot <= 20s).
-    const shotCall = calls.filter((c) => c.name === "take_screenshot")[0];
-    expect(shotCall?.timeoutMs).toBe(15_000);
+    expect(calls.filter((c) => c.name === "select_page").some((c) => c.args.bringToFront === true)).toBe(false);
+    const bgShotCall = calls.filter((c) => c.name === "take_screenshot")[0];
+    expect(bgShotCall?.timeoutMs).toBe(4_000);
 
-    // >= 2MB temp file response from chrome-devtools-mcp is read to base64 and cleaned up.
-    const shot2 = await driver.screenshot(target, {});
+    // Explicit foreground: true screenshot brings tab 14 to front with bounded 15s capture timeout.
+    const shot2 = await driver.screenshot(target, { foreground: true });
     expect(shot2).toMatchObject({ data: TINY_PNG_BASE64, format: "png", width: 1, height: 1 });
+    const selectBeforeFgShot = calls.filter((c) => c.name === "select_page").at(-1);
+    expect(selectBeforeFgShot?.args).toEqual({ pageId: 14, bringToFront: true });
+    expect(selectBeforeFgShot?.timeoutMs).toBe(5_000);
+    const fgShotCall = calls.filter((c) => c.name === "take_screenshot")[1];
+    expect(fgShotCall?.timeoutMs).toBe(15_000);
     expect(existsSync(tmpShot)).toBe(false);
     await driver.close();
   });
@@ -141,14 +142,21 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
 
     const target = { surface: "browser" as const, browser: "chrome" as const, tabId: "14" };
     await expect(upstream.screenshot(target, {})).rejects.toMatchObject({
+      code: "background_unavailable",
+      retryable: true,
+      sideEffectDelivered: "no",
+      hint: expect.stringContaining("--foreground")
+    });
+    // Explicit foreground screenshot timeout still reports wait_timeout and keeps the session alive.
+    await expect(upstream.screenshot(target, { foreground: true })).rejects.toMatchObject({
       code: "wait_timeout",
       retryable: true,
       sideEffectDelivered: "no",
       hint: expect.stringContaining("keeping the approved chrome-devtools-mcp session alive")
     });
-    // Hung call must NOT be retried in place, and the approved --autoConnect
+    // Hung calls must NOT be retried in place, and the approved --autoConnect
     // caller must NEVER be closed or dropped on timeout.
-    expect(screenshotAttempts).toBe(1);
+    expect(screenshotAttempts).toBe(2);
     expect(factoryCalls).toBe(1);
     expect(closedFlags[0]).toBe(false);
 

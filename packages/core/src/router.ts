@@ -996,10 +996,14 @@ export class AnyRouter {
     try {
       parsed = parseTarget(targetRaw);
       const canonical = formatTarget(parsed);
-      this.sessions.checkAccess(canonical, req?.sessionId);
+      const lease = this.sessions.checkAccess(canonical, req?.sessionId);
       const driver = this.requireDriver(parsed.surface);
       await this.ensureCapability(driver, "screenshot", parsed);
-      const result = await driver.screenshot(parsed, req);
+      const effectiveReq: ScreenshotRequest & { sessionId?: string } =
+        req.foreground === undefined && lease?.foreground === true
+          ? { ...req, foreground: true }
+          : req;
+      const result = await driver.screenshot(parsed, effectiveReq);
       return { ok: true, target: canonical, data: result };
     } catch (error) {
       return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);

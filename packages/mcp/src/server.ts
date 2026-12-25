@@ -265,12 +265,17 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
     "any_screenshot",
     {
       title: "Screenshot a target",
-      description: "Capture a screenshot of a target and return base64 image data with MIME type and dimensions. Pass annotate=true for opt-in Set-of-Mark @eN boxes (cleaned up automatically).",
+      description:
+        "Capture a screenshot of a target and return base64 image data with MIME type and dimensions. Background-only by default (never switches or raises Chrome tabs unless foreground=true is explicitly authorized). Pass annotate=true for opt-in Set-of-Mark @eN boxes (cleaned up automatically).",
       inputSchema: {
         target: z.string().describe("Target URI"),
         fullPage: z.boolean().optional().describe("Capture the full scrollable area when supported"),
         format: z.enum(["png", "jpeg", "webp"]).optional().describe("Image format (default png)"),
         annotate: z.boolean().optional().describe("Opt-in Set-of-Mark overlay drawing numbered @eN boxes during capture (default false)"),
+        foreground: z
+          .boolean()
+          .optional()
+          .describe("Allow bringing the target to the foreground when background capture is unavailable (only after explicit user approval)"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
     },
@@ -279,6 +284,7 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         fullPage: args.fullPage,
         format: args.format,
         annotate: args.annotate,
+        foreground: args.foreground,
         sessionId: args.sessionId
       });
       return envelopeToToolResult(envelope);

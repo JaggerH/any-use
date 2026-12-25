@@ -2,7 +2,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { FileLeaseStore, MemoryLeaseStore, AnyError, SessionLeaseManager } from "@any-use/core";
+import {
+  AnyError,
+  AnyRouter,
+  DEFAULT_FOREGROUND_SESSION_TTL_MS,
+  DEFAULT_SESSION_TTL_MS,
+  FileLeaseStore,
+  MemoryLeaseStore,
+  SessionLeaseManager
+} from "@any-use/core";
 
 describe("SessionLeaseManager", () => {
   it("acquires, lists, reports status and releases leases", () => {
@@ -24,13 +32,25 @@ describe("SessionLeaseManager", () => {
     expect(manager.status("browser:chrome:1")).toBeNull();
   });
 
-  it("records the foreground policy on leases with background default", () => {
-    const manager = new SessionLeaseManager();
+  it("records the foreground policy on leases with background default and 60s default TTL for foreground leases", () => {
+    let now = 50_000;
+    const manager = new SessionLeaseManager({ now: () => now });
     const background = manager.acquire("browser:chrome:1", { sessionId: "s_bg" });
     expect(background.foreground).toBe(false);
+    expect(background.ttlMs).toBe(DEFAULT_SESSION_TTL_MS);
+    expect(background.ttlMs).toBe(300_000);
+    expect(background.expiresAt - background.acquiredAt).toBe(300_000);
 
     const foreground = manager.acquire("browser:edge", { sessionId: "s_fg", foreground: true });
     expect(foreground.foreground).toBe(true);
+    expect(foreground.ttlMs).toBe(DEFAULT_FOREGROUND_SESSION_TTL_MS);
+    expect(foreground.ttlMs).toBe(60_000);
+    expect(foreground.expiresAt - foreground.acquiredAt).toBe(60_000);
+
+    // Explicit ttlMs still overrides the default for foreground leases.
+    const customFg = manager.acquire("desktop:app/Notes", { sessionId: "s_fg_custom", foreground: true, ttlMs: 15_000 });
+    expect(customFg.ttlMs).toBe(15_000);
+    expect(customFg.expiresAt - customFg.acquiredAt).toBe(15_000);
 
     const status = manager.status({ sessionId: "s_fg" });
     expect(status?.foreground).toBe(true);
@@ -38,6 +58,34 @@ describe("SessionLeaseManager", () => {
 
     const renewed = manager.acquire("browser:edge", { sessionId: "s_fg", foreground: false });
     expect(renewed.foreground).toBe(false);
+    expect(renewed.ttlMs).toBe(300_000);
+  });
+
+  it("propagates foreground lease policy to router.screenshot unless explicitly overridden", async () => {
+    const received: Array<{ foreground?: boolean }> = [];
+    const router = new AnyRouter();
+    router.registerDriver({
+      surface: "browser",
+      capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
+      targets: () => [{ target: "browser:chrome:1", surface: "browser" }],
+      snapshot: async () => ({ text: "", treeDiff: false, refs: {}, nodeCount: 0, truncated: false, state: { version: 1, entries: [] }, hiddenCount: 0 }),
+      act: async () => ({ kind: "click", sideEffectDelivered: "yes" }),
+      wait: async () => ({ satisfied: true, elapsedMs: 0, conditions: [] }),
+      screenshot: async (_target, req = {}) => {
+        received.push({ foreground: req.foreground });
+        return { data: "", mimeType: "image/png", format: "png", width: 1, height: 1 };
+      }
+    });
+
+    await router.screenshot("browser:chrome:1");
+    expect(received.at(-1)).toEqual({ foreground: undefined });
+
+    await router.session({ op: "acquire", target: "browser:chrome:1", sessionId: "s_shot_fg", foreground: true });
+    await router.screenshot("browser:chrome:1", { sessionId: "s_shot_fg" });
+    expect(received.at(-1)).toEqual({ foreground: true });
+
+    await router.screenshot("browser:chrome:1", { sessionId: "s_shot_fg", foreground: false });
+    expect(received.at(-1)).toEqual({ foreground: false });
   });
 
   it("supports releasing by target and rejects invalid release requests", () => {

@@ -119,6 +119,7 @@ export function classifyActFocusTier(kind: string, hasRef: boolean, hasCoords = 
       return hasRef ? "background-first" : "foreground";
     case "right-click":
     case "focus":
+    case "open":
       return "foreground";
     default:
       return "background-first";

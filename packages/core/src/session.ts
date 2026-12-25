@@ -70,6 +70,7 @@ export class FileLeaseStore implements LeaseStore {
 }
 
 export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
+export const DEFAULT_FOREGROUND_SESSION_TTL_MS = 60_000;
 
 export interface SessionLeaseManagerOptions {
   store?: LeaseStore;
@@ -123,7 +124,8 @@ export class SessionLeaseManager {
 
   acquire(target: string | ParsedTarget, opts: AcquireOptions = {}): SessionLease {
     const canonical = canonicalTarget(target);
-    const ttlMs = opts.ttlMs ?? this.defaultTtlMs;
+    const defaultTtl = opts.foreground === true ? DEFAULT_FOREGROUND_SESSION_TTL_MS : this.defaultTtlMs;
+    const ttlMs = opts.ttlMs ?? defaultTtl;
     if (typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs <= 0) {
       throw new AnyError("invalid_argument", `ttlMs must be a positive number, got ${String(ttlMs)}`);
     }
