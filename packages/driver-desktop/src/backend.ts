@@ -4,7 +4,8 @@ import { isAbsolute, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
-  ANY_ERROR_CODES, AnyError, buildSnapshot, closeStdioClient, readEnvWithFallback, resolveBundledNodeBin,
+  ANY_ERROR_CODES, AnyError, buildSnapshot, closeStdioClient, createChallengeError,
+  detectChallengeFromText, formatTarget, readEnvWithFallback, resolveBundledNodeBin,
   type A11yNode, type A11yRect, type ActRequest, type ActResult, type DesktopTarget,
   type DriverCapabilities, type DriverTargetInfo, type AnyErrorCode, type AnyErrorOptions,
   type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered,
@@ -256,11 +257,50 @@ export function parseJsonLoose(text: string): unknown {
   return undefined;
 }
 
+function collectDesktopNodesText(nodes: readonly A11yNode[], out: string[] = []): string[] {
+  for (const node of nodes) {
+    if (typeof node.name === "string" && node.name.length > 0) out.push(node.name);
+    if (typeof node.value === "string" && node.value.length > 0) out.push(node.value);
+    if (node.children !== undefined && node.children.length > 0) {
+      collectDesktopNodesText(node.children, out);
+    }
+  }
+  return out;
+}
+
+function assertNoDesktopChallengeText(target: DesktopTarget, ...parts: unknown[]): void {
+  const match = detectChallengeFromText(...parts);
+  if (match !== null) {
+    throw createChallengeError(
+      `Human-verification challenge detected on desktop (${match.provider}: ${match.signal}).`,
+      {
+        provider: match.provider,
+        signal: match.signal,
+        target: formatTarget(target),
+        title: target.id,
+        url: ""
+      }
+    );
+  }
+}
+
+function assertNoDesktopChallengeNodes(target: DesktopTarget, nodes: readonly A11yNode[]): void {
+  const parts = collectDesktopNodesText(nodes);
+  if (parts.length > 0) assertNoDesktopChallengeText(target, ...parts);
+}
+
 function errorFromText(text: string, platform: DesktopPlatform, context: string, fallback: AnyErrorCode = "internal_error"): AnyError {
   const trimmed = text.trim();
   const lower = trimmed.toLowerCase();
   const msg = trimmed !== "" ? `${context}: ${trimmed.slice(0, 500)}` : `${context}: command failed`;
   if (isWindowNotFocusedText(trimmed)) return windowNotFocusedError(msg);
+  const challengeMatch = detectChallengeFromText(trimmed);
+  if (challengeMatch !== null) {
+    return createChallengeError(msg, {
+      provider: challengeMatch.provider,
+      signal: challengeMatch.signal
+    });
+  }
   if (/permission denied|not authori[sz]ed|assistive access|accessibility permission|screen recording|operation not permitted|tcc|unauthorized/.test(lower)) {
     return permissionDeniedError(platform, lower.includes("screen") ? ["screenRecording"] : ["accessibility"]);
   }
@@ -1338,6 +1378,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     if (payload === undefined) throw new AnyError("internal_error", `${this.kind} get-app-state ${target.id} returned no JSON`);
     const indexMap = new Map<string, number>();
     const nodes = normalizeA11yNodes(payload, (key, index) => indexMap.set(key, index));
+    assertNoDesktopChallengeNodes(target, nodes);
     this.indexByTarget.set(`${target.kind}/${target.id}`, indexMap);
     return nodes;
   }
@@ -2484,7 +2525,9 @@ export class AgentDesktopCliBackend implements DesktopBackend {
         : Array.isArray(data)
           ? data
           : undefined;
-      return tree === undefined ? [] : agentDesktopNodes(tree);
+      const nodes = tree === undefined ? [] : agentDesktopNodes(tree);
+      assertNoDesktopChallengeNodes(target, nodes);
+      return nodes;
     };
     try {
       return await runSnapshot(false);
@@ -3450,10 +3493,11 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
         hint: FOREGROUND_APPROVAL_HINT
       });
     }
-    if (/challenge_detected|just a moment|checking your browser|captcha|verify (?:that )?you are (?:a )?human/.test(lower)) {
-      return new AnyError("challenge_detected", message, {
-        sideEffectDelivered: "no",
-        hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks."
+    const challengeMatch = detectChallengeFromText(message);
+    if (challengeMatch !== null) {
+      return createChallengeError(message, {
+        provider: challengeMatch.provider,
+        signal: challengeMatch.signal
       });
     }
     if (/permission|not authori[sz]ed|assistive|tcc|denied|not granted|screen recording/.test(lower)) {
@@ -3600,13 +3644,9 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       this.stateArgs(app, this.windowIdArg(target), true, false)
     );
     const text = ocuResultText(result);
-    if (/challenge_detected|verify (?:that )?you are (?:a )?human|captcha/i.test(text)) {
-      throw new AnyError("challenge_detected", text, {
-        sideEffectDelivered: "no",
-        hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks."
-      });
-    }
+    assertNoDesktopChallengeText(target, text);
     const parsed = parseOcuSnapshotText(text);
+    assertNoDesktopChallengeNodes(target, parsed.nodes);
     this.secondaryActionsByTarget.set(this.targetKey(target), parsed.actionsByIndex);
     return parsed.nodes;
   }
@@ -3816,12 +3856,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
     const runAttempt = async (pathDelivery: "background" | "foreground"): Promise<ActResult> => {
       const result = await this.rawTool(tool, args);
       const text = ocuResultText(result);
-      if (/challenge_detected|verify (?:that )?you are (?:a )?human|captcha/i.test(text)) {
-        throw new AnyError("challenge_detected", text, {
-          sideEffectDelivered: "no",
-          hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks."
-        });
-      }
+      assertNoDesktopChallengeText(target, text);
       const json = ocuResultJson(result);
       const upstreamDelivery = extractActDelivery(json);
       const out: ActResult & { postSnapshotNodes?: A11yNode[] } = {

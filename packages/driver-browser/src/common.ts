@@ -1,5 +1,24 @@
 import { execFile } from "node:child_process";
-import { GRID_CONTAINER_ROLES, isInteractiveNode, ANY_ERROR_CODES, AnyError, type A11yNode, type AnyErrorCode, type AnyErrorOptions, type ScreenshotFormat, type SnapshotBuildResult, type WaitRequest, type WaitResult } from "@any-use/core";
+import {
+  CHALLENGE_INTERVENTION_HINT,
+  CHALLENGE_RE,
+  GRID_CONTAINER_ROLES,
+  isInteractiveNode,
+  ANY_ERROR_CODES,
+  AnyError,
+  createChallengeError,
+  detectChallengeFromText,
+  isChallengeText,
+  type A11yNode,
+  type AnyErrorCode,
+  type AnyErrorOptions,
+  type ChallengeErrorContext,
+  type ChallengeMatch,
+  type ScreenshotFormat,
+  type SnapshotBuildResult,
+  type WaitRequest,
+  type WaitResult
+} from "@any-use/core";
 export interface ExecCommandResult { stdout: string; stderr: string; exitCode: number }
 export interface ExecCommandOptions { timeoutMs?: number; env?: NodeJS.ProcessEnv }
 export type ExecCommandFn = (command: string, args: string[], options?: ExecCommandOptions) => Promise<ExecCommandResult>; export const defaultExecCommand: ExecCommandFn = (command, args, options = {}) => new Promise((resolve) => {
@@ -19,10 +38,35 @@ export function findField(obj: unknown, keys: string[]): unknown {
   for (const nested of ["data", "result"]) if (isRecord(obj[nested])) { const found = findField(obj[nested], keys); if (found !== undefined) return found; }
   return undefined
 }
-const CHALLENGE_RE = /(challenge_detected|just a moment|checking your browser|verify (?:that )?you are (?:a )?human|attention required|captcha|hcaptcha|recaptcha|human verification|are you a robot)/i;
-export const isChallengeText = (...parts: unknown[]): boolean => parts.some((part) => typeof part === "string" && CHALLENGE_RE.test(part));
-export const challengeError = (detail = "Human-verification challenge detected."): AnyError => new AnyError("challenge_detected", detail, { hint: "Stop and ask the user to complete the challenge; any-use never bypasses CAPTCHAs or bot checks.", sideEffectDelivered: "no" });
-export const assertNoChallenge = (...parts: unknown[]): void => { if (isChallengeText(...parts)) throw challengeError(); }; const CODE_ALIASES: Record<string, AnyErrorCode> = {
+export { CHALLENGE_INTERVENTION_HINT, CHALLENGE_RE, detectChallengeFromText, isChallengeText };
+export type { ChallengeErrorContext, ChallengeMatch };
+export const challengeError = (
+  detail = "Human-verification challenge detected.",
+  context: ChallengeErrorContext = {}
+): AnyError => createChallengeError(detail, context);
+export const assertNoChallenge = (...parts: unknown[]): void => {
+  const match = detectChallengeFromText(...parts);
+  if (match !== null) {
+    throw challengeError(`Human-verification challenge detected (${match.provider}: ${match.signal}).`, {
+      provider: match.provider,
+      signal: match.signal
+    });
+  }
+};
+export const assertNoChallengeWithContext = (
+  context: ChallengeErrorContext,
+  ...parts: unknown[]
+): void => {
+  const match = detectChallengeFromText(...parts);
+  if (match !== null) {
+    throw challengeError(`Human-verification challenge detected (${match.provider}: ${match.signal}).`, {
+      ...context,
+      provider: context.provider ?? match.provider,
+      signal: context.signal ?? match.signal
+    });
+  }
+};
+const CODE_ALIASES: Record<string, AnyErrorCode> = {
   stale_element: "stale_ref", stale_ref: "stale_ref", element_not_found: "not_found", no_such_element: "not_found", not_found: "not_found",
   covered: "covered", obscured: "covered", intercepted: "covered", disabled: "disabled", timeout: "wait_timeout", timed_out: "wait_timeout",
   wait_timeout: "wait_timeout", offline: "target_offline", target_closed: "target_offline", disconnected: "target_offline", target_offline: "target_offline",
@@ -34,14 +78,19 @@ export const assertNoChallenge = (...parts: unknown[]): void => { if (isChalleng
   not_editable: "invalid_argument", read_only: "disabled", file_not_found: "not_found",
   not_file_input: "invalid_argument", tab_gone: "target_offline", no_such_tab: "not_found",
   invalid_value: "invalid_argument"
-}; export function mapUpstreamError(input: unknown): AnyError {
+};
+export function mapUpstreamError(input: unknown): AnyError {
   if (input instanceof AnyError) return input; let message = "Upstream driver error", rawCode = "", side: "no" | "maybe" | "yes" | undefined; if (typeof input === "string") message = input;
   else if (input instanceof Error) { message = input.message || input.name; const code = (input as NodeJS.ErrnoException).code; if (typeof code === "string") rawCode = code; }
   else if (isRecord(input)) {
     const err = isRecord(input.error) ? input.error : input; message = str(err.message) ?? str(err.error) ?? JSON.stringify(err); rawCode = str(err.code) ?? str(err.type) ?? str(err.name) ?? "";
     const delivered = str(err.sideEffectDelivered); if (delivered === "no" || delivered === "maybe" || delivered === "yes") side = delivered;
   }
-  if (isChallengeText(rawCode, message)) return challengeError(message); const lc = rawCode.toLowerCase();
+  const challengeMatch = detectChallengeFromText(rawCode, message);
+  if (challengeMatch !== null) {
+    return challengeError(message, { provider: challengeMatch.provider, signal: challengeMatch.signal });
+  }
+  const lc = rawCode.toLowerCase();
   let code: AnyErrorCode | undefined = CODE_ALIASES[lc] ?? ((ANY_ERROR_CODES as readonly string[]).includes(lc) ? (lc as AnyErrorCode) : undefined); if (code === undefined) {
     const t = `${rawCode} ${message}`.toLowerCase();
     code = /timed?\s*out|timeout/.test(t) ? "wait_timeout" : /stale|detached|not attached/.test(t) ? "stale_ref" : /no such element|not found|does not exist|unknown ref/.test(t) ? "not_found" : /intercept|obscur|covered/.test(t) ? "covered" : /disabled/.test(t) ? "disabled" : /permission|denied|unauthori[sz]ed/.test(t) ? "permission_denied" : /unsupported|not supported/.test(t) ? "unsupported_capability" : /offline|closed|disconnected|not reachable/.test(t) ? "target_offline" : /verification failed|verification mismatch/.test(t) ? "verification_failed" : /invalid|missing required|required/.test(t) ? "invalid_argument" : "internal_error";

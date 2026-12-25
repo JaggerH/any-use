@@ -1,0 +1,75 @@
+import { describe, expect, it } from "vitest";
+import { CHALLENGE_INTERVENTION_HINT, parseTarget } from "@any-use/core";
+import { DesktopA11yDriver } from "../src/index.js";
+
+describe("Desktop bilingual challenge detection", () => {
+  it("detects Chinese and English challenges on agent-desktop snapshot while ignoring ordinary SMS login text", async () => {
+    const challengeDriver = new DesktopA11yDriver({
+      platform: "linux",
+      exec: async (_cmd, args) => {
+        if (args.includes("--version")) return { exitCode: 0, stdout: "agent-desktop 0.1.0", stderr: "" };
+        if (args.includes("snapshot")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                tree: {
+                  role: "Window",
+                  name: "安全验证",
+                  children: [{ role: "StaticText", name: "请拖动滑块完成拼图" }]
+                }
+              }
+            }),
+            stderr: ""
+          };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+      }
+    });
+
+    await expect(challengeDriver.snapshot(parseTarget("desktop:app/Browser"))).rejects.toMatchObject({
+      code: "challenge_detected",
+      sideEffectDelivered: "no",
+      hint: CHALLENGE_INTERVENTION_HINT,
+      details: {
+        provider: "text_challenge",
+        signal: "text:安全验证",
+        target: "desktop:app/Browser"
+      }
+    });
+    await challengeDriver.close();
+
+    // Ordinary Chinese login window with SMS code button must NOT false-positive
+    const normalDriver = new DesktopA11yDriver({
+      platform: "linux",
+      exec: async (_cmd, args) => {
+        if (args.includes("--version")) return { exitCode: 0, stdout: "agent-desktop 0.1.0", stderr: "" };
+        if (args.includes("snapshot")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              data: {
+                tree: {
+                  role: "Window",
+                  name: "登录",
+                  children: [
+                    { role: "TextField", name: "请输入手机号" },
+                    { role: "Button", name: "获取短信验证码" }
+                  ]
+                }
+              }
+            }),
+            stderr: ""
+          };
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, data: {} }), stderr: "" };
+      }
+    });
+
+    const snap = await normalDriver.snapshot(parseTarget("desktop:app/LoginApp"));
+    expect(snap.text).toContain("获取短信验证码");
+    await normalDriver.close();
+  });
+});

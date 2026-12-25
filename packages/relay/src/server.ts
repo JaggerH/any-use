@@ -5,7 +5,11 @@ import { hostname as osHostname } from "node:os";
 import { attachWebSocketEndpoint, type WebSocketEndpoint } from "./ws-server.js";
 import {
   AnyError,
+  CHALLENGE_WEBHOOK_ENV,
+  ChallengeWebhookNotifier,
+  LEGACY_CHALLENGE_WEBHOOK_ENV,
   assertActSecurity,
+  normalizeChallengeWebhookUrl,
   readEnvWithFallback,
   resolveServerActSecurity,
   toErrorEnvelope,
@@ -32,6 +36,7 @@ export const LEGACY_RELAY_TOKEN_ENV = "OMNI_USE_RELAY_TOKEN";
 
 /** Minimal router surface required by the relay server (satisfied by AnyRouter). */
 export interface RelayRouter {
+  readonly challengeWebhookUrl?: string;
   registeredSurfaces?(): Surface[];
   targets(options?: TargetsOptions): Promise<AnyEnvelope<unknown>>;
   snapshot(
@@ -64,6 +69,14 @@ export interface RelayServerOptions {
   env?: NodeJS.ProcessEnv;
   /** Default-safe policy for `eval`/`upload` (denies both unless explicitly enabled). */
   security?: ActSecurityPolicy;
+  /** Optional L0 HTTP(S) webhook URL notified on challenge_detected when the router does not already own one. */
+  challengeWebhookUrl?: string;
+  /** Optional fetch implementation for challenge webhook POSTs (injectable for tests). */
+  challengeWebhookFetch?: typeof fetch;
+  /** Optional dedupe window in ms for challenge webhook notifications (default: 30000). */
+  challengeWebhookDedupeMs?: number;
+  /** Optional timeout in ms for challenge webhook POSTs (default: 3000). */
+  challengeWebhookTimeoutMs?: number;
 }
 
 export interface RelayServerInfo {
@@ -312,6 +325,35 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   const version = options.version ?? RELAY_SERVER_VERSION;
   const maxBodyBytes = options.maxBodyBytes ?? RELAY_MAX_BODY_BYTES;
   const actSecurity = resolveServerActSecurity(options.security);
+  const rawWebhookUrl =
+    options.challengeWebhookUrl !== undefined
+      ? options.challengeWebhookUrl
+      : readEnvWithFallback(CHALLENGE_WEBHOOK_ENV, LEGACY_CHALLENGE_WEBHOOK_ENV, options.env, false);
+  const normalizedWebhookUrl = normalizeChallengeWebhookUrl(rawWebhookUrl);
+  // Avoid double-notifying when the underlying router already owns a webhook notifier.
+  const relayChallengeNotifier =
+    normalizedWebhookUrl !== undefined && router.challengeWebhookUrl === undefined
+      ? new ChallengeWebhookNotifier({
+          url: normalizedWebhookUrl,
+          host: hostName,
+          ...(options.challengeWebhookFetch !== undefined ? { fetch: options.challengeWebhookFetch } : {}),
+          ...(options.challengeWebhookDedupeMs !== undefined ? { dedupeMs: options.challengeWebhookDedupeMs } : {}),
+          ...(options.challengeWebhookTimeoutMs !== undefined ? { timeoutMs: options.challengeWebhookTimeoutMs } : {})
+        })
+      : undefined;
+
+  const notifyIfChallenge = (payload: unknown, target?: string): void => {
+    if (relayChallengeNotifier === undefined || !isRecord(payload) || payload.ok !== false) return;
+    if (!isRecord(payload.error) || payload.error.code !== "challenge_detected") return;
+    const envelope = payload as unknown as AnyEnvelope<unknown>;
+    if (!envelope.ok) {
+      relayChallengeNotifier.notify(
+        envelope.error,
+        target ?? (typeof envelope.target === "string" ? envelope.target : undefined),
+        hostName
+      );
+    }
+  };
   const info: RelayServerInfo = {
     host: bindHost,
     port: options.port ?? RELAY_DEFAULT_PORT,
@@ -354,7 +396,9 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
       };
     }
     const nested = nestedRequest(body);
+    let routeTarget: string | undefined;
     try {
+      let payload: unknown;
       switch (pathname) {
         case "/v1/targets": {
           const source = isRecord(body.options) ? body.options : (nested ?? body);
@@ -363,10 +407,12 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
           if (typeof source.includeCapabilities === "boolean") {
             targetsOptions.includeCapabilities = source.includeCapabilities;
           }
-          return { status: 200, payload: await router.targets(targetsOptions) };
+          payload = await router.targets(targetsOptions);
+          break;
         }
         case "/v1/snapshot": {
           const target = targetFromBody(body, nested);
+          routeTarget = target;
           const snapshotOptions = optionsFromBody(body, undefined) as SnapshotRequestOptions & {
             sessionId?: string;
           };
@@ -376,20 +422,24 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
               (snapshotOptions as Record<string, unknown>)[key] = value;
             }
           }
-          return { status: 200, payload: await router.snapshot(target, snapshotOptions) };
+          payload = await router.snapshot(target, snapshotOptions);
+          break;
         }
         case "/v1/act": {
           const target = targetFromBody(body, nested);
+          routeTarget = target;
           const actReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
           try {
             assertActSecurity(actSecurity, actReq);
           } catch (error) {
             return { status: 200, payload: envelopeError(error, target) };
           }
-          return { status: 200, payload: await router.act(target, actReq) };
+          payload = await router.act(target, actReq);
+          break;
         }
         case "/v1/batch": {
           const target = targetFromBody(body, nested);
+          routeTarget = target;
           const batchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
           if (Array.isArray(batchReq.steps)) {
             for (const step of batchReq.steps) {
@@ -411,21 +461,27 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
               )
             };
           }
-          return { status: 200, payload: await router.batch(target, batchReq) };
+          payload = await router.batch(target, batchReq);
+          break;
         }
         case "/v1/wait": {
           const target = targetFromBody(body, nested);
+          routeTarget = target;
           const waitReq = optionsFromBody(body, nested) as WaitRequest & { sessionId?: string };
-          return { status: 200, payload: await router.wait(target, waitReq) };
+          payload = await router.wait(target, waitReq);
+          break;
         }
         case "/v1/screenshot": {
           const target = targetFromBody(body, nested);
+          routeTarget = target;
           const shotReq = optionsFromBody(body, nested) as ScreenshotRequest & { sessionId?: string };
-          return { status: 200, payload: await router.screenshot(target, shotReq) };
+          payload = await router.screenshot(target, shotReq);
+          break;
         }
         case "/v1/session": {
           const sessionReq = { ...body, ...(nested ?? {}) } as unknown as SessionRequest;
-          return { status: 200, payload: await router.session(sessionReq) };
+          payload = await router.session(sessionReq);
+          break;
         }
         default:
           return {
@@ -433,8 +489,12 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
             payload: toErrorEnvelope(new AnyError("not_found", `Unknown relay route ${method} ${pathname}.`))
           };
       }
+      notifyIfChallenge(payload, routeTarget);
+      return { status: 200, payload };
     } catch (error) {
-      return { status: 200, payload: envelopeError(error) };
+      const payload = envelopeError(error, routeTarget);
+      notifyIfChallenge(payload, routeTarget);
+      return { status: 200, payload };
     }
   };
 

@@ -51,8 +51,8 @@ any-use wait <target> [--text "..."] [--gone "..."] [--enabled @e1|"Button name"
 any-use screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--annotate] [--foreground] [--json]
 any-use session acquire|release|list|status [target] [--foreground] [--owner <name>] [--session <id>] [--ttl <ms>] [--json]
 any-use doctor [--json]
-any-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--mock]
-any-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--mock]
+any-use relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--challenge-webhook <url>] [--mock]
+any-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--challenge-webhook <url>] [--mock]
 any-use skills print
 any-use skills install [--agent claude|codex|orca|generic] [--dir <path>]
 ```
@@ -91,7 +91,13 @@ Every tool accepts the same parameters as its CLI counterpart and returns a JSON
 ## Hard rules
 
 - **Never use `sleep` or fixed delays.** Use `wait --text`, `wait --gone`, or `wait --enabled`; if it times out (`wait_timeout`), take a fresh snapshot and reassess.
-- **Never try to bypass login walls, CAPTCHAs, or human verification.** On `needs_login`, ask the user to sign in. On `challenge_detected`, stop and ask the user to complete the verification manually. Do not retry or script around it.
+- **Never try to bypass login walls, CAPTCHAs, or human verification — Immediate Human-Verification Escalation Protocol (Multi-line Parallel Anti-Stall Rule):**
+  - `any-use` automatically detects visible DOM/iframe challenges (Cloudflare Turnstile, reCAPTCHA, hCaptcha, GeeTest, Tencent TCaptcha, Aliyun slider/baxia, Yidun/slider modals) and bilingual English/Chinese human-verification pages with zero extra round-trips, and returns `challenge_detected` with structured `error.details` (`provider`, `signal`, `url`, `title`, `target`, `detectedAt`). In `batch`, encountering `challenge_detected` immediately aborts all remaining steps and returns `challenge_detected` with full `error.details`.
+  - On `needs_login`, stop and ask the user to sign in.
+  - **Mandatory immediate escalation on `challenge_detected`:** the moment `challenge_detected` is returned (or human verification / CAPTCHA is observed in a snapshot), the calling AI MUST **immediately abort** the current browser/automation flow and escalate to a human right away:
+    - **In Orca bots:** immediately mark the corresponding item **`Needs you`** with the page `title`, `url`, challenge `provider`, and explicit human-action options (e.g., **"已完成验证，继续 / 跳过"**), then wait for human completion.
+    - **In regular chat:** immediately alert the user with the page `title`, `url`, and challenge `provider`.
+  - **Strictly forbidden:** NEVER silently retry, loop, hang/sleep waiting for a challenge to vanish, or attempt to bypass/script around any CAPTCHA or bot check.
 - **Two-policy focus model (background-only by default across Browser and Desktop):**
   - **Browser (`browser:*`)**: always default to pure background. Use `snapshot` for routine observation — **never** use `screenshot` as a substitute for `snapshot`. Default `screenshot` never calls `bringToFront` and never switches/raises Chrome tabs; if a hidden headful Chrome tab suspends compositor frames, `screenshot` fails closed with `background_unavailable` (`sideEffectDelivered: "no"`). `act <tab> open --url ...` navigates in place in the background, and `tab-open` / bare `open` opens new tabs in the background (`background: true`).
   - **Desktop (`desktop:*`)**: default to **background** (`foreground` is off): snapshots, waits, screenshots, `fill`, ref-based `type`, and ref-based `click`/`scroll` never raise or switch windows; `act` reports `delivery: "background"` (or `"foreground"` only when a foreground path was actually used). `open`, `focus`, `right-click`, ref-less `press`/`key`, and coordinate `click`/`right-click`/`scroll` actions are foreground-only and reject with `background_unavailable` when `foreground` is off, without side effects.
@@ -121,5 +127,5 @@ any-use snapshot browser:chrome:1 --mock --json
 - **MCP (Streamable HTTP)**: `any-use mcp --transport http --host 127.0.0.1 --port 8765`, endpoint `http://127.0.0.1:8765/mcp`.
 - **Diagnose**: `any-use doctor` (or `--json`) checks Node version, all four official upstream drivers, and configured relays.
 - **Browser engine**: default hot channel prefers the bundled persistent `chrome-devtools-mcp` stdio MCP connection; `agent-browser` is used when the MCP is unavailable or explicitly selected. Force either with `ANY_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser`; optional `ANY_USE_CDP_URL` / `--cdp-url`.
-- **Relay server**: `any-use relay serve --host 127.0.0.1 --port 8766 --token $ANY_USE_RELAY_TOKEN` (use `--allow-insecure-localhost` only for tokenless loopback tests); health check `GET http://127.0.0.1:8766/health`.
+- **Relay server**: `any-use relay serve --host 127.0.0.1 --port 8766 --token $ANY_USE_RELAY_TOKEN [--challenge-webhook https://...]` (use `--allow-insecure-localhost` only for tokenless loopback tests); health check `GET http://127.0.0.1:8766/health`. Set `ANY_USE_CHALLENGE_WEBHOOK` (or `--challenge-webhook <url>` on `relay serve` / `mcp`) to fire a non-blocking JSON POST (3s timeout, 30s per-target+url dedupe) whenever `challenge_detected` triggers.
 - **Relay client routing**: `--relay cortana=http://cortana:8766,token=<secret>` (repeatable) or `ANY_USE_RELAYS='{"cortana":{"url":"http://cortana:8766","token":"<secret>"}}'`; then use `remote:cortana/browser:chrome:1`.

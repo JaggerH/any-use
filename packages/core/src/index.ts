@@ -3,6 +3,7 @@ export * from "./env.js";
 export * from "./stdio-close.js";
 export * from "./target.js";
 export * from "./errors.js";
+export * from "./challenge.js";
 export * from "./envelope.js";
 export * from "./tree.js";
 export * from "./session.js";

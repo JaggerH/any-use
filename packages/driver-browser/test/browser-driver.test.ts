@@ -269,7 +269,7 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
     });
     await expect(pageChallenge.driver.snapshot(parseTarget("browser:chrome:t1"), {})).rejects.toMatchObject({
       code: "challenge_detected",
-      hint: expect.stringContaining("never bypasses")
+      hint: expect.stringContaining("HUMAN INTERVENTION REQUIRED IMMEDIATELY")
     });
   });
 

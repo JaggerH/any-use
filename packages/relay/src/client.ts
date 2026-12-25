@@ -179,6 +179,7 @@ export function envelopeToAnyError(envelope: AnyEnvelope<unknown>): AnyError | n
     sideEffectDelivered: payload.sideEffectDelivered
   };
   if (payload.hint !== undefined) options.hint = payload.hint;
+  if (payload.details !== undefined) options.details = payload.details;
   return new AnyError(code, payload.message, options);
 }
 
