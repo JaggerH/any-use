@@ -507,8 +507,15 @@ describe("any-use MCP server (Streamable HTTP)", () => {
       wait: async () => {
         throw new Error("unused");
       },
-      screenshot: async () => {
-        throw new Error("unused");
+      screenshot: async (_target, req) => {
+        captured.push({ verb: "screenshot", req: req as unknown as Record<string, unknown> });
+        return {
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          mimeType: "image/png",
+          format: "png",
+          width: 1,
+          height: 1
+        };
       }
     });
     const { client, close } = await connectClient(router);
@@ -536,6 +543,18 @@ describe("any-use MCP server (Streamable HTTP)", () => {
       }));
       expect(expectOk(acted).ok).toBe(true);
 
+      const shot = parseToolResult(await client.callTool({
+        name: "any_screenshot",
+        arguments: {
+          target: "desktop:app/Notes",
+          format: "png",
+          foreground: true,
+          annotate: true,
+          sessionId: "s_mcp_root"
+        }
+      }));
+      expect(expectOk(shot).ok).toBe(true);
+
       const snapshotCall = captured.find((entry) => entry.verb === "snapshot");
       expect(snapshotCall?.opts).toMatchObject({ rootRef: "@e1", sessionId: "s_mcp_root" });
       const actCall = captured.find((entry) => entry.verb === "act");
@@ -544,6 +563,13 @@ describe("any-use MCP server (Streamable HTTP)", () => {
         x: 12,
         y: 34,
         foreground: true,
+        sessionId: "s_mcp_root"
+      });
+      const shotCall = captured.find((entry) => entry.verb === "screenshot");
+      expect(shotCall?.req).toMatchObject({
+        format: "png",
+        foreground: true,
+        annotate: true,
         sessionId: "s_mcp_root"
       });
     } finally {

@@ -570,9 +570,11 @@ describe("AgentDesktopCliBackend: real agent-desktop CLI contract", () => {
       "600"
     ]);
 
-    const opened = await driver.act(target, { kind: "open" });
+    await expectAnyError(driver.act(target, { kind: "open" }), "background_unavailable");
+    const opened = await driver.act(target, { kind: "open", foreground: true });
     expect(opened.sideEffectDelivered).toBe("yes");
-    expect(calls.at(-1)?.args).toEqual(["launch", "Notes"]);
+    expect(opened.delivery).toBe("foreground");
+    expect(calls.at(-1)?.args).toEqual(["--headed", "launch", "Notes"]);
   });
 
   it("escalates ref click once from background to --headed only when foreground is authorized", async () => {
@@ -1946,12 +1948,14 @@ describe("orca computer real CLI compatibility", () => {
     ]);
   });
 
-  it("uses positional app argument for launch-app on an open action", async () => {
+  it("uses positional app argument for launch-app on an open action (requiring foreground)", async () => {
     const { exec, calls } = createOrcaSimulator();
     const driver = new DesktopA11yDriver({ exec, platform: "win32" });
     const target = parseTarget("desktop:app/chrome");
-    const opened = await driver.act(target, { kind: "open" });
+    await expectAnyError(driver.act(target, { kind: "open" }), "background_unavailable");
+    const opened = await driver.act(target, { kind: "open", foreground: true });
     expect(opened.sideEffectDelivered).toBe("yes");
+    expect(opened.delivery).toBe("foreground");
     expect(calls.at(-1)?.args).toEqual(["computer", "launch-app", "chrome", "--json"]);
   });
 

@@ -637,4 +637,61 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     const scrolled = expectOk(await proxy.act(target, { kind: "scroll", x: 3, y: 4, foreground: true }));
     expect(scrolled.data?.delivery).toBe("foreground");
   });
+
+  it("relays screenshot foreground flag and session foreground policy unchanged over /v1/screenshot", async () => {
+    const received: Array<{ foreground?: boolean; annotate?: boolean; format?: string }> = [];
+    const router = createMockRouter();
+    router.registerDriver({
+      surface: "browser",
+      capabilities: () => ({ snapshot: true, act: true, wait: true, screenshot: true, targets: true }),
+      targets: () => [{ target: "browser:chrome:1", surface: "browser" }],
+      snapshot: async () => ({
+        text: "",
+        treeDiff: false,
+        refs: {},
+        nodeCount: 0,
+        truncated: false,
+        state: { version: 1, entries: [] },
+        hiddenCount: 0
+      }),
+      act: async () => ({ kind: "click", sideEffectDelivered: "yes" }),
+      wait: async () => ({ satisfied: true, elapsedMs: 0, conditions: [] }),
+      screenshot: async (_target, req = {}) => {
+        received.push({ foreground: req.foreground, annotate: req.annotate, format: req.format });
+        if (req.foreground !== true) {
+          throw new AnyError("background_unavailable", "Hidden tab paused", {
+            retryable: true,
+            sideEffectDelivered: "no"
+          });
+        }
+        return {
+          data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          mimeType: "image/png",
+          format: "png",
+          width: 1,
+          height: 1
+        };
+      }
+    });
+    const running = await startRelayServer(router, {
+      token: TOKEN,
+      host: "127.0.0.1",
+      port: 0,
+      env: EMPTY_ENV
+    });
+    closers.push(() => running.close());
+    const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
+    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
+
+    const bg = await proxy.screenshot("remote:cortana/browser:chrome:1", { format: "png" });
+    expect(bg.ok).toBe(false);
+    if (!bg.ok) expect(bg.error.code).toBe("background_unavailable");
+    expect(received.at(-1)).toEqual({ foreground: undefined, annotate: undefined, format: "png" });
+
+    const fg = expectOk(
+      await proxy.screenshot("remote:cortana/browser:chrome:1", { format: "png", foreground: true, annotate: true })
+    );
+    expect(fg.data?.format).toBe("png");
+    expect(received.at(-1)).toEqual({ foreground: true, annotate: true, format: "png" });
+  });
 });

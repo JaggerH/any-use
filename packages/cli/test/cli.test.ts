@@ -906,4 +906,60 @@ describe("any-use CLI", () => {
       await relay.close();
     }
   });
+
+  it("forwards screenshot --foreground through CLI and relay", async () => {
+    const received: Array<{ foreground?: boolean }> = [];
+    const serverCtx = createContext();
+    let started: RunningRelayServer | undefined;
+    serverCtx.io.onRelayServer = (running) => {
+      started = running;
+    };
+    serverCtx.io.onRouter = (router) => {
+      const baseDriver = router.getDriver("browser");
+      if (!baseDriver) return;
+      router.registerDriver({
+        surface: "browser",
+        capabilities: () => baseDriver.capabilities(),
+        targets: () => baseDriver.targets(),
+        snapshot: (target, opts) => baseDriver.snapshot(target, opts),
+        act: (target, req) => baseDriver.act(target, req),
+        wait: (target, req) => baseDriver.wait(target, req),
+        screenshot: async (target, req = {}) => {
+          received.push({ foreground: req.foreground });
+          return baseDriver.screenshot(target, req);
+        }
+      });
+    };
+    expect(
+      await serverCtx.run([
+        "relay", "serve", "--host", "127.0.0.1", "--port", "0", "--token", "fgshot", "--mock"
+      ])
+    ).toBe(0);
+    const relay = started as RunningRelayServer;
+    try {
+      const baseUrl = relay.url;
+      const bgCtx = createContext();
+      expect(
+        await bgCtx.run([
+          "screenshot", "remote:peer/browser:chrome:1",
+          "--relay", `peer=${baseUrl},token=fgshot`,
+          "--out", join(bgCtx.dir, "bg.png"), "--json"
+        ])
+      ).toBe(0);
+      expect(received.at(-1)).toEqual({ foreground: undefined });
+
+      const fgCtx = createContext();
+      expect(
+        await fgCtx.run([
+          "screenshot", "remote:peer/browser:chrome:1",
+          "--foreground",
+          "--relay", `peer=${baseUrl},token=fgshot`,
+          "--out", join(fgCtx.dir, "fg.png"), "--json"
+        ])
+      ).toBe(0);
+      expect(received.at(-1)).toEqual({ foreground: true });
+    } finally {
+      await relay.close();
+    }
+  });
 });

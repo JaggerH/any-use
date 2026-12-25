@@ -156,6 +156,8 @@ export function buildMcpRoots(uploadDirs?: readonly string[]): McpFilesystemRoot
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
 const DEFAULT_SELECT_PAGE_TIMEOUT_MS = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 15_000;
+const DEFAULT_BACKGROUND_SCREENSHOT_TIMEOUT_MS = 4_000;
+const DEFAULT_BACKGROUND_SCREENSHOT_DEADLINE_MS = 5_500;
 const DEFAULT_SCREENSHOT_DEADLINE_MS = 18_000;
 const DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS = 2_000;
 const DEFAULT_PRESS_KEY_TIMEOUT_MS = 10_000;
@@ -1005,6 +1007,19 @@ export class ChromeDevtoolsMcpUpstream {
     return Math.max(1, Math.trunc(bounded));
   }
 
+  private backgroundScreenshotUnavailableError(timeoutMs: number): AnyError {
+    return new AnyError(
+      "background_unavailable",
+      `Background browser screenshot timed out after ${timeoutMs}ms because the target tab is not producing compositor frames in the background.`,
+      {
+        retryable: true,
+        sideEffectDelivered: "no",
+        hint:
+          "Headful Chrome suspends hidden background tabs. Prefer snapshot (100% background), connect to a headless Chrome via --cdp-url, or pass --foreground only after explicit user approval."
+      }
+    );
+  }
+
   private timeoutError(name: string, timeoutMs: number, error: unknown): AnyError {
     const message =
       error instanceof AnyError
@@ -1373,7 +1388,7 @@ export class ChromeDevtoolsMcpUpstream {
     }
     const urlMatches = pages.filter((page) => page.url === url);
     let created =
-      (req.foreground !== false ? urlMatches.find((page) => page.selected) : undefined) ??
+      (req.foreground === true ? urlMatches.find((page) => page.selected) : undefined) ??
       urlMatches.find((page) => !knownIds.has(page.pageId)) ??
       urlMatches[urlMatches.length - 1];
     let pageId: number | undefined = created?.pageId;
@@ -1861,6 +1876,13 @@ export class ChromeDevtoolsMcpUpstream {
   ): Promise<ChromeDevtoolsActResult> {
     if (req.kind === "tab-open") return this.openTab(req);
     if (req.kind === "tab-close") return this.closeTab(target, req);
+    if (req.kind === "open" && target.tabId === undefined) {
+      const url = req.url ?? req.text;
+      if (url === undefined || url.trim() === "") {
+        throw new AnyError("invalid_argument", 'act "open" requires --url.');
+      }
+      return this.openTab({ ...req, url });
+    }
     const uploadPaths = req.kind === "upload" ? requireUploadPaths(req) : [];
     const expression = req.expression ?? req.text;
     if (req.kind === "eval" && (typeof expression !== "string" || expression.trim() === "")) {
@@ -2077,9 +2099,10 @@ export class ChromeDevtoolsMcpUpstream {
         args = { pageId, key: req.direction === "up" ? "PageUp" : "PageDown", includeSnapshot: !skipPostSnapshot };
         break;
       case "navigate":
-      case "goto": {
+      case "goto":
+      case "open": {
         const url = req.url ?? req.text;
-        if (url === undefined) {
+        if (url === undefined || url.trim() === "") {
           throw new AnyError("invalid_argument", `act "${req.kind}" requires --url.`);
         }
         tool = "navigate_page";
@@ -2089,17 +2112,6 @@ export class ChromeDevtoolsMcpUpstream {
           url,
           timeout: this.upstreamNavigationTimeoutMs("navigate_page")
         };
-        break;
-      }
-      case "open": {
-        const url = req.url ?? req.text;
-        if (url === undefined) {
-          throw new AnyError("invalid_argument", 'act "open" requires --url.');
-        }
-        tool = "new_page";
-        // `new_page` is not a page-scoped tool in v1.17.0; it takes only url
-        // (plus optional background/isolatedContext/timeout).
-        args = { url, timeout: this.upstreamNavigationTimeoutMs("new_page") };
         break;
       }
       case "hover": {
@@ -2346,16 +2358,37 @@ export class ChromeDevtoolsMcpUpstream {
     req: ScreenshotRequest,
     annotateRefs?: readonly SomAnnotateRef[]
   ): Promise<ScreenshotResult> {
+    const allowForeground = req.foreground === true;
     const base =
       Number.isFinite(this.opts.timeoutMs) && this.opts.timeoutMs > 0
         ? this.opts.timeoutMs
         : DEFAULT_SCREENSHOT_DEADLINE_MS;
-    const totalDeadlineMs = Math.max(1, Math.trunc(Math.min(base, DEFAULT_SCREENSHOT_DEADLINE_MS)));
+    const probeBudgetMs = Math.max(
+      1,
+      Math.trunc(
+        Math.min(
+          base,
+          allowForeground ? DEFAULT_SCREENSHOT_TIMEOUT_MS : DEFAULT_BACKGROUND_SCREENSHOT_TIMEOUT_MS
+        )
+      )
+    );
+    const totalDeadlineMs = Math.max(
+      probeBudgetMs,
+      Math.trunc(
+        Math.min(
+          base,
+          allowForeground ? DEFAULT_SCREENSHOT_DEADLINE_MS : DEFAULT_BACKGROUND_SCREENSHOT_DEADLINE_MS
+        )
+      )
+    );
     const deadlineAt = Date.now() + totalDeadlineMs;
     const remainingMs = (): number => Math.max(0, deadlineAt - Date.now());
-    const throwIfExpired = (): number => {
+    const throwIfExpired = (phase: "prepare" | "capture" = "prepare"): number => {
       const rem = remainingMs();
       if (rem <= 0) {
+        if (!allowForeground && phase === "capture") {
+          throw this.backgroundScreenshotUnavailableError(probeBudgetMs);
+        }
         throw this.timeoutError(
           "take_screenshot",
           totalDeadlineMs,
@@ -2365,19 +2398,21 @@ export class ChromeDevtoolsMcpUpstream {
       return rem;
     };
 
+    let capturePhaseStarted = false;
     const runCapture = async (): Promise<ScreenshotResult> => {
       const pageId = await this.pageIdFor(
         target,
-        Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, throwIfExpired())
+        Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, throwIfExpired("prepare"))
       );
-      // Headful Chrome suspends compositor frame production for background tabs,
-      // causing CDP Page.captureScreenshot to hang indefinitely until the tab is
-      // visible. Bring the target tab to front before capturing.
+      // Background-first policy: never call bringToFront unless foreground: true
+      // was explicitly authorized. Hidden headful Chrome tabs pause compositor
+      // frames; we probe with a tight 4s budget and fail closed with
+      // background_unavailable instead of stealing window/tab focus.
       await this.selectPage(
         target,
         pageId,
-        true,
-        Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, throwIfExpired())
+        allowForeground,
+        Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, throwIfExpired("prepare"))
       );
       const format = normalizeFormat(req.format);
       let overlayInjected = false;
@@ -2386,7 +2421,7 @@ export class ChromeDevtoolsMcpUpstream {
         if (refsToDraw.length === 0) {
           const domCands = await this.scanDomInteractiveNodes(
             pageId,
-            Math.min(DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS, throwIfExpired())
+            Math.min(DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS, throwIfExpired("prepare"))
           );
           refsToDraw = domCands.map((cand, index) => ({
             ref: `@e${index + 1}`,
@@ -2403,7 +2438,7 @@ export class ChromeDevtoolsMcpUpstream {
               function: buildSomOverlayInjectScript(refsToDraw),
               waitForStableDom: false
             },
-            { timeoutMs: Math.min(DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS, throwIfExpired()) }
+            { timeoutMs: Math.min(DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS, throwIfExpired("prepare")) }
           );
           overlayInjected = true;
         } catch {
@@ -2411,8 +2446,9 @@ export class ChromeDevtoolsMcpUpstream {
         }
       }
       let result: McpToolResult;
+      capturePhaseStarted = true;
       try {
-        const shotBudget = Math.min(DEFAULT_SCREENSHOT_TIMEOUT_MS, throwIfExpired());
+        const shotBudget = Math.min(probeBudgetMs, throwIfExpired("capture"));
         result = await this.tool(
           "take_screenshot",
           {
@@ -2423,10 +2459,15 @@ export class ChromeDevtoolsMcpUpstream {
           },
           { timeoutMs: shotBudget }
         );
+      } catch (error) {
+        if (!allowForeground && isTimeoutFailure(error)) {
+          throw this.backgroundScreenshotUnavailableError(probeBudgetMs);
+        }
+        throw error;
       } finally {
         if (overlayInjected) {
           const cleanupBudget = Math.min(1_500, Math.max(250, remainingMs()));
-          const cleanupPromise = this.tool(
+          await this.tool(
             "evaluate_script",
             {
               pageId,
@@ -2438,9 +2479,6 @@ export class ChromeDevtoolsMcpUpstream {
           ).catch(() => {
             /* best-effort overlay removal must never mask capture result or error */
           });
-          if (remainingMs() > 0) {
-            await cleanupPromise;
-          }
         }
       }
       const image = (result.content ?? []).find(
@@ -2493,11 +2531,13 @@ export class ChromeDevtoolsMcpUpstream {
       deadlineTimer = setTimeout(() => {
         this.lastSelectedPageId = undefined;
         reject(
-          this.timeoutError(
-            "take_screenshot",
-            totalDeadlineMs,
-            new McpToolTimeoutError("take_screenshot", totalDeadlineMs)
-          )
+          !allowForeground && capturePhaseStarted
+            ? this.backgroundScreenshotUnavailableError(probeBudgetMs)
+            : this.timeoutError(
+                "take_screenshot",
+                totalDeadlineMs,
+                new McpToolTimeoutError("take_screenshot", totalDeadlineMs)
+              )
         );
       }, totalDeadlineMs);
       deadlineTimer.unref?.();

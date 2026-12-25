@@ -144,6 +144,8 @@ export interface ScreenshotRequest {
   format?: ScreenshotFormat;
   /** Opt-in Set-of-Mark overlay drawing numbered `@eN` boxes during capture (cleaned up in finally; default false). */
   annotate?: boolean;
+  /** Allow bringing the target to the foreground when background capture is unavailable (default false). */
+  foreground?: boolean;
 }
 
 export interface ScreenshotResult {

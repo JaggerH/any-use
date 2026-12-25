@@ -771,7 +771,7 @@ describe("Phase B5: Hard screenshot wall-clock deadline & opt-in Set-of-Mark (--
     await expect(
       upstream.screenshot({ surface: "browser", browser: "chrome", tabId: "7" }, {})
     ).rejects.toMatchObject({
-      code: "wait_timeout",
+      code: "background_unavailable",
       retryable: true,
       sideEffectDelivered: "no"
     });
@@ -843,11 +843,12 @@ describe("Phase B5: Hard screenshot wall-clock deadline & opt-in Set-of-Mark (--
     expect(seq.indexOf("som_inject")).toBeLessThan(seq.indexOf("take_screenshot"));
     expect(seq.indexOf("take_screenshot")).toBeLessThan(seq.indexOf("som_remove"));
 
-    // 3. annotate: true on failure -> STILL removes overlay in finally!
+    // 3. annotate: true on background timeout -> returns background_unavailable, NEVER brings to front, and STILL removes overlay in finally!
     calls.length = 0;
     failShot = true;
     await expect(driver.screenshot(target, { annotate: true })).rejects.toMatchObject({
-      code: "wait_timeout"
+      code: "background_unavailable",
+      sideEffectDelivered: "no"
     });
     const errSeq = calls.map((c) =>
       c.name === "evaluate_script"
@@ -856,7 +857,8 @@ describe("Phase B5: Hard screenshot wall-clock deadline & opt-in Set-of-Mark (--
           : "som_remove"
         : c.name
     );
-    expect(errSeq).toEqual(["select_page", "som_inject", "take_screenshot", "som_remove"]);
+    expect(errSeq).toEqual(["som_inject", "take_screenshot", "som_remove"]);
+    expect(calls.some((c) => c.name === "select_page" && c.args.bringToFront === true)).toBe(false);
 
     await driver.close();
   });

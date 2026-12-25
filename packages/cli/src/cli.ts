@@ -401,8 +401,8 @@ Commands:
   wait <target> [--text <text>] [--gone <text>] [--enabled @e1|<text>] [--selector <css>] [--timeout <ms>] [--json] [--mock]
       Declaratively wait for a condition (including fast DOM CSS selector polling). Never use sleep loops.
 
-  screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--annotate] [--json] [--mock]
-      Capture a screenshot (saved to --out or ./any-use-screenshot.<format>). Pass --annotate for opt-in Set-of-Mark @eN boxes.
+  screenshot <target> [--out <file>] [--full-page] [--format png|jpeg|webp] [--annotate] [--foreground] [--json] [--mock]
+      Capture a screenshot (saved to --out or ./any-use-screenshot.<format>). Background-only by default; pass --foreground only after explicit user approval when a hidden browser tab cannot render offscreen. Pass --annotate for opt-in Set-of-Mark @eN boxes.
 
   session <acquire|release|list|status> [target] [--owner <name>] [--session <id>] [--ttl <ms>] [--foreground] [--json]
       Manage cross-agent session leases for targets. Acquire with --foreground to let
@@ -988,7 +988,8 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
     { name: "out", type: "string" },
     { name: "full-page", type: "boolean" },
     { name: "format", type: "string" },
-    { name: "annotate", type: "boolean" }
+    { name: "annotate", type: "boolean" },
+    { name: "foreground", type: "boolean" }
   ];
   const parsed = parseArgs(argv, specs);
   const json = getBool(parsed, "json");
@@ -1006,6 +1007,7 @@ async function handleScreenshot(io: CliIO, argv: string[]): Promise<number> {
       fullPage: getBool(parsed, "full-page"),
       ...(format !== undefined ? { format: format as "png" | "jpeg" | "webp" } : {}),
       ...(annotate ? { annotate: true } : {}),
+      ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {}),
       sessionId: getString(parsed, "session")
     });
     if (!envelope.ok) return finishFailure(io, envelope, json);

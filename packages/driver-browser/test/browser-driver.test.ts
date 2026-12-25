@@ -556,11 +556,10 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     ]);
     expect(byName("navigate_page").map((call) => call.args)).toEqual([
       { pageId: 2, type: "url", url: "https://example.com/next", timeout: 15_000 },
-      { pageId: 2, type: "url", url: "https://example.com/goto", timeout: 15_000 }
+      { pageId: 2, type: "url", url: "https://example.com/goto", timeout: 15_000 },
+      { pageId: 2, type: "url", url: "https://example.com/new", timeout: 15_000 }
     ]);
-    expect(byName("new_page").map((call) => call.args)).toEqual([
-      { url: "https://example.com/new", timeout: 15_000 }
-    ]);
+    expect(byName("new_page")).toHaveLength(0);
 
     const wait = await driver.wait(target, { text: "Done", timeoutMs: 900 });
     expect(wait).toMatchObject({ satisfied: true, matched: { text: "Done" } });
@@ -582,12 +581,22 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
       width: 1,
       height: 1
     });
-    expect(byName("select_page").at(-1)?.args).toEqual({ pageId: 2, bringToFront: true });
+    expect(byName("select_page").some((call) => call.args.bringToFront === true)).toBe(false);
     expect(byName("take_screenshot")[0]?.args).toEqual({
       pageId: 2,
       format: "png",
       fullPage: true
     });
+
+    const fgShot = await driver.screenshot(target, { fullPage: true, foreground: true });
+    expect(fgShot).toMatchObject({
+      data: TINY_PNG_BASE64,
+      mimeType: "image/png",
+      format: "png",
+      width: 1,
+      height: 1
+    });
+    expect(byName("select_page").at(-1)?.args).toEqual({ pageId: 2, bringToFront: true });
 
     const clickCallsBefore = byName("click").length;
     await expect(
