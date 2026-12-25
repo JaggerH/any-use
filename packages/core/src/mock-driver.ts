@@ -15,6 +15,7 @@ import {
   type WaitResult
 } from "./driver.js";
 import { AnyError } from "./errors.js";
+import { createChallengeError } from "./challenge.js";
 import { AnyRouter, hasSemanticLocator, type SnapshotCacheStore } from "./router.js";
 import { SessionLeaseManager } from "./session.js";
 import { formatTarget, type BrowserTarget, type ParsedTarget, type Surface } from "./target.js";
@@ -146,6 +147,11 @@ export interface CreateMockRouterOptions extends Omit<MockDriverOptions, "surfac
   leaseManager?: SessionLeaseManager;
   snapshotCacheStore?: SnapshotCacheStore;
   security?: import("./security.js").ActSecurityPolicy;
+  challengeWebhookUrl?: string;
+  challengeWebhookHost?: string;
+  challengeWebhookFetch?: typeof fetch;
+  challengeWebhookDedupeMs?: number;
+  challengeWebhookTimeoutMs?: number;
 }
 
 interface ResolvedElement {
@@ -598,18 +604,20 @@ export class MockDriver implements AnyDriver {
     return { ref, key: entry.key, node, entryId: entry.id };
   }
 
-  private challengeError(): AnyError {
-    return new AnyError("challenge_detected", "Human verification / CAPTCHA challenge detected.", {
-      retryable: false,
-      sideEffectDelivered: "no",
-      hint: "Do not try to bypass the challenge. Ask the user to complete it manually, then take a fresh snapshot."
+  private challengeError(page?: BrowserPageState): AnyError {
+    return createChallengeError("Human verification / CAPTCHA challenge detected.", {
+      provider: "text_challenge",
+      signal: "mock:challenge",
+      url: page?.url ?? "",
+      title: page?.title ?? "",
+      target: page?.target ?? ""
     });
   }
 
   private resolveChecked(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest): ResolvedElement {
     const resolved = this.resolveElement(world, target, req, true) as ResolvedElement;
     if (page.kind === "browser" && page.challenge) {
-      throw this.challengeError();
+      throw this.challengeError(page);
     }
     if (page.kind === "browser" && page.overlayVisible && resolved.key !== "accept-cookies") {
       throw new AnyError(
@@ -1451,7 +1459,12 @@ export function createMockRouter(options: CreateMockRouterOptions = {}): AnyRout
     leaseManager: options.leaseManager,
     now: options.now,
     snapshotCacheStore: options.snapshotCacheStore,
-    ...(options.security !== undefined ? { security: options.security } : {})
+    ...(options.security !== undefined ? { security: options.security } : {}),
+    ...(options.challengeWebhookUrl !== undefined ? { challengeWebhookUrl: options.challengeWebhookUrl } : {}),
+    ...(options.challengeWebhookHost !== undefined ? { challengeWebhookHost: options.challengeWebhookHost } : {}),
+    ...(options.challengeWebhookFetch !== undefined ? { challengeWebhookFetch: options.challengeWebhookFetch } : {}),
+    ...(options.challengeWebhookDedupeMs !== undefined ? { challengeWebhookDedupeMs: options.challengeWebhookDedupeMs } : {}),
+    ...(options.challengeWebhookTimeoutMs !== undefined ? { challengeWebhookTimeoutMs: options.challengeWebhookTimeoutMs } : {})
   });
   const store = options.store ?? new MemoryMockStateStore();
   router.registerDriver(new MockDriver({

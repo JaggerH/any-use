@@ -1,9 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { SnapshotView, AnyEnvelope } from "./envelope.js";
-import { toErrorEnvelope } from "./errors.js";
-import { AnyError } from "./errors.js";
-import type { AnyErrorCode } from "./errors.js";
+import type { SnapshotView, AnyEnvelope, AnyFailureEnvelope } from "./envelope.js";
+import { toErrorEnvelope, AnyError } from "./errors.js";
+import type { AnyErrorCode, AnyErrorPayload } from "./errors.js";
+import { ChallengeWebhookNotifier, normalizeChallengeWebhookUrl } from "./challenge.js";
 import { assertActSecurity, type ActSecurityPolicy } from "./security.js";
 import { ACT_KINDS } from "./driver.js";
 import type {
@@ -166,6 +166,16 @@ export interface AnyRouterOptions {
   snapshotCacheMaxEntriesPerTarget?: number;
   /** Optional policy gating high-risk act primitives (`eval`/`upload`). Omit for permissive local use. */
   security?: ActSecurityPolicy;
+  /** Optional L0 HTTP(S) webhook URL notified (fire-and-forget, 3s timeout, 30s dedupe) on challenge_detected. */
+  challengeWebhookUrl?: string;
+  /** Optional host label sent in challenge webhook payloads (defaults to OS hostname or remote host). */
+  challengeWebhookHost?: string;
+  /** Optional fetch implementation for challenge webhook POSTs (injectable for tests). */
+  challengeWebhookFetch?: typeof fetch;
+  /** Optional debounce window in ms for challenge webhook notifications (default: 30000). */
+  challengeWebhookDedupeMs?: number;
+  /** Optional timeout in ms for challenge webhook POSTs (default: 3000). */
+  challengeWebhookTimeoutMs?: number;
 }
 
 export const MAX_BATCH_STEPS = 20;
@@ -273,7 +283,9 @@ export class AnyRouter {
   private readonly security: ActSecurityPolicy | undefined;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly challengeNotifier?: ChallengeWebhookNotifier;
   private remoteTargetsProvider?: RemoteTargetsProvider;
+  readonly challengeWebhookUrl?: string;
   readonly sessions: SessionLeaseManager;
 
   constructor(options: AnyRouterOptions = {}) {
@@ -292,6 +304,37 @@ export class AnyRouter {
         now: this.now
       });
     this.security = options.security;
+    const webhookUrl = normalizeChallengeWebhookUrl(options.challengeWebhookUrl);
+    if (webhookUrl !== undefined) {
+      this.challengeWebhookUrl = webhookUrl;
+      this.challengeNotifier = new ChallengeWebhookNotifier({
+        url: webhookUrl,
+        now: this.now,
+        ...(options.challengeWebhookHost !== undefined ? { host: options.challengeWebhookHost } : {}),
+        ...(options.challengeWebhookFetch !== undefined ? { fetch: options.challengeWebhookFetch } : {}),
+        ...(options.challengeWebhookDedupeMs !== undefined ? { dedupeMs: options.challengeWebhookDedupeMs } : {}),
+        ...(options.challengeWebhookTimeoutMs !== undefined ? { timeoutMs: options.challengeWebhookTimeoutMs } : {})
+      });
+    }
+  }
+
+  private handleError(error: unknown, target?: string): AnyFailureEnvelope {
+    const envelope = toErrorEnvelope(error, target);
+    if (envelope.error.code === "challenge_detected") {
+      if (target !== undefined) {
+        const details = isRecord(envelope.error.details) ? { ...envelope.error.details } : undefined;
+        if (details !== undefined && (typeof details.target !== "string" || details.target === "")) {
+          details.target = target;
+          envelope.error = { ...envelope.error, details };
+        }
+      }
+      this.notifyChallenge(envelope.error, target);
+    }
+    return envelope;
+  }
+
+  private notifyChallenge(payload: AnyErrorPayload, target?: string): void {
+    this.challengeNotifier?.notify(payload, target);
   }
 
   registerDriver(driver: AnyDriver): this {
@@ -574,7 +617,7 @@ export class AnyRouter {
       if (Object.keys(local.unavailable).length > 0) data.unavailable = local.unavailable;
       return { ok: true, data };
     } catch (error) {
-      return toErrorEnvelope(error);
+      return this.handleError(error);
     }
   }
 
@@ -647,7 +690,7 @@ export class AnyRouter {
         snapshot: view
       };
     } catch (error) {
-      return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
+      return this.handleError(error, parsed !== undefined ? formatTarget(parsed) : undefined);
     }
   }
 
@@ -683,7 +726,7 @@ export class AnyRouter {
         // Never leave a potentially stale tree cached after a dispatched write.
         this.snapshotCache.invalidate(formatTarget(parsed));
       }
-      return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
+      return this.handleError(error, parsed !== undefined ? formatTarget(parsed) : undefined);
     }
   }
 
@@ -795,7 +838,7 @@ export class AnyRouter {
       if (dispatched && parsed !== undefined) {
         this.snapshotCache.invalidate(formatTarget(parsed));
       }
-      return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
+      return this.handleError(error, parsed !== undefined ? formatTarget(parsed) : undefined);
     }
   }
 
@@ -822,7 +865,11 @@ export class AnyRouter {
         parsed.remote !== undefined &&
         this.remoteTargetsProvider?.batch !== undefined
       ) {
-        return await this.remoteTargetsProvider.batch(canonical, req);
+        const remoteEnvelope = await this.remoteTargetsProvider.batch(canonical, req);
+        if (!remoteEnvelope.ok && remoteEnvelope.error.code === "challenge_detected") {
+          this.notifyChallenge(remoteEnvelope.error, canonical);
+        }
+        return remoteEnvelope;
       }
       const stopOnError = req.stopOnError !== false;
       const postSnapshotMode: BatchPostSnapshotMode = req.postSnapshot ?? "final";
@@ -881,6 +928,30 @@ export class AnyRouter {
             durationMs
           });
         } else {
+          if (envelope.error.code === "challenge_detected") {
+            // Never continue blind execution or take post-snapshots once a human
+            // verification challenge is hit; surface challenge_detected immediately.
+            const details = isRecord(envelope.error.details)
+              ? {
+                  ...envelope.error.details,
+                  batchStepIndex: index,
+                  batchCompleted: completed,
+                  batchTotal: req.steps.length
+                }
+              : {
+                  batchStepIndex: index,
+                  batchCompleted: completed,
+                  batchTotal: req.steps.length
+                };
+            return {
+              ok: false,
+              target: canonical,
+              error: {
+                ...envelope.error,
+                details
+              }
+            };
+          }
           results.push({ index, op: step.op, ok: false, error: envelope.error, durationMs });
           if (stopOnError) {
             stoppedEarly = true;
@@ -904,6 +975,13 @@ export class AnyRouter {
             noCache: true,
             ...(req.sessionId !== undefined ? { sessionId: req.sessionId } : {})
           });
+          if (!snapEnv.ok && snapEnv.error.code === "challenge_detected") {
+            return {
+              ok: false,
+              target: canonical,
+              error: snapEnv.error
+            };
+          }
           if (snapEnv.ok && snapEnv.snapshot !== undefined) {
             finalSnapshot = snapEnv.snapshot;
           }
@@ -923,7 +1001,7 @@ export class AnyRouter {
         ...(finalSnapshot !== undefined ? { snapshot: finalSnapshot } : {})
       };
     } catch (error) {
-      return toErrorEnvelope(
+      return this.handleError(
         error,
         parsed !== undefined ? formatTarget(parsed) : undefined,
       );
@@ -1006,7 +1084,7 @@ export class AnyRouter {
       const result = await driver.screenshot(parsed, effectiveReq);
       return { ok: true, target: canonical, data: result };
     } catch (error) {
-      return toErrorEnvelope(error, parsed !== undefined ? formatTarget(parsed) : undefined);
+      return this.handleError(error, parsed !== undefined ? formatTarget(parsed) : undefined);
     }
   }
 
@@ -1067,7 +1145,7 @@ export class AnyRouter {
           });
       }
     } catch (error) {
-      return toErrorEnvelope(error, targetForError);
+      return this.handleError(error, targetForError);
     }
   }
 

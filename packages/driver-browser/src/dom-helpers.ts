@@ -29,6 +29,13 @@ export interface DomInteractiveCandidate {
   tagName?: string;
 }
 
+export interface DomChallengeDetection {
+  provider: string;
+  signal: string;
+  url?: string;
+  title?: string;
+}
+
 export type DomActionHint =
   | "click"
   | "dblclick"
@@ -658,6 +665,298 @@ const SCROLL_AND_CENTER_SNIPPET = `
   };
 `;
 
+const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
+  const detectVisibleChallenge = (preCollectedElements) => {
+    const pageUrl =
+      typeof location === "object" && location && typeof location.href === "string"
+        ? location.href
+        : "";
+    const pageTitle =
+      typeof document === "object" && document && typeof document.title === "string"
+        ? document.title
+        : "";
+    const makeResult = (provider, signal) => ({
+      provider,
+      signal,
+      url: pageUrl,
+      title: pageTitle
+    });
+    const getAttr = (el, name) =>
+      el && typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
+    const hasAttr = (el, name) =>
+      el && typeof el.hasAttribute === "function"
+        ? el.hasAttribute(name)
+        : getAttr(el, name) !== null;
+    const getClassStr = (el) => {
+      if (!el) return "";
+      if (typeof el.className === "string") return el.className;
+      const attr = getAttr(el, "class");
+      return typeof attr === "string" ? attr : "";
+    };
+    const hasClass = (cls, token) => {
+      if (!cls) return false;
+      const parts = cls.split(/\\s+/);
+      for (let i = 0; i < parts.length; i += 1) {
+        if (parts[i] === token) return true;
+      }
+      return false;
+    };
+    const getParentNode = (el) => {
+      if (!el) return null;
+      if (el.parentElement) return el.parentElement;
+      if (typeof el.getRootNode === "function") {
+        const root = el.getRootNode();
+        if (root && root.host) return root.host;
+      }
+      return null;
+    };
+    const isNotCssHidden = (el) => {
+      if (!el || el.isConnected === false) return false;
+      let cur = el;
+      let depth = 0;
+      while (cur && depth < 16) {
+        if (typeof cur.hasAttribute === "function" && cur.hasAttribute("hidden")) return false;
+        const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(cur) : null;
+        if (st) {
+          if (st.display === "none" || st.visibility === "hidden") return false;
+          const op = parseFloat(st.opacity || "1");
+          if (!Number.isNaN(op) && op <= 0) return false;
+        }
+        if (cur === document.body || cur === document.documentElement) break;
+        cur = getParentNode(cur);
+        depth += 1;
+      }
+      return true;
+    };
+    const isVisibleBox = (el) => {
+      if (!isNotCssHidden(el)) return false;
+      const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      if (!rect) return false;
+      return rect.width >= 20 && rect.height >= 20;
+    };
+    const isInsideRecaptchaBadge = (el) => {
+      let cur = el;
+      let depth = 0;
+      while (cur && depth < 12) {
+        if (hasClass(getClassStr(cur), "grecaptcha-badge")) return true;
+        if (cur === document.body || cur === document.documentElement) break;
+        cur = getParentNode(cur);
+        depth += 1;
+      }
+      return false;
+    };
+    const isInvisibleRecaptchaIframe = (srcLower) =>
+      srcLower.includes("size=invisible") && !srcLower.includes("bframe");
+
+    let elements = preCollectedElements;
+    if (!Array.isArray(elements)) {
+      elements = [];
+      const root = document.body || document.documentElement;
+      if (root) {
+        const stack = [root];
+        const CHALLENGE_SCAN_LIMIT = 10000;
+        while (stack.length > 0 && elements.length < CHALLENGE_SCAN_LIMIT) {
+          const cur = stack.pop();
+          if (!cur || cur.nodeType !== 1) continue;
+          elements.push(cur);
+          if (cur.shadowRoot && cur.shadowRoot.children) {
+            const sKids = Array.from(cur.shadowRoot.children);
+            for (let i = sKids.length - 1; i >= 0; i -= 1) stack.push(sKids[i]);
+          }
+          if (cur.children) {
+            const kids = Array.from(cur.children);
+            for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < elements.length; i += 1) {
+      const el = elements[i];
+      if (!el || el.nodeType !== 1) continue;
+      const tag = (el.tagName || "").toUpperCase();
+      const id = String(el.id || getAttr(el, "id") || "");
+      const cls = getClassStr(el);
+      const clsLower = cls.toLowerCase();
+
+      // Full-page Cloudflare/WAF interstitial markers (require not CSS-hidden).
+      if (id === "challenge-running" && isNotCssHidden(el)) {
+        return makeResult("cloudflare_turnstile", "#challenge-running");
+      }
+      if (id === "challenge-stage" && isNotCssHidden(el)) {
+        return makeResult("cloudflare_turnstile", "#challenge-stage");
+      }
+      if (id === "cf-challenge-running" && isNotCssHidden(el)) {
+        return makeResult("cloudflare_turnstile", "#cf-challenge-running");
+      }
+
+      if (tag === "IFRAME") {
+        const src = String(getAttr(el, "src") || "");
+        const srcLower = src.toLowerCase();
+        const titleAttr = String(getAttr(el, "title") || "");
+
+        // cloudflare_turnstile
+        if (srcLower.includes("challenges.cloudflare.com") && isVisibleBox(el)) {
+          return makeResult("cloudflare_turnstile", 'iframe[src*="challenges.cloudflare.com"]');
+        }
+        if (srcLower.includes("turnstile") && isVisibleBox(el)) {
+          return makeResult("cloudflare_turnstile", 'iframe[src*="turnstile"]');
+        }
+
+        // recaptcha (exclude invisible v3 badge & size=invisible anchor)
+        if (!isInsideRecaptchaBadge(el) && !isInvisibleRecaptchaIframe(srcLower)) {
+          if (srcLower.includes("google.com/recaptcha") && isVisibleBox(el)) {
+            return makeResult("recaptcha", 'iframe[src*="google.com/recaptcha"]');
+          }
+          if (srcLower.includes("recaptcha.net") && isVisibleBox(el)) {
+            return makeResult("recaptcha", 'iframe[src*="recaptcha.net"]');
+          }
+          if (/recaptcha/i.test(titleAttr) && isVisibleBox(el)) {
+            return makeResult("recaptcha", 'iframe[title*="reCAPTCHA" i]');
+          }
+        }
+
+        // hcaptcha
+        if (srcLower.includes("hcaptcha.com") && isVisibleBox(el)) {
+          return makeResult("hcaptcha", 'iframe[src*="hcaptcha.com"]');
+        }
+        if (hasAttr(el, "data-hcaptcha-widget-id") && isVisibleBox(el)) {
+          return makeResult("hcaptcha", "iframe[data-hcaptcha-widget-id]");
+        }
+
+        // geetest
+        if (srcLower.includes("geetest.com") && isVisibleBox(el)) {
+          return makeResult("geetest", 'iframe[src*="geetest.com"]');
+        }
+
+        // tcaptcha
+        if (srcLower.includes("captcha.gtimg.com") && isVisibleBox(el)) {
+          return makeResult("tcaptcha", 'iframe[src*="captcha.gtimg.com"]');
+        }
+        if (srcLower.includes("ssl.captcha.qq.com") && isVisibleBox(el)) {
+          return makeResult("tcaptcha", 'iframe[src*="ssl.captcha.qq.com"]');
+        }
+        if (srcLower.includes("tcaptcha") && isVisibleBox(el)) {
+          return makeResult("tcaptcha", 'iframe[src*="tcaptcha"]');
+        }
+
+        // aliyun_slider
+        if (srcLower.includes("punish") && isVisibleBox(el)) {
+          return makeResult("aliyun_slider", 'iframe[src*="punish"]');
+        }
+        if (srcLower.includes("aliyun") && srcLower.includes("captcha") && isVisibleBox(el)) {
+          return makeResult("aliyun_slider", 'iframe[src*="aliyun"][src*="captcha"]');
+        }
+      }
+
+      // Widget / container / modal markers (require strict >= 20x20 visibility).
+      if (hasClass(cls, "cf-turnstile") && isVisibleBox(el)) {
+        return makeResult("cloudflare_turnstile", ".cf-turnstile");
+      }
+      if (id.startsWith("cf-chl-widget") && isVisibleBox(el)) {
+        return makeResult("cloudflare_turnstile", '[id^="cf-chl-widget"]');
+      }
+      if (
+        hasClass(cls, "g-recaptcha") &&
+        !isInsideRecaptchaBadge(el) &&
+        String(getAttr(el, "data-size") || "").toLowerCase() !== "invisible" &&
+        isVisibleBox(el)
+      ) {
+        return makeResult("recaptcha", ".g-recaptcha");
+      }
+      if (hasClass(cls, "h-captcha") && isVisibleBox(el)) {
+        return makeResult("hcaptcha", ".h-captcha");
+      }
+      if (hasClass(cls, "geetest_panel") && isVisibleBox(el)) {
+        return makeResult("geetest", ".geetest_panel");
+      }
+      if (hasClass(cls, "geetest_popup_box") && isVisibleBox(el)) {
+        return makeResult("geetest", ".geetest_popup_box");
+      }
+      if (hasClass(cls, "geetest_radar_btn") && isVisibleBox(el)) {
+        return makeResult("geetest", ".geetest_radar_btn");
+      }
+      if (hasClass(cls, "geetest_widget") && isVisibleBox(el)) {
+        return makeResult("geetest", ".geetest_widget");
+      }
+      if (hasClass(cls, "geetest_box") && isVisibleBox(el)) {
+        return makeResult("geetest", ".geetest_box");
+      }
+      if (id === "tcaptcha_iframe" && isVisibleBox(el)) {
+        return makeResult("tcaptcha", "#tcaptcha_iframe");
+      }
+      if (id === "tcaptcha_transform_dy" && isVisibleBox(el)) {
+        return makeResult("tcaptcha", "#tcaptcha_transform_dy");
+      }
+      if (id === "nc_1_n1z" && isVisibleBox(el)) {
+        return makeResult("aliyun_slider", "#nc_1_n1z");
+      }
+      if (hasClass(cls, "nc-container") && isVisibleBox(el)) {
+        return makeResult("aliyun_slider", ".nc-container");
+      }
+      if (hasClass(cls, "nc_wrapper") && isVisibleBox(el)) {
+        return makeResult("aliyun_slider", ".nc_wrapper");
+      }
+      if (hasClass(cls, "baxia-dialog") && isVisibleBox(el)) {
+        return makeResult("aliyun_slider", ".baxia-dialog");
+      }
+      if (hasClass(cls, "sufei-dialog") && isVisibleBox(el)) {
+        return makeResult("aliyun_slider", ".sufei-dialog");
+      }
+      if (hasClass(cls, "yidun_popup") && isVisibleBox(el)) {
+        return makeResult("yidun_or_slider", ".yidun_popup");
+      }
+      if (hasClass(cls, "yidun_modal") && isVisibleBox(el)) {
+        return makeResult("yidun_or_slider", ".yidun_modal");
+      }
+      if (hasClass(cls, "secsdk-captcha-drag-wrapper") && isVisibleBox(el)) {
+        return makeResult("yidun_or_slider", ".secsdk-captcha-drag-wrapper");
+      }
+      if (clsLower.includes("captcha-verify") && isVisibleBox(el)) {
+        return makeResult("yidun_or_slider", '[class*="captcha-verify"]');
+      }
+      if (clsLower.includes("captcha-modal") && isVisibleBox(el)) {
+        return makeResult("yidun_or_slider", '[class*="captcha-modal"]');
+      }
+      if (clsLower.includes("verify-slider") && isVisibleBox(el)) {
+        return makeResult("yidun_or_slider", '[class*="verify-slider"]');
+      }
+    }
+
+    if (pageTitle) {
+      const titleMatch = /(just a moment|attention required|checking your browser|ddos protection|security check|verify (?:that )?you are (?:a )?human|prove (?:that )?you are (?:a )?human|human verification|bot verification|are you a robot|turnstile|hcaptcha|recaptcha|captcha|正在验证您的浏览器|请完成验证|安全验证|人机验证|行为验证|验证您是真人)/i.exec(pageTitle);
+      if (titleMatch) {
+        const m = titleMatch[0];
+        const ml = m.toLowerCase();
+        const provider =
+          ml.includes("just a moment") ||
+          ml.includes("attention required") ||
+          ml.includes("checking your browser") ||
+          ml.includes("ddos protection") ||
+          ml.includes("turnstile") ||
+          ml.includes("正在验证您的浏览器")
+            ? "cloudflare_turnstile"
+            : ml.includes("recaptcha")
+              ? "recaptcha"
+              : ml.includes("hcaptcha")
+                ? "hcaptcha"
+                : "text_challenge";
+        return makeResult(provider, "title:" + m);
+      }
+    }
+
+    return null;
+  };
+`;
+
+/** Standalone read-only DOM challenge detection script (also piggybacked into snapshot scan). */
+export function buildDomChallengeCheckScript(): string {
+  return `() => {
+  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}
+  return { ok: true, challenge: detectVisibleChallenge() };
+}`;
+}
+
 function buildLocatorPreamble(target: string | DomTargetLocator, actionHint: DomActionHint): string {
   const locator = normalizeTargetLocator(target);
   const selectorLine =
@@ -665,9 +964,14 @@ function buildLocatorPreamble(target: string | DomTargetLocator, actionHint: Dom
   return `${selectorLine}  const locator = ${JSON.stringify(locator)};
   const actionHint = ${JSON.stringify(actionHint)};
   ${RESOLVE_TARGET_SNIPPET}
+  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}
   const found = resolveTarget(locator, actionHint);
   if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };
-  if (!found.el) return { ok: false, reason: "not_found" };`;
+  if (!found.el) {
+    const blockedChallenge = detectVisibleChallenge();
+    if (blockedChallenge) return { ok: false, reason: "challenge_detected", challenge: blockedChallenge };
+    return { ok: false, reason: "not_found" };
+  }`;
 }
 
 /**
@@ -850,8 +1154,17 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     return clip(base, 120);
   };
 
+  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}
+
+  const pageMeta = {
+    url: typeof location === "object" && location && typeof location.href === "string" ? location.href : "",
+    title: typeof document === "object" && document && typeof document.title === "string" ? document.title : ""
+  };
   const root = document.body || document.documentElement;
-  if (!root) return { ok: true, items: [] };
+  if (!root) {
+    const challenge = detectVisibleChallenge([]);
+    return { ok: true, items: [], challenge, pageMeta };
+  }
 
   const all = [];
   const stack = [root];
@@ -866,6 +1179,13 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     }
     const kids = getChildren(cur);
     for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+
+  // Piggyback read-only visible challenge detection on the single snapshot DOM pass
+  // (zero extra round-trip). Abort before stamping data-any-ref if a challenge is active.
+  const challenge = detectVisibleChallenge(all);
+  if (challenge !== null) {
+    return { ok: true, items: [], challenge, pageMeta };
   }
 
   // Clear stale data-any-ref markers so refs map 1:1 to this snapshot.
@@ -997,7 +1317,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     items.push(entry);
   }
 
-  return { ok: true, items };
+  return { ok: true, items, challenge: null, pageMeta };
 }`;
 }
 
@@ -1044,7 +1364,7 @@ ${buildLocatorPreamble(target, action)}
     if (typeof el.focus === "function") {
       try { el.focus({ preventScroll: true }); } catch { el.focus(); }
     }
-    return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "" };
+    return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
   }
   if (action === "hover") {
     dispatchPointer("pointerover");
@@ -1052,7 +1372,7 @@ ${buildLocatorPreamble(target, action)}
     dispatchMouse("mouseover", 0);
     dispatchMouse("mouseenter", 0);
     dispatchMouse("mousemove", 0);
-    return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "" };
+    return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
   }
   const performClick = (detail) => {
     dispatchPointer("pointerdown");
@@ -1073,19 +1393,20 @@ ${buildLocatorPreamble(target, action)}
     performClick(2);
     dispatchMouse("dblclick", 2);
   }
-  return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "" };
+  return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
 }`;
 }
 
 export function buildElementFocusScript(): string {
   return `(el) => {
+  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}
   if (!el) return { ok: false, reason: "not_found" };
   ${SCROLL_AND_CENTER_SNIPPET}
   const box = scrollAndCenter(el);
   if (typeof el.focus === "function") {
     try { el.focus({ preventScroll: true }); } catch { el.focus(); }
   }
-  return { ok: true, action: "focus", x: box.x, y: box.y, tagName: el.tagName || "" };
+  return { ok: true, action: "focus", x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
 }`;
 }
 
@@ -1101,7 +1422,7 @@ export function buildDomFillScript(
   options: DomFillScriptOptions = {}
 ): string {
   const header = target === null
-    ? `(rootEl) => {\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
+    ? `(rootEl) => {\n  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
     : `() => {\n${buildLocatorPreamble(target, mode)}\n  const el = found.el;`;
 
   return `${header}
@@ -1174,7 +1495,8 @@ export function buildDomFillScript(
       kind: "input",
       verified: actual === nextValue,
       length: actual.length,
-      tagName: target.tagName || ""
+      tagName: target.tagName || "",
+      challenge: detectVisibleChallenge()
     };
   }
 
@@ -1259,7 +1581,8 @@ export function buildDomFillScript(
           verified: pastePrevented || textReflectsExpected(afterPaste),
           usedFallback: false,
           length: afterPaste.length,
-          tagName: target.tagName || ""
+          tagName: target.tagName || "",
+          challenge: detectVisibleChallenge()
         };
       }
     } catch {}
@@ -1298,7 +1621,8 @@ export function buildDomFillScript(
       verified: textReflectsExpected(afterBi) || afterBi !== beforeText,
       usedFallback: false,
       length: afterBi.length,
-      tagName: target.tagName || ""
+      tagName: target.tagName || "",
+      challenge: detectVisibleChallenge()
     };
   }
 
@@ -1358,7 +1682,8 @@ export function buildDomFillScript(
     verified: textReflectsExpected(finalText),
     usedFallback,
     length: finalText.length,
-    tagName: target.tagName || ""
+    tagName: target.tagName || "",
+    challenge: detectVisibleChallenge()
   };
 }`;
 }
@@ -1368,7 +1693,7 @@ export function buildDomSelectScript(
   value: string
 ): string {
   const header = target === null
-    ? `(rootEl) => {\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
+    ? `(rootEl) => {\n  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
     : `() => {\n${buildLocatorPreamble(target, "select")}\n  const el = found.el;`;
 
   return `${header}
@@ -1386,7 +1711,7 @@ export function buildDomSelectScript(
       el.selected = true;
       parentSelect.value = el.value;
       emitEvents(parentSelect);
-      return { ok: true, kind: "native_option", value: el.value, label: (el.textContent || "").trim() };
+      return { ok: true, kind: "native_option", value: el.value, label: (el.textContent || "").trim(), challenge: detectVisibleChallenge() };
     }
   }
   const selectEl = tag === "SELECT" ? el : (typeof el.querySelector === "function" ? el.querySelector("select") : null);
@@ -1403,7 +1728,7 @@ export function buildDomSelectScript(
     selectEl.value = matched.value;
     matched.selected = true;
     emitEvents(selectEl);
-    return { ok: true, kind: "native_select", value: matched.value, label: (matched.textContent || "").trim() };
+    return { ok: true, kind: "native_select", value: matched.value, label: (matched.textContent || "").trim(), challenge: detectVisibleChallenge() };
   }
   if (desired.trim() !== "" && typeof el.querySelectorAll === "function") {
     const wanted = desired.trim();
@@ -1415,11 +1740,11 @@ export function buildDomSelectScript(
     if (match) {
       scrollAndCenter(match);
       if (typeof match.click === "function") match.click();
-      return { ok: true, kind: "custom_option", label: (match.textContent || "").trim() };
+      return { ok: true, kind: "custom_option", label: (match.textContent || "").trim(), challenge: detectVisibleChallenge() };
     }
   }
   if (typeof el.click === "function") el.click();
-  return { ok: true, kind: "custom_click", tagName: el.tagName || "" };
+  return { ok: true, kind: "custom_click", tagName: el.tagName || "", challenge: detectVisibleChallenge() };
 }`;
 }
 
@@ -1428,7 +1753,7 @@ export function buildDomToggleScript(
   desired: boolean
 ): string {
   const header = target === null
-    ? `(rootEl) => {\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
+    ? `(rootEl) => {\n  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
     : `() => {\n${buildLocatorPreamble(target, desired ? "check" : "uncheck")}\n  const el = found.el;`;
 
   return `${header}
@@ -1450,7 +1775,7 @@ export function buildDomToggleScript(
   };
   const before = readChecked();
   if (before === desired) {
-    return { ok: true, changed: false, checked: before, tagName: el.tagName || "" };
+    return { ok: true, changed: false, checked: before, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
   }
   if (typeof el.click === "function") {
     el.click();
@@ -1464,7 +1789,7 @@ export function buildDomToggleScript(
     input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
     after = Boolean(input.checked);
   }
-  return { ok: true, changed: before !== after || before !== desired, checked: after, tagName: el.tagName || "" };
+  return { ok: true, changed: before !== after || before !== desired, checked: after, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
 }`;
 }
 

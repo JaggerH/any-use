@@ -26,7 +26,8 @@ import {
   type WaitResult
 } from "@any-use/core";
 import {
-  assertNoChallenge,
+  assertNoChallengeWithContext,
+  challengeError,
   findField,
   imageDimensions,
   isRecord,
@@ -59,6 +60,7 @@ import {
   buildSelectorPointerActionScript,
   buildSomOverlayInjectScript,
   buildSomOverlayRemoveScript,
+  type DomChallengeDetection,
   type DomInteractiveCandidate,
   type DomTargetLocator,
   type SomAnnotateRef
@@ -864,6 +866,7 @@ export class ChromeDevtoolsMcpUpstream {
   private readonly uploadDirs: readonly string[];
   private lastSelectedPageId?: number;
   private pageMeta = new Map<string, string>();
+  private pageInfoById = new Map<number, { title?: string; url?: string }>();
   private clickAtAvailable: boolean | undefined;
   private uploadMarkerSeq = 0;
 
@@ -937,6 +940,7 @@ export class ChromeDevtoolsMcpUpstream {
     this.lastSelectedPageId = undefined;
     this.clickAtAvailable = undefined;
     this.pageMeta.clear();
+    this.pageInfoById.clear();
     if (owned !== undefined) {
       try { await owned.close(); } catch { /* already gone */ }
     }
@@ -965,12 +969,104 @@ export class ChromeDevtoolsMcpUpstream {
     return `browser:${this.opts.browser}:${pageId}`;
   }
 
+  private rememberPageInfo(pageId: number, info: { title?: string; url?: string }): void {
+    const prev = this.pageInfoById.get(pageId) ?? {};
+    const title = info.title !== undefined && info.title !== "" ? info.title : prev.title;
+    const url = info.url !== undefined && info.url !== "" ? info.url : prev.url;
+    if (title !== undefined || url !== undefined) {
+      this.pageInfoById.set(pageId, {
+        ...(title !== undefined ? { title } : {}),
+        ...(url !== undefined ? { url } : {})
+      });
+    }
+  }
+
+  private parseDomChallenge(raw: unknown): DomChallengeDetection | null {
+    if (!isRecord(raw)) return null;
+    const provider = str(raw.provider);
+    const signal = str(raw.signal);
+    if (provider === undefined || signal === undefined) return null;
+    return {
+      provider,
+      signal,
+      ...(typeof raw.url === "string" ? { url: raw.url } : {}),
+      ...(typeof raw.title === "string" ? { title: raw.title } : {})
+    };
+  }
+
+  private extractPageContext(
+    pageId: number,
+    result?: McpToolResult,
+    fallbackUrl?: string,
+    fallbackTitle?: string
+  ): { target: string; url: string; title: string } {
+    let url: string | undefined;
+    let title: string | undefined;
+    if (result !== undefined) {
+      const data = mcpData(result);
+      if (isRecord(data)) {
+        url = str(data.url);
+        title = str(data.title);
+      }
+      if (url === undefined || title === undefined) {
+        const pages = this.parsePagesResult(result);
+        const match = pages.find((page) => page.pageId === pageId) ?? pages.find((page) => page.selected);
+        if (match !== undefined) {
+          url = url ?? match.url;
+          title = title ?? match.title;
+        }
+      }
+      this.rememberPageInfo(pageId, {
+        ...(url !== undefined ? { url } : {}),
+        ...(title !== undefined ? { title } : {})
+      });
+    }
+    const cached = this.pageInfoById.get(pageId);
+    return {
+      target: this.pageTarget(pageId),
+      url: url ?? fallbackUrl ?? cached?.url ?? "",
+      title: title ?? fallbackTitle ?? cached?.title ?? ""
+    };
+  }
+
+  private assertNoToolChallenge(
+    pageId: number,
+    result: McpToolResult,
+    extraParts?: unknown[],
+    fallbackUrl?: string,
+    fallbackTitle?: string
+  ): void {
+    const ctx = this.extractPageContext(pageId, result, fallbackUrl, fallbackTitle);
+    assertNoChallengeWithContext(ctx, ctx.title, ctx.url, mcpText(result), ...(extraParts ?? []));
+  }
+
+  private throwDomChallenge(pageId: number, challenge: DomChallengeDetection): never {
+    const cached = this.pageInfoById.get(pageId);
+    const url = challenge.url !== undefined && challenge.url !== "" ? challenge.url : (cached?.url ?? "");
+    const title = challenge.title !== undefined && challenge.title !== "" ? challenge.title : (cached?.title ?? "");
+    this.rememberPageInfo(pageId, { url, title });
+    throw challengeError(
+      `Human-verification challenge detected (${challenge.provider}: ${challenge.signal}).`,
+      {
+        provider: challenge.provider,
+        signal: challenge.signal,
+        url,
+        title,
+        target: this.pageTarget(pageId)
+      }
+    );
+  }
+
   private observePageResult(pageId: number, result: McpToolResult): void {
     const data = mcpData(result);
     if (!isRecord(data)) return;
     const url = str(data.url);
     const title = str(data.title);
     if (url === undefined && title === undefined) return;
+    this.rememberPageInfo(pageId, {
+      ...(url !== undefined ? { url } : {}),
+      ...(title !== undefined ? { title } : {})
+    });
     const key = String(pageId);
     const next = `${title ?? ""}|${url ?? ""}`;
     const previous = this.pageMeta.get(key);
@@ -1144,6 +1240,10 @@ export class ChromeDevtoolsMcpUpstream {
     for (const page of pages) {
       this.pageIdByTab.set(page.id, page.pageId);
       this.pageIdByTab.set(String(page.pageId), page.pageId);
+      this.rememberPageInfo(page.pageId, {
+        ...(page.title !== undefined ? { title: page.title } : {}),
+        ...(page.url !== undefined ? { url: page.url } : {})
+      });
       const key = String(page.id);
       const fingerprint = `${page.title ?? ""}|${page.url ?? ""}`;
       const previous = this.pageMeta.get(key);
@@ -1243,7 +1343,7 @@ export class ChromeDevtoolsMcpUpstream {
   private async scanDomInteractiveNodes(
     pageId: number,
     timeoutMs: number = DEFAULT_DOM_SCAN_TIMEOUT_MS
-  ): Promise<DomInteractiveCandidate[]> {
+  ): Promise<{ items: DomInteractiveCandidate[]; challenge: DomChallengeDetection | null }> {
     try {
       const result = await this.tool(
         "evaluate_script",
@@ -1256,7 +1356,22 @@ export class ChromeDevtoolsMcpUpstream {
         { timeoutMs }
       );
       const value = parseEvaluateScriptResult(result);
-      if (!isRecord(value) || value.ok !== true || !Array.isArray(value.items)) return [];
+      if (!isRecord(value) || value.ok !== true) return { items: [], challenge: null };
+      if (isRecord(value.pageMeta)) {
+        const metaUrl = str(value.pageMeta.url);
+        const metaTitle = str(value.pageMeta.title);
+        if (metaUrl !== undefined || metaTitle !== undefined) {
+          this.rememberPageInfo(pageId, {
+            ...(metaUrl !== undefined ? { url: metaUrl } : {}),
+            ...(metaTitle !== undefined ? { title: metaTitle } : {})
+          });
+        }
+      }
+      const challenge = this.parseDomChallenge(value.challenge);
+      if (challenge !== null) {
+        return { items: [], challenge };
+      }
+      if (!Array.isArray(value.items)) return { items: [], challenge: null };
       const out: DomInteractiveCandidate[] = [];
       for (const raw of value.items) {
         if (!isRecord(raw) || typeof raw.refId !== "string" || raw.refId.trim() === "") continue;
@@ -1278,10 +1393,10 @@ export class ChromeDevtoolsMcpUpstream {
         };
         out.push(cand);
       }
-      return out;
+      return { items: out, challenge: null };
     } catch {
       // Best-effort hybrid scan: failures/timeouts must never break snapshot.
-      return [];
+      return { items: [], challenge: null };
     }
   }
 
@@ -1301,14 +1416,17 @@ export class ChromeDevtoolsMcpUpstream {
     });
     const data = mcpData(result);
     const text = mcpText(result);
-    assertNoChallenge(text, typeof data === "string" ? data : undefined);
+    this.assertNoToolChallenge(pageId, result, typeof data === "string" ? [data] : undefined);
     const source =
       data !== undefined && typeof data !== "string"
         ? data
         : extractSnapshotSection(typeof data === "string" ? data : text);
     const axNodes = nodesFromAny(source);
-    const domCandidates = await this.scanDomInteractiveNodes(pageId);
-    const nodes = mergeDomInteractiveNodes(axNodes, domCandidates);
+    const domScan = await this.scanDomInteractiveNodes(pageId);
+    if (domScan.challenge !== null) {
+      this.throwDomChallenge(pageId, domScan.challenge);
+    }
+    const nodes = mergeDomInteractiveNodes(axNodes, domScan.items);
     return { result: buildSnapshot(nodes, opts), nodes };
   }
 
@@ -1362,6 +1480,15 @@ export class ChromeDevtoolsMcpUpstream {
       }
       const recovered = this.findRecoveredTab(listed, url, knownIds, req.foreground === true);
       if (recovered === undefined) throw error;
+      assertNoChallengeWithContext(
+        {
+          target: this.pageTarget(recovered.pageId),
+          url: recovered.url ?? url,
+          title: recovered.title ?? ""
+        },
+        recovered.title,
+        recovered.url
+      );
       const tabId = String(recovered.pageId);
       this.pageIdByTab.set(tabId, recovered.pageId);
       this.lastSelectedPageId = undefined;
@@ -1412,7 +1539,7 @@ export class ChromeDevtoolsMcpUpstream {
     if (pageId === undefined) {
       throw new AnyError("internal_error", "chrome-devtools-mcp new_page returned no pageId.");
     }
-    assertNoChallenge(mcpText(result));
+    this.assertNoToolChallenge(pageId, result, undefined, created?.url ?? url, created?.title);
     const tabId = String(pageId);
     this.pageIdByTab.set(tabId, pageId);
     // new_page may change the active page; force the next select_page.
@@ -1444,9 +1571,10 @@ export class ChromeDevtoolsMcpUpstream {
     this.pageIdByTab.delete(tabId);
     this.pageIdByTab.delete(String(pageId));
     this.pageMeta.delete(String(pageId));
+    this.pageInfoById.delete(pageId);
     if (this.lastSelectedPageId === pageId) this.lastSelectedPageId = undefined;
     this.emitTargetChange(this.pageTarget(pageId));
-    assertNoChallenge(mcpText(result));
+    this.assertNoToolChallenge(pageId, result);
     return {
       kind: req.kind,
       sideEffectDelivered: "yes",
@@ -1515,6 +1643,15 @@ export class ChromeDevtoolsMcpUpstream {
     }
     if (value.ok === false) {
       const reason = str(value.reason) ?? "";
+      if (reason === "challenge_detected") {
+        const domChallenge = this.parseDomChallenge(value.challenge);
+        if (domChallenge !== null) this.throwDomChallenge(pageId, domChallenge);
+        throw challengeError("Human-verification challenge detected.", {
+          target: this.pageTarget(pageId),
+          url: this.pageInfoById.get(pageId)?.url ?? "",
+          title: this.pageInfoById.get(pageId)?.title ?? ""
+        });
+      }
       if (reason === "invalid_selector") {
         throw new AnyError(
           "invalid_argument",
@@ -1557,6 +1694,10 @@ export class ChromeDevtoolsMcpUpstream {
       }
       return value;
     }
+    const domChallenge = this.parseDomChallenge(value.challenge);
+    if (domChallenge !== null) {
+      this.throwDomChallenge(pageId, domChallenge);
+    }
     return value;
   }
 
@@ -1597,7 +1738,7 @@ export class ChromeDevtoolsMcpUpstream {
             includeSnapshot: !skipPostSnapshot
           });
           this.clickAtAvailable = true;
-          assertNoChallenge(mcpText(clickResult));
+          this.assertNoToolChallenge(pageId, clickResult);
           this.observePageResult(pageId, clickResult);
           const out: ChromeDevtoolsActResult = {
             kind: req.kind,
@@ -1609,10 +1750,11 @@ export class ChromeDevtoolsMcpUpstream {
           if (!skipPostSnapshot) {
             let postNodes = extractCdtSnapshotNodes(clickResult);
             if (shouldRevealDom) {
-              const domCandidates = await this.scanDomInteractiveNodes(pageId);
-              if (domCandidates.length > 0) {
+              const domScan = await this.scanDomInteractiveNodes(pageId);
+              if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
+              if (domScan.items.length > 0) {
                 const baseNodes = postNodes ?? stripDomSyntheticNodes(previousNodes ?? []);
-                postNodes = mergeDomInteractiveNodes(baseNodes, domCandidates);
+                postNodes = mergeDomInteractiveNodes(baseNodes, domScan.items);
               }
             }
             if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
@@ -1644,10 +1786,11 @@ export class ChromeDevtoolsMcpUpstream {
       }
     };
     if (shouldRevealDom) {
-      const domCandidates = await this.scanDomInteractiveNodes(pageId);
-      if (domCandidates.length > 0) {
+      const domScan = await this.scanDomInteractiveNodes(pageId);
+      if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
+      if (domScan.items.length > 0) {
         const baseNodes = stripDomSyntheticNodes(previousNodes ?? []);
-        out.postSnapshotNodes = mergeDomInteractiveNodes(baseNodes, domCandidates);
+        out.postSnapshotNodes = mergeDomInteractiveNodes(baseNodes, domScan.items);
       }
     }
     return out;
@@ -1746,6 +1889,7 @@ export class ChromeDevtoolsMcpUpstream {
     const wasHidden = prepared.wasHidden === true;
     try {
       const snapResult = await this.tool("take_snapshot", { pageId, verbose: true });
+      this.assertNoToolChallenge(pageId, snapResult);
       const data = mcpData(snapResult);
       const text = mcpText(snapResult);
       const source =
@@ -1769,7 +1913,7 @@ export class ChromeDevtoolsMcpUpstream {
         filePaths: paths,
         includeSnapshot: req.skipPostSnapshot !== true
       });
-      assertNoChallenge(mcpText(uploadResult));
+      this.assertNoToolChallenge(pageId, uploadResult);
       const postNodes = req.skipPostSnapshot === true ? undefined : extractCdtSnapshotNodes(uploadResult);
       const out: ChromeDevtoolsActResult = {
         kind: req.kind,
@@ -1838,7 +1982,7 @@ export class ChromeDevtoolsMcpUpstream {
         filePaths: paths,
         includeSnapshot: req.skipPostSnapshot !== true
       });
-      assertNoChallenge(mcpText(uploadResult));
+      this.assertNoToolChallenge(pageId, uploadResult);
       const out: ChromeDevtoolsActResult = {
         kind: req.kind,
         ...(req.ref !== undefined ? { ref: req.ref } : {}),
@@ -1968,7 +2112,7 @@ export class ChromeDevtoolsMcpUpstream {
             value: req.text ?? "",
             includeSnapshot: !skipPostSnapshot
           });
-          assertNoChallenge(mcpText(fillResult));
+          this.assertNoToolChallenge(pageId, fillResult);
           this.observePageResult(pageId, fillResult);
           const out: ChromeDevtoolsActResult = {
             kind: req.kind,
@@ -2157,7 +2301,11 @@ export class ChromeDevtoolsMcpUpstream {
         );
     }
     const result = await this.tool(tool, args);
-    assertNoChallenge(mcpText(result));
+    const navFallbackUrl =
+      req.kind === "navigate" || req.kind === "goto" || req.kind === "open"
+        ? (req.url ?? req.text)
+        : undefined;
+    this.assertNoToolChallenge(pageId, result, undefined, navFallbackUrl);
     this.observePageResult(pageId, result);
     const out: ChromeDevtoolsActResult = {
       kind: req.kind,
@@ -2175,9 +2323,10 @@ export class ChromeDevtoolsMcpUpstream {
         postNodes !== undefined &&
         postNodes.length > 0
       ) {
-        const domCandidates = await this.scanDomInteractiveNodes(pageId);
-        if (domCandidates.length > 0) {
-          postNodes = mergeDomInteractiveNodes(postNodes, domCandidates);
+        const domScan = await this.scanDomInteractiveNodes(pageId);
+        if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
+        if (domScan.items.length > 0) {
+          postNodes = mergeDomInteractiveNodes(postNodes, domScan.items);
         }
       }
       if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
@@ -2274,7 +2423,7 @@ export class ChromeDevtoolsMcpUpstream {
         req.timeoutMs !== undefined
           ? Math.max(req.timeoutMs + 2_000, 5_000)
           : undefined;
-      await this.tool(
+      const waitResult = await this.tool(
         "wait_for",
         {
           pageId,
@@ -2283,6 +2432,7 @@ export class ChromeDevtoolsMcpUpstream {
         },
         waitTimeoutMs !== undefined ? { timeoutMs: waitTimeoutMs } : undefined
       );
+      this.assertNoToolChallenge(pageId, waitResult);
       return {
         satisfied: true,
         elapsedMs: clock.now() - start,
@@ -2419,11 +2569,11 @@ export class ChromeDevtoolsMcpUpstream {
       if (req.annotate === true) {
         let refsToDraw: readonly SomAnnotateRef[] = annotateRefs ?? [];
         if (refsToDraw.length === 0) {
-          const domCands = await this.scanDomInteractiveNodes(
+          const domScan = await this.scanDomInteractiveNodes(
             pageId,
             Math.min(DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS, throwIfExpired("prepare"))
           );
-          refsToDraw = domCands.map((cand, index) => ({
+          refsToDraw = domScan.items.map((cand, index) => ({
             ref: `@e${index + 1}`,
             key: `dom:${cand.refId}`,
             ...(cand.rect !== undefined ? { rect: cand.rect } : {})

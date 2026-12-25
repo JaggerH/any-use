@@ -586,6 +586,10 @@ describe("any-use CLI", () => {
     expect(content).toContain("## Core loop");
     expect(content).toContain("Never use `sleep`");
     expect(content).toContain("challenge_detected");
+    expect(content).toContain("Needs you");
+    expect(content).toContain("error.details");
+    expect(content).toContain("--challenge-webhook");
+    expect(content).toContain("ANY_USE_CHALLENGE_WEBHOOK");
     expect(content).toContain("window_not_focused");
     expect(content).toContain("--foreground");
     expect(content).toContain("--root @eN");
@@ -643,6 +647,10 @@ describe("any-use CLI", () => {
     const range = createContext();
     expect(await range.run(["mcp", "--transport", "http", "--port", "70000"])).toBe(1);
     expect(range.stderr()).toContain("--port must be between 0 and 65535");
+
+    const badWebhook = createContext();
+    expect(await badWebhook.run(["mcp", "--challenge-webhook", "ftp://invalid.local/hook"])).toBe(1);
+    expect(badWebhook.stderr()).toContain("Invalid challenge webhook URL protocol");
   });
 
   it("supports right-click through the mock CLI", async () => {
@@ -841,6 +849,24 @@ describe("any-use CLI", () => {
     const badRelay = createContext();
     expect(await badRelay.run(["relay", "serve", "--relay", "broken"])).toBe(1);
     expect(badRelay.stderr()).toContain("Invalid --relay value");
+
+    const badRelayWebhook = createContext();
+    expect(await badRelayWebhook.run(["relay", "serve", "--port", "0", "--allow-insecure-localhost", "--challenge-webhook", "not-a-url"])).toBe(1);
+    expect(badRelayWebhook.stderr()).toContain("Invalid challenge webhook URL");
+
+    let webhookRouter: AnyRouter | undefined;
+    let webhookServer: RunningRelayServer | undefined;
+    const webhookCtx = createContext();
+    webhookCtx.io.env.ANY_USE_CHALLENGE_WEBHOOK = "https://hooks.example.com/env-challenge";
+    webhookCtx.io.onRouter = (router) => {
+      webhookRouter = router;
+    };
+    webhookCtx.io.onRelayServer = (server) => {
+      webhookServer = server;
+    };
+    expect(await webhookCtx.run(["relay", "serve", "--mock", "--port", "0", "--allow-insecure-localhost"])).toBe(0);
+    expect(webhookRouter?.challengeWebhookUrl).toBe("https://hooks.example.com/env-challenge");
+    await webhookServer?.close();
 
     let insecureServer: RunningRelayServer | undefined;
     const insecureCtx = createContext();

@@ -35,6 +35,7 @@ export interface AnyErrorPayload {
   retryable: boolean;
   sideEffectDelivered: SideEffectDelivered;
   hint?: string;
+  details?: Record<string, unknown>;
 }
 
 /** @deprecated Use `AnyErrorPayload`. */
@@ -44,6 +45,7 @@ export interface AnyErrorOptions {
   retryable?: boolean;
   sideEffectDelivered?: SideEffectDelivered;
   hint?: string;
+  details?: Record<string, unknown>;
   cause?: unknown;
 }
 
@@ -81,6 +83,7 @@ export class AnyError extends Error {
   readonly retryable: boolean;
   readonly sideEffectDelivered: SideEffectDelivered;
   readonly hint?: string;
+  readonly details?: Record<string, unknown>;
 
   constructor(code: AnyErrorCode, message: string, options: AnyErrorOptions = {}) {
     super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
@@ -90,6 +93,7 @@ export class AnyError extends Error {
     this.retryable = options.retryable ?? defaults.retryable;
     this.sideEffectDelivered = options.sideEffectDelivered ?? defaults.sideEffectDelivered;
     if (options.hint !== undefined) this.hint = options.hint;
+    if (options.details !== undefined) this.details = options.details;
   }
 
   toPayload(): AnyErrorPayload {
@@ -100,6 +104,7 @@ export class AnyError extends Error {
       sideEffectDelivered: this.sideEffectDelivered
     };
     if (this.hint !== undefined) payload.hint = this.hint;
+    if (this.details !== undefined) payload.details = this.details;
     return payload;
   }
 

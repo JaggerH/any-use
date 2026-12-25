@@ -15,7 +15,7 @@ import {
   type WaitResult
 } from "@any-use/core";
 import {
-  assertNoChallenge,
+  assertNoChallengeWithContext,
   findField,
   imageDimensions,
   isRecord,
@@ -215,6 +215,12 @@ export class AgentBrowserUpstream {
     });
   }
 
+  private targetUri(target?: BrowserTarget): string {
+    return target?.tabId !== undefined
+      ? `browser:${this.opts.browser}:${target.tabId}`
+      : `browser:${this.opts.browser}`;
+  }
+
   async snapshot(
     target: BrowserTarget,
     opts: SnapshotRequestOptions
@@ -225,7 +231,14 @@ export class AgentBrowserUpstream {
     if (opts.maxDepth !== undefined) args.push("--depth", String(opts.maxDepth));
     const env = await this.call(args, target);
     const raw = findField(env, ["nodes", "snapshot", "tree", "elements", "text", "content"]);
-    assertNoChallenge(findField(env, ["title"]), findField(env, ["url"]), typeof raw === "string" ? raw : undefined);
+    const title = str(findField(env, ["title"])) ?? "";
+    const url = str(findField(env, ["url"])) ?? "";
+    assertNoChallengeWithContext(
+      { target: this.targetUri(target), url, title },
+      title,
+      url,
+      typeof raw === "string" ? raw : undefined
+    );
     const nodes = nodesFromAny(raw);
     return {
       result: buildSnapshot(nodes, opts),
@@ -234,9 +247,17 @@ export class AgentBrowserUpstream {
     };
   }
 
-  private explicitPageMeta(env: Record<string, unknown>): void {
+  private explicitPageMeta(env: Record<string, unknown>, target?: BrowserTarget, fallbackUrl?: string): void {
     const data = isRecord(env.data) ? env.data : undefined;
-    assertNoChallenge(env.title, env.url, data?.title, data?.url);
+    const title = str(env.title) ?? str(data?.title) ?? "";
+    const url = str(env.url) ?? str(data?.url) ?? fallbackUrl ?? "";
+    assertNoChallengeWithContext(
+      { target: this.targetUri(target), url, title },
+      env.title,
+      env.url,
+      data?.title,
+      data?.url
+    );
   }
 
   private tabIdFrom(payload: Record<string, unknown>, env: Record<string, unknown>): string | undefined {
@@ -265,7 +286,7 @@ export class AgentBrowserUpstream {
     if (tabId === undefined) {
       throw new AnyError("internal_error", "agent-browser tab new returned no tab id.");
     }
-    this.explicitPageMeta(env);
+    this.explicitPageMeta(env, { surface: "browser", browser: this.opts.browser, tabId }, resolvedUrl);
     // `tab new` may activate the new tab; force the next command to re-sync.
     this.selectedTabId = undefined;
     return {
@@ -286,7 +307,7 @@ export class AgentBrowserUpstream {
     const tabId = this.tabRef(rawTabId);
     const env = await this.invoke(["tab", "close", tabId]);
     this.selectedTabId = undefined;
-    this.explicitPageMeta(env);
+    this.explicitPageMeta(env, target);
     return {
       kind: req.kind,
       sideEffectDelivered: "yes",
@@ -307,7 +328,7 @@ export class AgentBrowserUpstream {
     const encoded = Buffer.from(expression, "utf8").toString("base64");
     const env = await this.call(["eval", "-b", encoded], target);
     const payload = isRecord(env.data) ? env.data : env;
-    this.explicitPageMeta(env);
+    this.explicitPageMeta(env, target);
     let value: unknown;
     if (Object.prototype.hasOwnProperty.call(payload, "unserializable") && payload.unserializable !== undefined) {
       value = payload.unserializable;
@@ -349,7 +370,7 @@ export class AgentBrowserUpstream {
       });
     }
     const env = await this.call(["upload", "--", uploadTarget, ...paths], target, undefined, { observe: true });
-    this.explicitPageMeta(env);
+    this.explicitPageMeta(env, target);
     const base: ActResult = {
       kind: req.kind,
       ...(req.ref !== undefined ? { ref: req.ref } : {}),
@@ -358,9 +379,16 @@ export class AgentBrowserUpstream {
       data: { upstream: "agent-browser", tool: "upload", paths }
     };
     const observation = observationOf(env);
-    return observation !== undefined
-      ? applyPostSnapshot(base, observationPostSnapshot(observation, state?.previousText))
-      : base;
+    if (observation !== undefined) {
+      const post = observationPostSnapshot(observation, state?.previousText);
+      const title = str(findField(env, ["title"])) ?? "";
+      const url = str(findField(env, ["url"])) ?? "";
+      if (post.rawText !== undefined) {
+        assertNoChallengeWithContext({ target: this.targetUri(target), url, title }, post.rawText);
+      }
+      return applyPostSnapshot(base, post);
+    }
+    return base;
   }
 
   async act(
@@ -444,7 +472,16 @@ export class AgentBrowserUpstream {
     }
     const observe = OBSERVE_ACT_KINDS.has(req.kind);
     const env = await this.call(args, target, undefined, { observe });
-    assertNoChallenge(findField(env, ["title"]), findField(env, ["url"]));
+    const title = str(findField(env, ["title"])) ?? "";
+    const url = str(findField(env, ["url"])) ?? "";
+    const observation = observe ? observationOf(env) : undefined;
+    const post = observation !== undefined ? observationPostSnapshot(observation, state?.previousText) : undefined;
+    assertNoChallengeWithContext(
+      { target: this.targetUri(target), url, title },
+      title,
+      url,
+      post?.rawText
+    );
     const base: ActResult = {
       kind: req.kind,
       sideEffectDelivered: "yes",
@@ -452,10 +489,8 @@ export class AgentBrowserUpstream {
       data: { upstream: "agent-browser", tool: args[0] },
       ...(req.ref !== undefined ? { ref: req.ref } : {})
     };
-    if (!observe) return base;
-    const observation = observationOf(env);
-    if (observation === undefined) return base;
-    return applyPostSnapshot(base, observationPostSnapshot(observation, state?.previousText));
+    if (post === undefined) return base;
+    return applyPostSnapshot(base, post);
   }
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {

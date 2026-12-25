@@ -2,14 +2,17 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import {
+  CHALLENGE_WEBHOOK_ENV,
   FileLeaseStore,
   FileMockStateStore,
   FileSnapshotCacheStore,
+  LEGACY_CHALLENGE_WEBHOOK_ENV,
   AnyError,
   AnyRouter,
   SessionLeaseManager,
   createMockRouter,
   errorEnvelope,
+  normalizeChallengeWebhookUrl,
   readEnvWithFallback,
   toErrorEnvelope,
   type ActSecurityPolicy,
@@ -270,6 +273,15 @@ export interface CliRouterOptions {
   cdpUrl?: string;
   relayFlags?: string[];
   security?: ActSecurityPolicy;
+  challengeWebhookUrl?: string;
+}
+
+function resolveChallengeWebhookUrl(io: CliIO, flagValue?: string): string | undefined {
+  const raw =
+    flagValue !== undefined
+      ? flagValue
+      : readEnvWithFallback(CHALLENGE_WEBHOOK_ENV, LEGACY_CHALLENGE_WEBHOOK_ENV, io.env);
+  return normalizeChallengeWebhookUrl(raw);
 }
 
 function envEvalAllowed(raw: string | undefined): boolean | undefined {
@@ -319,7 +331,8 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
       leaseManager,
       store: new FileMockStateStore(mockStatePath(io)),
       snapshotCacheStore,
-      ...(options.security !== undefined ? { security: options.security } : {})
+      ...(options.security !== undefined ? { security: options.security } : {}),
+      ...(options.challengeWebhookUrl !== undefined ? { challengeWebhookUrl: options.challengeWebhookUrl } : {})
     });
     attachRelayTargetsProvider(
       router,
@@ -334,7 +347,8 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
   const router = new AnyRouter({
     leaseManager,
     snapshotCacheStore,
-    ...(options.security !== undefined ? { security: options.security } : {})
+    ...(options.security !== undefined ? { security: options.security } : {}),
+    ...(options.challengeWebhookUrl !== undefined ? { challengeWebhookUrl: options.challengeWebhookUrl } : {})
   });
   registerDefaultDrivers(router, io, {
     ...(options.cdpUrl !== undefined ? { cdpUrl: options.cdpUrl } : {}),
@@ -357,10 +371,12 @@ function routerFromParsed(
   const cdpUrl = getString(parsed, "cdp-url");
   const relayFlags = getStrings(parsed, "relay");
   try {
+    const challengeWebhookUrl = resolveChallengeWebhookUrl(io, getString(parsed, "challenge-webhook"));
     return createRouter(io, mock, {
       ...(cdpUrl !== undefined ? { cdpUrl } : {}),
       ...(relayFlags.length > 0 ? { relayFlags } : {}),
-      ...(security !== undefined ? { security } : {})
+      ...(security !== undefined ? { security } : {}),
+      ...(challengeWebhookUrl !== undefined ? { challengeWebhookUrl } : {})
     });
   } catch (error) {
     finishError(io, toErrorEnvelope(error, target), json);
@@ -411,7 +427,7 @@ Commands:
   doctor [--json]
       Diagnose Node version, all 4 official upstream drivers, and configured relays.
 
-  relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--mock]
+  relay serve [--host 127.0.0.1] [--port 8766] [--token <secret>] [--allow-insecure-localhost] [--allow-eval] [--upload-dir <dir>]... [--challenge-webhook <url>] [--mock]
       Start the cross-machine HTTP relay exposing local drivers (GET /health, POST /v1/*).
 
   skills print
@@ -420,7 +436,7 @@ Commands:
   skills install [--agent claude|codex|orca|generic] [--dir <path>] [--json]
       Install SKILL.md into the agent's skills directory (or an explicit directory).
 
-  mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--mock]
+  mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-eval] [--upload-dir <dir>]... [--challenge-webhook <url>] [--mock]
       Start the strict 6-tool MCP server: any_targets, any_snapshot, any_act,
       any_wait, any_screenshot, any_session.
       HTTP endpoint: http://127.0.0.1:8765/mcp
@@ -434,6 +450,7 @@ Common options:
   --mock          Use the offline MockDriver (browser + desktop)
   --session <id>  Pass a session lease id to target commands (snapshot/act/batch/wait/screenshot)
   --cdp-url <url> Pass a Chrome/Edge CDP URL to the browser driver (or ANY_USE_CDP_URL)
+  --challenge-webhook <url>  Optional HTTP(S) webhook notified (fire-and-forget, 30s dedupe) on challenge_detected
   --relay <host=url[,token=<token>]>  Route remote:<host>/<target> via an HTTP relay
                   (repeatable; or set ANY_USE_RELAYS to a JSON host map)
   -h, --help      Show this help
@@ -444,6 +461,7 @@ Environment:
   ANY_USE_CDP_URL=http://127.0.0.1:9222
   ANY_USE_ALLOW_EVAL=1                  Allow eval on relay/mcp (denied by default)
   ANY_USE_UPLOAD_DIRS=/a:/b             Allowed upload dirs on relay/mcp (empty = denied)
+  ANY_USE_CHALLENGE_WEBHOOK=https://... Optional HTTP(S) webhook notified when challenge_detected triggers
   ANY_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
   (~/.config/any-use/relays.json is auto-loaded when ANY_USE_RELAYS is unset; falls back to ~/.config/omni-use/relays.json; legacy OMNI_USE_* env vars remain supported)
 
@@ -464,7 +482,8 @@ const COMMON_TARGET_SPECS: OptionSpec[] = [
   { name: "mock", type: "boolean" },
   { name: "session", type: "string" },
   { name: "cdp-url", type: "string" },
-  { name: "relay", type: "string" }
+  { name: "relay", type: "string" },
+  { name: "challenge-webhook", type: "string" }
 ];
 
 function renderTargets(io: CliIO, data: TargetsData | undefined): void {
@@ -1144,7 +1163,8 @@ async function handleMcp(io: CliIO, argv: string[]): Promise<number> {
     { name: "upload-dir", type: "string" },
     { name: "mock", type: "boolean" },
     { name: "cdp-url", type: "string" },
-    { name: "relay", type: "string" }
+    { name: "relay", type: "string" },
+    { name: "challenge-webhook", type: "string" }
   ];
   const parsed = parseArgs(argv, specs);
   if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), false);
@@ -1285,7 +1305,8 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
     { name: "upload-dir", type: "string" },
     { name: "mock", type: "boolean" },
     { name: "cdp-url", type: "string" },
-    { name: "relay", type: "string" }
+    { name: "relay", type: "string" },
+    { name: "challenge-webhook", type: "string" }
   ];
   const parsed = parseArgs(argv.slice(1), specs);
   if (parsed.error) return finishFailure(io, failure("invalid_argument", parsed.error, "Run `any-use --help`."), false);
@@ -1313,12 +1334,14 @@ async function handleRelay(io: CliIO, argv: string[]): Promise<number> {
   if (typeof router === "number") return router;
   let running: RunningRelayServer;
   try {
+    const challengeWebhookUrl = resolveChallengeWebhookUrl(io, getString(parsed, "challenge-webhook"));
     running = await startRelayServer(router, {
       host,
       port,
       allowInsecureLocalhost,
       env: io.env,
       security,
+      ...(challengeWebhookUrl !== undefined ? { challengeWebhookUrl } : {}),
       ...(token !== undefined && token !== "" ? { token } : {})
     });
   } catch (error) {
