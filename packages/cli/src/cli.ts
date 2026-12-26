@@ -346,7 +346,9 @@ function createRouter(io: CliIO, mock: boolean, options: CliRouterOptions = {}):
       io,
       resolveAssemblyRelays(io, {
         ...(options.relayFlags !== undefined ? { relayFlags: options.relayFlags } : {})
-      })
+      }),
+      undefined,
+      options.security?.uploadDirs
     );
     io.onRouter?.(router);
     return router;

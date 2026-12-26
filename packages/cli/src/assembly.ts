@@ -257,7 +257,8 @@ export function createRelayClient(
   io: Pick<CliRuntimeIO, "env">,
   config: RelayConfig,
   fetchImpl?: typeof fetch,
-  caller?: string
+  caller?: string,
+  uploadDirs?: readonly string[]
 ): RemoteRelayClient {
   const hosts: Record<string, { baseUrl: string; token?: string }> = {};
   for (const [host, endpoint] of Object.entries(config)) {
@@ -269,6 +270,8 @@ export function createRelayClient(
   return new RemoteRelayClient({
     hosts,
     env: io.env,
+    stageLocalUploads: true,
+    ...(uploadDirs !== undefined ? { uploadDirs } : {}),
     caller: resolveCallerIdentity({
       ...(caller !== undefined ? { caller } : {}),
       role: "cli",
@@ -442,10 +445,11 @@ export function attachRelayTargetsProvider(
   router: DefaultRouterLike,
   io: Pick<CliRuntimeIO, "env">,
   relays: RelayConfig,
-  proxy?: RemoteDriverProxy
+  proxy?: RemoteDriverProxy,
+  uploadDirs?: readonly string[]
 ): void {
   if (typeof router.setRemoteTargetsProvider !== "function") return;
-  const driverProxy = proxy ?? new RemoteDriverProxy(createRelayClient(io, relays));
+  const driverProxy = proxy ?? new RemoteDriverProxy(createRelayClient(io, relays, undefined, undefined, uploadDirs));
   const hosts = Object.keys(relays);
   router.setRemoteTargetsProvider({
     hosts: () => hosts,
@@ -462,9 +466,9 @@ export function registerDefaultDrivers(
 ): DefaultDrivers {
   const drivers = createDefaultDrivers(io, options);
   const relays = resolveAssemblyRelays(io, options);
-  const client = createRelayClient(io, relays, undefined, options.caller);
+  const client = createRelayClient(io, relays, undefined, options.caller, options.uploadDirs);
   const proxy = new RemoteDriverProxy(client);
-  attachRelayTargetsProvider(router, io, relays, proxy);
+  attachRelayTargetsProvider(router, io, relays, proxy, options.uploadDirs);
   router.registerDriver(new RemoteAwareDriver(drivers.browser, proxy));
   router.registerDriver(new RemoteAwareDriver(drivers.desktop, proxy));
   router.registerDriver(new RemoteAwareDriver(drivers.android, proxy));

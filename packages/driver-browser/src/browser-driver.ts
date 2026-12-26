@@ -344,6 +344,7 @@ export class BrowserDriver implements AnyDriver {
       ...(options.env !== undefined ? { env: options.env } : {}),
       exec,
       timeoutMs,
+      ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
       onTargetChange: (target) => this.emitTargetChange(target)
     });
     this.clock = { now: options.now ?? (() => Date.now()), sleep: options.sleep ?? defaultSleep };

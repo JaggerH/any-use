@@ -307,15 +307,21 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(emptyOverrideBrowser.mcpSpawnArgs()).not.toContain("--filesystem-root");
   });
 
-  it("forwards remote:* upload from CLI even when local ANY_USE_UPLOAD_DIRS is empty and lets remote relay enforce its whitelist", async () => {
+  it("forwards remote-only upload paths when local ANY_USE_UPLOAD_DIRS is empty, denies unauthorized local files locally, and stages authorized local files cross-host", async () => {
     const root = mkdtempSync(join(os.tmpdir(), "any-use-cli-remote-upload-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-    const allowed = join(root, "allowed");
-    mkdirSync(allowed);
-    const insideFile = join(allowed, "cover.png");
-    const outsideFile = join(root, "secret.png");
-    writeFileSync(insideFile, "ok");
-    writeFileSync(outsideFile, "secret");
+    const relayAllowed = join(root, "relay-allowed");
+    const clientAllowed = join(root, "client-allowed");
+    mkdirSync(relayAllowed);
+    mkdirSync(clientAllowed);
+    // Remote-only paths do NOT exist on the local client filesystem (like Windows paths on Cortana).
+    const remoteOnlyInside = join(relayAllowed, "remote-only-cover.png");
+    const remoteOnlyOutside = join(root, "remote-only-secret.png");
+    // Local files exist on the client filesystem in a different directory than the relay's upload-dir.
+    const localClientFile = join(clientAllowed, "poc-evidence.jpg");
+    const localOutsideFile = join(root, "local-secret.jpg");
+    writeFileSync(localClientFile, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+    writeFileSync(localOutsideFile, "top-secret");
 
     let relayServer: RunningRelayServer | undefined;
     cleanups.push(async () => {
@@ -336,12 +342,12 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
         "0",
         "--allow-insecure-localhost",
         "--upload-dir",
-        allowed
+        relayAllowed
       ])
     ).toBe(0);
     expect(relayServer).toBeDefined();
 
-    // Local client has ANY_USE_UPLOAD_DIRS="" (empty) and forwards remote:cortana/browser:chrome:1 upload.
+    // 1. Remote-only path passes through when local ANY_USE_UPLOAD_DIRS="" and is enforced by remote relay.
     const clientCtx = createContext({ ANY_USE_UPLOAD_DIRS: "" });
     expect(
       await clientCtx.run([
@@ -351,7 +357,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
         "--selector",
         "#file",
         "--file",
-        insideFile,
+        remoteOnlyInside,
         "--relay",
         `cortana=${relayServer!.url}`,
         "--json"
@@ -359,7 +365,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     ).toBe(0);
     expect(JSON.parse(clientCtx.stdout())).toMatchObject({ ok: true });
 
-    // Outside file is STILL denied by the remote relay.
+    // Remote-only path outside relay's allowed dir is denied by the remote relay.
     expect(
       await clientCtx.run([
         "act",
@@ -368,7 +374,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
         "--selector",
         "#file",
         "--file",
-        outsideFile,
+        remoteOnlyOutside,
         "--relay",
         `cortana=${relayServer!.url}`,
         "--json"
@@ -378,5 +384,95 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
       ok: false,
       error: { code: "permission_denied" }
     });
+
+    // 2. Existing local file WITHOUT client --upload-dir is rejected locally with permission_denied.
+    expect(
+      await clientCtx.run([
+        "act",
+        "remote:cortana/browser:chrome:1",
+        "upload",
+        "--selector",
+        "#file",
+        "--file",
+        localClientFile,
+        "--relay",
+        `cortana=${relayServer!.url}`,
+        "--json"
+      ])
+    ).toBe(1);
+    expect(JSON.parse(clientCtx.stdout())).toMatchObject({
+      ok: false,
+      error: { code: "permission_denied" }
+    });
+
+    // 3. Existing local file OUTSIDE client --upload-dir is rejected locally with permission_denied.
+    expect(
+      await clientCtx.run([
+        "act",
+        "remote:cortana/browser:chrome:1",
+        "upload",
+        "--selector",
+        "#file",
+        "--file",
+        localOutsideFile,
+        "--upload-dir",
+        clientAllowed,
+        "--relay",
+        `cortana=${relayServer!.url}`,
+        "--json"
+      ])
+    ).toBe(1);
+    expect(JSON.parse(clientCtx.stdout())).toMatchObject({
+      ok: false,
+      error: { code: "permission_denied" }
+    });
+
+    // 4. Existing local file INSIDE client --upload-dir is staged to relay's .any-use-staging and succeeds!
+    expect(
+      await clientCtx.run([
+        "act",
+        "remote:cortana/browser:chrome:1",
+        "upload",
+        "--selector",
+        "#file",
+        "--file",
+        localClientFile,
+        "--upload-dir",
+        clientAllowed,
+        "--relay",
+        `cortana=${relayServer!.url}`,
+        "--json"
+      ])
+    ).toBe(0);
+    const stagedAct = JSON.parse(clientCtx.stdout()) as { ok: boolean; data?: { data?: { paths?: string[] } } };
+    expect(stagedAct.ok).toBe(true);
+    expect(stagedAct.data?.data?.paths?.[0]).toContain(".any-use-staging");
+    expect(stagedAct.data?.data?.paths?.[0]).toContain("poc-evidence.jpg");
+
+    // 5. Batch upload with local file stages cleanly via /v1/batch too!
+    const batchSteps = JSON.stringify([
+      {
+        op: "act",
+        request: {
+          kind: "upload",
+          selector: "#file",
+          paths: [localClientFile]
+        }
+      }
+    ]);
+    expect(
+      await clientCtx.run([
+        "batch",
+        "remote:cortana/browser:chrome:1",
+        "--steps",
+        batchSteps,
+        "--upload-dir",
+        clientAllowed,
+        "--relay",
+        `cortana=${relayServer!.url}`,
+        "--json"
+      ])
+    ).toBe(0);
+    expect(JSON.parse(clientCtx.stdout())).toMatchObject({ ok: true, data: { completed: 1 } });
   });
 });
