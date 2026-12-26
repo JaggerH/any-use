@@ -8,6 +8,8 @@ import {
   buildDomSelectScript,
   buildDomToggleScript,
   buildSelectorPointerActionScript,
+  extractPageTitleFromSnapshot,
+  extractRootWebAreaMeta,
   mapUpstreamError,
   type DomChallengeDetection,
   type McpToolCaller,
@@ -713,8 +715,8 @@ describe("BrowserDriver full-path challenge detection (chrome-devtools-mcp & age
       code: "challenge_detected",
       hint: CHALLENGE_INTERVENTION_HINT,
       details: {
-        provider: "text_challenge",
-        signal: "text:请完成安全验证",
+        provider: "yidun_or_slider",
+        signal: "text:拖动滑块",
         url: "https://cn.example.com/verify",
         title: "请完成安全验证",
         target: "browser:chrome:t1"
@@ -840,14 +842,14 @@ describe("BrowserDriver full-path challenge detection (chrome-devtools-mcp & age
   });
 
   it("still detects real challenge page titles, explicit directives, and upstream error codes without regression", async () => {
-    // 1. Real challenge document titles (including bare "CAPTCHA", "Just a moment...", "Attention Required! | Cloudflare", "Security Check", "Human Verification", "安全验证")
+    // 1. Real challenge document titles ("Just a moment...", "Attention Required! | Cloudflare", "CAPTCHA", "Human Verification", "Bot Verification", "人机验证")
     const titleCases: Array<{ title: string; expectedProvider: string }> = [
       { title: "Just a moment...", expectedProvider: "cloudflare_turnstile" },
       { title: "Attention Required! | Cloudflare", expectedProvider: "cloudflare_turnstile" },
       { title: "CAPTCHA", expectedProvider: "text_challenge" },
-      { title: "Security Check", expectedProvider: "text_challenge" },
       { title: "Human Verification", expectedProvider: "text_challenge" },
-      { title: "安全验证", expectedProvider: "text_challenge" }
+      { title: "Bot Verification", expectedProvider: "text_challenge" },
+      { title: "人机验证", expectedProvider: "text_challenge" }
     ];
     for (const tc of titleCases) {
       const driver = new BrowserDriver({
@@ -880,8 +882,11 @@ describe("BrowserDriver full-path challenge detection (chrome-devtools-mcp & age
     const bodyCases: Array<{ body: string; expectedProvider: string }> = [
       { body: 'uid=1_1 StaticText "Please complete the CAPTCHA to continue"', expectedProvider: "text_challenge" },
       { body: 'uid=1_1 StaticText "Verify you are human to proceed"', expectedProvider: "text_challenge" },
-      { body: 'uid=1_1 StaticText "请完成安全验证"', expectedProvider: "text_challenge" },
-      { body: 'uid=1_1 StaticText "拖动滑块完成拼图"', expectedProvider: "yidun_or_slider" }
+      { body: 'uid=1_1 StaticText "请完成人机验证"', expectedProvider: "text_challenge" },
+      { body: 'uid=1_1 StaticText "请完成安全验证并继续"', expectedProvider: "text_challenge" },
+      { body: 'uid=1_1 StaticText "拖动滑块完成拼图"', expectedProvider: "yidun_or_slider" },
+      { body: 'uid=1_1 StaticText "Attention Required! | Cloudflare"', expectedProvider: "cloudflare_turnstile" },
+      { body: 'uid=1_1 StaticText "Attention required"\n  uid=1_2 StaticText "Cloudflare Ray ID: 9a0b1c2d3e4f"', expectedProvider: "cloudflare_turnstile" }
     ];
     for (const tc of bodyCases) {
       const driver = new BrowserDriver({
@@ -941,5 +946,311 @@ describe("BrowserDriver full-path challenge detection (chrome-devtools-mcp & age
     expect(mapUpstreamError("Error: blocked by CAPTCHA")).toMatchObject({
       code: "challenge_detected"
     });
+  });
+
+  it("ZERO false positives on HackerOne /ruby/reports/new 'Attention required' asset-confirmation dialog with multiline Markdown textbox (snapshot & act return ok: true)", async () => {
+    const h1Url = "https://hackerone.com/ruby/reports/new?type=team&report_type=vulnerability";
+    const h1Title = "Ruby | Report Submission | HackerOne";
+    const multilineMarkdownValue = [
+      "### Summary",
+      "1. `sock_s_getnameinfo()` (`ext/socket/socket.c:1115, 1137-1144, 1188`) zero-fills `ss`, passes unvalidated `sa_len` to `getnameinfo()`.",
+      "2. Reproducer triggers out-of-bounds read on malformed AF_UNIX struct."
+    ].join("\n");
+    const h1ModalSnapshot = [
+      "# take_snapshot response",
+      "## Latest page snapshot",
+      `uid=1_0 RootWebArea "${h1Title}" url="${h1Url}"`,
+      '  uid=1_1 main',
+      '    uid=1_2 textbox "Title" value="Out-of-bounds read in sock_s_getnameinfo()"',
+      `    uid=1_3 textbox "Description" value="${multilineMarkdownValue}" multiline`,
+      '    uid=1_4 combobox "Asset"',
+      '    uid=1_5 dialog "Attention required" modal',
+      '      uid=1_6 heading "Attention required" level="2"',
+      '      uid=1_7 StaticText "You have not selected the asset for this report!"',
+      '      uid=1_8 checkbox "I understand that submitting this report could impact my reputation points"',
+      '      uid=1_9 button "Cancel"',
+      '      uid=1_10 button "Submit report anyway"'
+    ].join("\n");
+
+    const cdtDriver = new BrowserDriver({
+      browser: "chrome",
+      mcpToolCaller: async (name) => {
+        if (name === "list_pages") {
+          // Real chrome-devtools-mcp list_pages often lists only URL without title
+          return textResult(`# list_pages response\n## Pages\n1: ${h1Url} [selected]`);
+        }
+        if (name === "select_page") return textResult("{}");
+        if (name === "take_snapshot") return textResult(h1ModalSnapshot);
+        if (name === "click") {
+          return textResult(
+            `# click response\n## Latest page snapshot\nuid=1_0 RootWebArea "${h1Title}" url="${h1Url}"\n  uid=1_1 StaticText "Report submitted"`
+          );
+        }
+        if (name === "evaluate_script") {
+          return jsonScriptResult({
+            ok: true,
+            items: [],
+            challenge: null,
+            pageTitle: h1Title,
+            pageUrl: h1Url,
+            pageMeta: { title: h1Title, url: h1Url }
+          });
+        }
+        return textResult("{}");
+      }
+    });
+    const router = new AnyRouter();
+    router.registerDriver(cdtDriver);
+
+    const snapInteractive = await router.snapshot("browser:chrome:1", { interactive: true, noCache: true });
+    expect(snapInteractive.ok).toBe(true);
+    if (!snapInteractive.ok || snapInteractive.snapshot === undefined) return;
+    expect(snapInteractive.snapshot.text).toContain("Cancel");
+    expect(snapInteractive.snapshot.text).toContain("Submit report anyway");
+
+    const snapFull = await router.snapshot("browser:chrome:1", { fullTree: true, noCache: true });
+    expect(snapFull.ok).toBe(true);
+    if (!snapFull.ok || snapFull.snapshot === undefined) return;
+    expect(snapFull.snapshot.text).toContain("Attention required");
+    expect(snapFull.snapshot.text).toContain("Cancel");
+    expect(snapFull.snapshot.text).toContain("Submit report anyway");
+
+    const submitAnywayRef = Object.entries(snapFull.snapshot.refs).find(
+      ([, entry]) => entry.name === "Submit report anyway"
+    )?.[0];
+    const cancelRef = Object.entries(snapFull.snapshot.refs).find(
+      ([, entry]) => entry.name === "Cancel"
+    )?.[0];
+    expect(cancelRef).toBeDefined();
+    expect(submitAnywayRef).toBeDefined();
+
+    const actEnv = await router.act("browser:chrome:1", { kind: "click", ref: submitAnywayRef });
+    expect(actEnv.ok).toBe(true);
+    await router.close();
+
+    // Also verify dom-helpers scan on the same DOM with "Attention required" dialog returns challenge: null
+    const dom = createMockDom({ title: h1Title, url: h1Url });
+    dom.append(dom.body, dom.makeEl("h2", { text: "Attention required" }));
+    dom.append(dom.body, dom.makeEl("p", { text: "You have not selected the asset for this report!" }));
+    dom.append(dom.body, dom.makeEl("button", { text: "Cancel" }));
+    dom.append(dom.body, dom.makeEl("button", { text: "Submit report anyway" }));
+    const domScan = dom.runScript<{
+      ok: boolean;
+      challenge: DomChallengeDetection | null;
+      pageTitle: string;
+      pageUrl: string;
+    }>(buildDomInteractiveScanScript());
+    expect(domScan.challenge).toBeNull();
+    expect(domScan.pageTitle).toBe(h1Title);
+    expect(domScan.pageUrl).toBe(h1Url);
+  });
+
+  it("ZERO false positives on common normal business modals/dialogs ('Just a moment, saving your draft...', 'Please verify your email address', '请完成验证以继续登录（短信验证码）', 'Security check: confirm asset selection')", async () => {
+    const businessModals: Array<{ name: string; title: string; snapshot: string }> = [
+      {
+        name: "Draft saving spinner",
+        title: "Ruby | Report Submission | HackerOne",
+        snapshot: [
+          'uid=1_0 RootWebArea "Ruby | Report Submission | HackerOne"',
+          '  uid=1_1 StaticText "Just a moment, saving your draft..."',
+          '  uid=1_2 button "Save"'
+        ].join("\n")
+      },
+      {
+        name: "Email verification prompt",
+        title: "Account Settings - Example",
+        snapshot: [
+          'uid=1_0 RootWebArea "Account Settings - Example"',
+          '  uid=1_1 heading "Please verify your email address"',
+          '  uid=1_2 textbox "Verification code"',
+          '  uid=1_3 button "Confirm"'
+        ].join("\n")
+      },
+      {
+        name: "Chinese SMS login dialog",
+        title: "安全验证 - 账号登录",
+        snapshot: [
+          'uid=1_0 RootWebArea "安全验证 - 账号登录"',
+          '  uid=1_1 heading "请完成验证以继续登录（短信验证码）"',
+          '  uid=1_2 textbox "短信验证码"',
+          '  uid=1_3 button "登录"'
+        ].join("\n")
+      },
+      {
+        name: "Security check asset confirmation",
+        title: "Security Check",
+        snapshot: [
+          'uid=1_0 RootWebArea "Security Check"',
+          '  uid=1_1 StaticText "Security check: confirm asset selection"',
+          '  uid=1_2 button "Confirm"'
+        ].join("\n")
+      },
+      {
+        name: "Transient Just a moment... title on large multi-field form",
+        title: "Just a moment...",
+        snapshot: [
+          'uid=1_0 RootWebArea "Just a moment..."',
+          '  uid=1_1 textbox "Title"',
+          '  uid=1_2 textbox "Impact" multiline',
+          '  uid=1_3 combobox "Severity"',
+          '  uid=1_4 checkbox "Acknowledge"',
+          '  uid=1_5 button "Save draft"'
+        ].join("\n")
+      }
+    ];
+
+    for (const tc of businessModals) {
+      const driver = new BrowserDriver({
+        browser: "chrome",
+        mcpToolCaller: async (name) => {
+          if (name === "list_pages") {
+            return textResult(`1: ${tc.title} (https://app.example.com/form) [selected]`);
+          }
+          if (name === "select_page") return textResult("{}");
+          if (name === "take_snapshot") return textResult(`# take_snapshot response\n## Latest page snapshot\n${tc.snapshot}`);
+          if (name === "evaluate_script") {
+            return jsonScriptResult({
+              ok: true,
+              items: [],
+              challenge: null,
+              pageTitle: tc.title,
+              pageUrl: "https://app.example.com/form"
+            });
+          }
+          return textResult("{}");
+        }
+      });
+      const router = new AnyRouter();
+      router.registerDriver(driver);
+      const env = await router.snapshot("browser:chrome:1", { fullTree: true, noCache: true });
+      expect(env.ok, `unexpected challenge false positive on ${tc.name}`).toBe(true);
+      await router.close();
+    }
+
+    // Verify dom-helpers title check never false-positives on normal/2FA/doc titles or large-form "Just a moment..."
+    for (const cleanTitle of [
+      "Attention required",
+      "Security Check",
+      "安全验证",
+      "请完成验证",
+      "Missing CAPTCHA on login - HackerOne",
+      "Cloudflare Turnstile setup"
+    ]) {
+      const dom = createMockDom({ title: cleanTitle, url: "https://app.example.com/" });
+      const res = dom.runScript<{ ok: boolean; challenge: DomChallengeDetection | null }>(
+        buildDomChallengeCheckScript()
+      );
+      expect(res.challenge, `dom-helpers false positive on title: ${cleanTitle}`).toBeNull();
+    }
+
+    // Large form with transient "Just a moment..." title -> dom-helpers must NOT trigger
+    const largeFormDom = createMockDom({ title: "Just a moment...", url: "https://app.example.com/form" });
+    largeFormDom.append(largeFormDom.body, largeFormDom.makeEl("input", { type: "text" }));
+    largeFormDom.append(largeFormDom.body, largeFormDom.makeEl("textarea", {}));
+    largeFormDom.append(largeFormDom.body, largeFormDom.makeEl("select", {}));
+    expect(
+      largeFormDom.runScript<{ ok: boolean; challenge: DomChallengeDetection | null }>(
+        buildDomChallengeCheckScript()
+      ).challenge
+    ).toBeNull();
+
+    // Short interstitial with "Just a moment..." title -> dom-helpers MUST trigger
+    const cfInterstitialDom = createMockDom({ title: "Just a moment...", url: "https://protected.example.com/" });
+    cfInterstitialDom.append(cfInterstitialDom.body, cfInterstitialDom.makeEl("div", { text: "Checking..." }));
+    expect(
+      cfInterstitialDom.runScript<{ ok: boolean; challenge: DomChallengeDetection | null }>(
+        buildDomChallengeCheckScript()
+      ).challenge
+    ).toMatchObject({
+      provider: "cloudflare_turnstile",
+      signal: "title:Just a moment...",
+      title: "Just a moment..."
+    });
+  });
+
+  it("keeps error.details.title pinned to genuine document.title (domScan.pageTitle -> RootWebArea -> list_pages) and NEVER drifts into multiline Markdown textbox lines", async () => {
+    const h1Url = "https://hackerone.com/ruby/reports/new?type=team&report_type=vulnerability";
+    const realTitle = "Ruby | Report Submission | HackerOne";
+    const driftedLine = "`sock_s_getnameinfo()` (`ext/socket/socket.c:1115, 1137-1144, 1188`) zero-fills `ss`, ...";
+    const snapshotWithMultilineAndChallenge = [
+      "# take_snapshot response",
+      "## Latest page snapshot",
+      `uid=1_0 RootWebArea "${realTitle}" url="${h1Url}"`,
+      '  uid=1_1 main',
+      `    uid=1_2 textbox "Description" value="### Reproduction\n1. ${driftedLine}\n2. Crash" multiline`,
+      '    uid=1_3 StaticText "Verify you are human to continue"'
+    ].join("\n");
+
+    // 1. Unit-test extractPageTitleFromSnapshot / extractRootWebAreaMeta strict depth-0 extraction
+    expect(extractPageTitleFromSnapshot(snapshotWithMultilineAndChallenge)).toBe(realTitle);
+    expect(extractRootWebAreaMeta(snapshotWithMultilineAndChallenge)).toEqual({
+      title: realTitle,
+      url: h1Url
+    });
+    // Must NEVER grab indented child RootWebArea or textbox/StaticText lines
+    const noDepth0Root = [
+      'uid=1_0 main',
+      `  uid=1_1 RootWebArea "Nested Iframe Title"`,
+      `  uid=1_2 textbox "Description" value="1. ${driftedLine}"`
+    ].join("\n");
+    expect(extractPageTitleFromSnapshot(noDepth0Root)).toBeUndefined();
+
+    // 2. When domScan returns real document.title -> Priority 1 (domScan.pageTitle) wins even over stale list_pages
+    const domTitleDriver = new BrowserDriver({
+      browser: "chrome",
+      mcpToolCaller: async (name) => {
+        if (name === "list_pages") {
+          return textResult(`# list_pages response\n## Pages\n1: ${h1Url} [selected]`);
+        }
+        if (name === "select_page") return textResult("{}");
+        if (name === "take_snapshot") return textResult(snapshotWithMultilineAndChallenge);
+        if (name === "evaluate_script") {
+          return jsonScriptResult({
+            ok: true,
+            items: [],
+            challenge: null,
+            pageTitle: realTitle,
+            pageUrl: h1Url
+          });
+        }
+        return textResult("{}");
+      }
+    });
+    const domTitleRouter = new AnyRouter();
+    domTitleRouter.registerDriver(domTitleDriver);
+    const domTitleEnv = await domTitleRouter.snapshot("browser:chrome:1", { fullTree: true, noCache: true });
+    expect(domTitleEnv.ok).toBe(false);
+    if (!domTitleEnv.ok) {
+      expect(domTitleEnv.error.code).toBe("challenge_detected");
+      expect(domTitleEnv.error.details?.title).toBe(realTitle);
+      expect(domTitleEnv.error.details?.title).not.toContain("sock_s_getnameinfo");
+      expect(domTitleEnv.error.details?.url).toBe(h1Url);
+    }
+    await domTitleRouter.close();
+
+    // 3. When domScan is unavailable -> Priority 2 (RootWebArea depth-0 title) wins and parsePagesText NEVER misparses `1. \`sock_s_getnameinfo()\`...`
+    const rootFallbackDriver = new BrowserDriver({
+      browser: "chrome",
+      mcpToolCaller: async (name) => {
+        if (name === "list_pages") {
+          return textResult(`# list_pages response\n## Pages\n1: ${h1Url} [selected]`);
+        }
+        if (name === "select_page") return textResult("{}");
+        if (name === "take_snapshot") return textResult(snapshotWithMultilineAndChallenge);
+        if (name === "evaluate_script") return textResult("{}");
+        return textResult("{}");
+      }
+    });
+    const rootFallbackRouter = new AnyRouter();
+    rootFallbackRouter.registerDriver(rootFallbackDriver);
+    const rootFallbackEnv = await rootFallbackRouter.snapshot("browser:chrome:1", { fullTree: true, noCache: true });
+    expect(rootFallbackEnv.ok).toBe(false);
+    if (!rootFallbackEnv.ok) {
+      expect(rootFallbackEnv.error.code).toBe("challenge_detected");
+      expect(rootFallbackEnv.error.details?.title).toBe(realTitle);
+      expect(rootFallbackEnv.error.details?.title).not.toContain("sock_s_getnameinfo");
+      expect(rootFallbackEnv.error.details?.url).toBe(h1Url);
+    }
+    await rootFallbackRouter.close();
   });
 });

@@ -5,6 +5,7 @@ import {
   CHALLENGE_RE,
   CHALLENGE_STANDALONE_TEXT_RE,
   CHALLENGE_TITLE_EXACT_RE,
+  CHALLENGE_TITLE_INTERSTITIAL_RE,
   GRID_CONTAINER_ROLES,
   isInteractiveNode,
   ANY_ERROR_CODES,
@@ -15,6 +16,7 @@ import {
   detectChallengeFromText,
   detectChallengeFromTitle,
   isChallengeText,
+  isLikelyBusinessFormText,
   type A11yNode,
   type AnyErrorCode,
   type AnyErrorOptions,
@@ -51,11 +53,13 @@ export {
   CHALLENGE_RE,
   CHALLENGE_STANDALONE_TEXT_RE,
   CHALLENGE_TITLE_EXACT_RE,
+  CHALLENGE_TITLE_INTERSTITIAL_RE,
   detectChallengeFromError,
   detectChallengeFromPage,
   detectChallengeFromText,
   detectChallengeFromTitle,
-  isChallengeText
+  isChallengeText,
+  isLikelyBusinessFormText
 };
 export type { ChallengeErrorContext, ChallengeMatch, PageChallengeInput };
 export const challengeError = (
@@ -699,15 +703,22 @@ export function parseSnapshotText(text: string): A11yNode[] {
   }
   return roots;
 }
+/**
+ * Strictly extract page title and URL ONLY from the depth-0 root `RootWebArea`
+ * / `WebArea` node on the first non-heading line of an AXTree snapshot.
+ * Never scans nested subtrees, `textbox`, `StaticText`, or multiline `value` lines.
+ */
 export function extractRootWebAreaMeta(text: string): { title?: string; url?: string } | undefined {
   for (const rawLine of text.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
-    if (trimmed === "") continue;
-    if (/^(?:[-*]\s+)?(?:uid=[^\s]+\s+)?(?:RootWebArea|WebArea)(?:\s|$)/.test(trimmed)) {
-      const nodes = parseSnapshotText(trimmed);
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    // Must strictly be at indent depth 0 (never an indented child/iframe node).
+    if (/^[ \t]/.test(rawLine)) return undefined;
+    if (/^(?:[-*]\s+)?(?:uid=[^\s]+\s+)?(?:RootWebArea|WebArea)(?:\s|$)/.test(rawLine)) {
+      const nodes = parseSnapshotText(rawLine);
       const root = nodes[0];
       const title = typeof root?.name === "string" && root.name.trim() !== "" ? root.name.trim() : undefined;
-      const urlMatch = /\burl="([^"]+)"/.exec(trimmed) ?? /\burl=(\S+)/.exec(trimmed);
+      const urlMatch = /\burl="([^"]+)"/.exec(rawLine) ?? /\burl=(\S+)/.exec(rawLine);
       const url = urlMatch?.[1];
       if (title !== undefined || url !== undefined) {
         return {
@@ -717,11 +728,14 @@ export function extractRootWebAreaMeta(text: string): { title?: string; url?: st
       }
       return undefined;
     }
-    if (/^(?:[-*]\s+)?(?:uid=[^\s]+|[A-Za-z][A-Za-z0-9_:-]*\s+)/.test(trimmed)) {
-      break;
-    }
+    return undefined;
   }
   return undefined;
+}
+
+/** Extract genuine page title strictly from the depth-0 `RootWebArea` root line. */
+export function extractPageTitleFromSnapshot(text: string): string | undefined {
+  return extractRootWebAreaMeta(text)?.title;
 }
 
 export function nodesFromAny(v: unknown): A11yNode[] {

@@ -84,12 +84,15 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
     expect(envelope.error.hint).toContain("Needs you");
   });
 
-  it("detects bilingual English and Chinese challenge phrases while NEVER matching standalone '验证码'", () => {
+  it("detects bilingual English and Chinese challenge phrases while NEVER matching generic UI/2FA/policy text", () => {
     const positives: Array<[string, string]> = [
-      ["Just a moment...", "cloudflare_turnstile"],
       ["Checking your browser before accessing", "cloudflare_turnstile"],
       ["Cloudflare Turnstile verification", "cloudflare_turnstile"],
       ["DDoS protection by Cloudflare", "cloudflare_turnstile"],
+      ["Attention Required! | Cloudflare", "cloudflare_turnstile"],
+      ["Attention required\nCloudflare Ray ID: 8a1b2c3d4e5f", "cloudflare_turnstile"],
+      ["Checking if the site connection is secure\nPerformance & security by Cloudflare", "cloudflare_turnstile"],
+      ["Verify you are human by completing the action below. Cloudflare", "cloudflare_turnstile"],
       ["Verify you are a human", "text_challenge"],
       ["Verify you're human", "text_challenge"],
       ["Prove you are human to continue", "text_challenge"],
@@ -98,14 +101,11 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
       ["Confirm you're not a bot", "text_challenge"],
       ["Are you a robot?", "text_challenge"],
       ["Please complete the CAPTCHA to continue", "text_challenge"],
+      ["Solve the puzzle to continue", "text_challenge"],
       ["Enable JavaScript and cookies to continue", "cloudflare_turnstile"],
-      ["Attention Required! | Cloudflare", "cloudflare_turnstile"],
-      ["Press & Hold to confirm", "text_challenge"],
-      ["Press and hold to verify", "text_challenge"],
-      ["Human verification", "text_challenge"],
+      ["Press & Hold to confirm you are a human", "text_challenge"],
+      ["Press and hold to confirm you're human", "text_challenge"],
       ["Human verification required", "text_challenge"],
-      ["Security check required", "text_challenge"],
-      ["Bot verification", "text_challenge"],
       ["Bot verification required", "text_challenge"],
       ["Please complete reCAPTCHA", "recaptcha"],
       ["Solve hCaptcha challenge", "hcaptcha"],
@@ -114,14 +114,11 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
       ["滑动滑块继续访问", "yidun_or_slider"],
       ["按顺序点击图中文字", "yidun_or_slider"],
       ["依次点击下列汉字", "yidun_or_slider"],
-      ["请完成安全验证", "text_challenge"],
       ["请完成人机验证", "text_challenge"],
-      ["请进行安全验证", "text_challenge"],
-      ["安全验证中", "text_challenge"],
+      ["请完成安全验证并继续", "text_challenge"],
       ["人机验证", "text_challenge"],
       ["行为验证", "text_challenge"],
       ["正在验证您的浏览器", "cloudflare_turnstile"],
-      ["请完成验证以继续", "text_challenge"],
       ["验证您是真人", "text_challenge"]
     ];
     for (const [sample, expectedProvider] of positives) {
@@ -132,10 +129,30 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
     }
 
     // False-positive red lines:
-    // 1. Ordinary login forms with SMS/graphic/email verification code prompts MUST NOT trigger.
+    // 1. Generic business modal / confirmation / loading / 2FA / SMS phrases MUST NOT trigger.
     // 2. Policy, documentation, and bug-bounty Out-of-Scope text containing isolated nouns
     //    (CAPTCHA, reCAPTCHA, hCaptcha, Turnstile, security check, 安全验证) MUST NOT trigger.
     const negatives = [
+      "Attention required",
+      "Attention required!",
+      "Attention required\nYou have not selected the asset for this report!\nI understand that submitting this report could impact my reputation points\nCancel\nSubmit report anyway",
+      "Just a moment...",
+      "Just a moment, saving your draft...",
+      "One moment please",
+      "Please wait while we save your changes",
+      "Please verify your email address",
+      "Security check: confirm asset selection",
+      "Security check required",
+      "Verification required",
+      "Please complete verification",
+      "请完成验证",
+      "请完成验证以继续登录（短信验证码）",
+      "请完成安全验证",
+      "请进行安全验证",
+      "安全验证中",
+      "验证身份",
+      "向右滑动查看更多",
+      "Press and hold to record voice message",
       "获取短信验证码",
       "请输入手机号和验证码",
       "请输入图形验证码",
@@ -169,31 +186,62 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
     }
   });
 
-  it("strictly distinguishes document.title matching, upstream error matching, and page-body scanning", () => {
+  it("strictly distinguishes document.title matching, multi-field form suppression, upstream error matching, and page-body scanning", () => {
     // 1. Real challenge page titles MUST trigger via detectChallengeFromTitle / detectChallengeFromPage
     const challengeTitles: Array<[string, string]> = [
       ["Just a moment...", "cloudflare_turnstile"],
-      ["Attention Required!", "cloudflare_turnstile"],
       ["Attention Required! | Cloudflare", "cloudflare_turnstile"],
+      ["Attention required | Cloudflare", "cloudflare_turnstile"],
       ["CAPTCHA", "text_challenge"],
-      ["Security Check", "text_challenge"],
-      ["Security Check - Example", "text_challenge"],
       ["Human Verification", "text_challenge"],
       ["Bot Verification", "text_challenge"],
-      ["安全验证", "text_challenge"],
-      ["安全验证 - 某站点", "text_challenge"],
-      ["请完成安全验证", "text_challenge"],
-      ["人机验证", "text_challenge"]
+      ["Human Verification - Example", "text_challenge"],
+      ["请完成人机验证", "text_challenge"],
+      ["人机验证", "text_challenge"],
+      ["行为验证", "text_challenge"]
     ];
     for (const [title, expectedProvider] of challengeTitles) {
       const match = detectChallengeFromTitle(title);
       expect(match, `expected title challenge match for: ${title}`).not.toBeNull();
       expect(match?.provider).toBe(expectedProvider);
-      expect(detectChallengeFromPage({ title, url: "https://example.com", text: "uid=1_0 button \"OK\"" })?.provider).toBe(expectedProvider);
+      expect(detectChallengeFromPage({ title, url: "https://example.com", text: 'uid=1_0 button "OK"' })?.provider).toBe(expectedProvider);
     }
 
-    // 2. Normal page titles (including docs & HackerOne report pages mentioning CAPTCHA) MUST NOT trigger
+    // 1b. Transient "Just a moment..." title on a large multi-field business form MUST NOT false-positive,
+    //     unless Cloudflare indicators are also present on the page.
+    const largeFormSnapshot = [
+      'uid=1_0 RootWebArea "Just a moment..."',
+      '  uid=1_1 textbox "Title"',
+      '  uid=1_2 textbox "Description" multiline',
+      '  uid=1_3 combobox "Asset"',
+      '  uid=1_4 checkbox "I understand"',
+      '  uid=1_5 button "Submit report"'
+    ].join("\n");
+    expect(
+      detectChallengeFromPage({
+        title: "Just a moment...",
+        url: "https://hackerone.com/ruby/reports/new",
+        text: largeFormSnapshot
+      })
+    ).toBeNull();
+    expect(
+      detectChallengeFromPage({
+        title: "Just a moment...",
+        url: "https://protected.example.com/",
+        text: 'uid=1_0 RootWebArea "Just a moment..."\n  uid=1_1 StaticText "Checking if the site connection is secure"\n  uid=1_2 StaticText "Performance & security by Cloudflare"'
+      })?.provider
+    ).toBe("cloudflare_turnstile");
+
+    // 2. Normal/generic page titles (including Attention required, Security Check, 安全验证, docs, HackerOne) MUST NOT trigger
     const cleanTitles = [
+      "Attention required",
+      "Attention Required!",
+      "Security Check",
+      "Security Check - Example",
+      "安全验证",
+      "安全验证 - 某站点",
+      "请完成验证",
+      "Ruby | Report Submission | HackerOne",
       "Submit Report to Chia Network - HackerOne",
       "Missing CAPTCHA on login - HackerOne",
       "reCAPTCHA v3 docs - Google Developers",

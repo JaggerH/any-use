@@ -15,6 +15,9 @@ export const DEFAULT_CHALLENGE_WEBHOOK_DEDUPE_MS = 30_000;
  * directive and full-page interstitial pattern for page body / AXTree text.
  *
  * False-positive red lines:
+ * - NEVER matches generic UI/form/2FA phrases: "attention required" (without Cloudflare),
+ *   "just a moment", "one moment", "please wait", "please verify", "security check",
+ *   "verification required", "请完成验证", "安全验证", "验证身份".
  * - NEVER matches standalone "验证码" (ordinary SMS/graphic login forms).
  * - NEVER matches isolated nouns ("captcha", "recaptcha", "hcaptcha", "turnstile",
  *   "security check", "安全验证") embedded in ordinary prose, documentation, or
@@ -22,31 +25,50 @@ export const DEFAULT_CHALLENGE_WEBHOOK_DEDUPE_MS = 30_000;
  *   "Cloudflare Turnstile setup", "安全验证机制").
  */
 export const CHALLENGE_RE =
-  /(\bchallenge_detected\b|\bjust a moment(?:\.{3}|…)|\bchecking your browser\b|\battention required!\s*\|\s*cloudflare\b|\bddos protection by\b|\benable javascript and cookies to continue\b|\bverify (?:that )?you(?:'re|’re| are) (?:a )?human\b|\bprove (?:that )?you(?:'re|’re| are) (?:a )?human\b|\bconfirm (?:that )?you(?:'re|’re| are) not a (?:bot|robot)\b|\bare you a robot\b|\b(?:please )?(?:complete|solve|pass|enter|type|finish) (?:the |this |a )?(?:(?:security |human )?(?:(?:re|h)?captcha(?: (?:challenge|verification))?|challenge|puzzle|verification(?!\s+code\b))|security check)\b|\bpress (?:and|&) hold(?: to confirm| to verify)?\b|拖动滑块|滑动滑块|向右滑动|完成拼图|滑动拼图|行为验证|点击图中|按顺序点击|依次点击|正在验证您的浏览器|请完成安全验证|请完成人机验证|请完成验证|验证您是真人|请进行安全验证|安全验证中)/i;
+  /(\bchallenge_detected\b|\battention required!?\s*\|\s*cloudflare\b|\bddos protection by cloudflare\b|\bchecking your browser before accessing\b|\benable javascript and cookies to continue\b|\bverify (?:that )?you(?:'re|’re| are) (?:a )?human\b[^\r\n]{0,120}\bcloudflare\b|\bcloudflare turnstile (?:verification|challenge)\b|\bverify (?:that )?you(?:'re|’re| are) (?:a )?human\b|\bprove (?:that )?you(?:'re|’re| are) (?:a )?human\b|\bconfirm (?:that )?you(?:'re|’re| are) not a (?:bot|robot)\b|\bare you a robot(?:\?|\b)|\b(?:please )?(?:complete|solve|pass|enter|type|finish) (?:the |this |a )?(?:(?:security |human )?(?:re|h)?captcha(?: (?:challenge|verification))?)\b|\bsolve (?:the |this )?puzzle to (?:continue|proceed|verify)\b|\bpress (?:and|&) hold to confirm you(?:'re|’re| are) (?:a )?human\b|\b(?:human|bot) verification required\b|拖动滑块|滑动滑块|向右滑动完成|完成拼图|滑动拼图|行为验证|点击图中|按顺序点击|依次点击|正在验证您的浏览器|请完成人机验证|验证您是真人|请完成安全验证并继续)/i;
 
 /**
  * Standalone short-text / heading challenge labels (must match the entire
- * trimmed text segment or AXTree node label so long policy/doc sentences
- * containing phrases like "just a moment" or "human verification" never
- * false-positive).
+ * trimmed text segment or AXTree node label and be unambiguously anti-bot).
  */
 export const CHALLENGE_STANDALONE_TEXT_RE =
-  /^(?:just a moment|attention required(?:\s*\|\s*cloudflare)?|human verification(?: required)?|bot verification(?: required)?|security check required|cloudflare turnstile (?:verification|challenge)|人机验证(?:中)?)[!！.?？。:：…]*$/i;
+  /^(?:cloudflare turnstile (?:verification|challenge)|人机验证(?:中)?)[!！.?？。:：…]*$/i;
 
 /**
- * Exact/full document-title challenge signature (e.g. `document.title === "CAPTCHA"`).
+ * Transient Cloudflare interstitial document title (`Just a moment...`).
+ * Only matches genuine `document.title` when the page is NOT a multi-field
+ * business form (or when Cloudflare signals are present).
+ */
+export const CHALLENGE_TITLE_INTERSTITIAL_RE =
+  /^just a moment(?:\.{0,3}|…)$/i;
+
+/**
+ * Exact/full document-title challenge signature (e.g. `document.title === "CAPTCHA"`,
+ * `"Attention Required! | Cloudflare"`, `"Human Verification"`, `"Bot Verification"`).
  */
 export const CHALLENGE_TITLE_EXACT_RE =
-  /^(?:(?:re|h)?captcha(?:\s+(?:verification|challenge|check))?|(?:cloudflare\s+)?turnstile(?:\s+(?:verification|challenge))?|just a moment|attention required(?:\s*\|\s*cloudflare)?|security check(?:\s+required)?|(?:human|bot)\s+verification(?:\s+required)?|安全验证(?:中)?|人机验证(?:中)?|行为验证)[!！.?？。:：…]*$/i;
+  /^(?:attention required!?\s*\|\s*cloudflare|(?:re|h)?captcha(?:\s+(?:verification|challenge|check))?|(?:cloudflare\s+)?turnstile(?:\s+(?:verification|challenge))?|(?:human|bot)\s+verification(?:\s+required)?|人机验证(?:中)?|行为验证|请完成人机验证|正在验证您的浏览器)[!！.?？。:：…]*$/i;
 
 /**
- * Delimiter-separated page-title segment signature (e.g. `"Security Check - Example"`,
- * `"安全验证 - 淘宝"`). Deliberately excludes bare nouns like `"CAPTCHA"` or `"Turnstile"`
- * so documentation/encyclopedia titles such as `"CAPTCHA - Wikipedia"` or
- * `"Turnstile | Cloudflare Docs"` never false-positive.
+ * Delimiter-separated page-title segment signature (e.g. `"Human Verification - Example"`).
+ * Deliberately excludes bare nouns like `"CAPTCHA"` or `"Turnstile"` and generic UI
+ * titles like `"Attention Required"`, `"Security Check"`, or `"安全验证"`.
  */
 const CHALLENGE_TITLE_SEGMENT_RE =
-  /^(?:just a moment|attention required|security check(?:\s+required)?|(?:human|bot)\s+verification(?:\s+required)?|(?:re|h)?captcha\s+(?:verification|challenge)|(?:cloudflare\s+)?turnstile\s+(?:verification|challenge)|安全验证(?:中)?|人机验证(?:中)?|行为验证)[!！.?？。:：…]*$/i;
+  /^(?:(?:human|bot)\s+verification(?:\s+required)?|(?:re|h)?captcha\s+(?:verification|challenge)|(?:cloudflare\s+)?turnstile\s+(?:verification|challenge)|人机验证(?:中)?|行为验证|请完成人机验证|正在验证您的浏览器)[!！.?？。:：…]*$/i;
+
+const CLOUDFLARE_WORD_RE = /\bcloudflare\b/i;
+const CLOUDFLARE_SECURE_CONN_RE = /\bchecking if the site connection is secure\b/i;
+const CLOUDFLARE_RAY_ID_DIRECT_RE = /\bcloudflare\s+ray\s+id\b/i;
+const CLOUDFLARE_RAY_ID_RE = /\bray\s+id\b/i;
+const CLOUDFLARE_BLOCK_CONTEXT_RE =
+  /\b(?:attention required|sorry, you have been blocked|unable to access|cf-error|cf-turnstile|challenges\.cloudflare\.com|just a moment|checking your browser|security service|verify (?:that )?you(?:'re|’re| are) (?:a )?human|enable javascript)\b/i;
+const CLOUDFLARE_TECH_MARKER_RE = /\b(?:cf-error|cf-turnstile|challenges\.cloudflare\.com)\b/i;
+const CLOUDFLARE_CHALLENGE_CONTEXT_RE =
+  /\b(?:attention required|just a moment|verify|challenge|blocked|checking)\b/i;
+
+const AX_FORM_FIELD_ROLE_RE =
+  /(?:^|\n)\s*(?:[-*]\s+)?(?:uid=[^\s]+\s+)?(?:textbox|searchbox|combobox|listbox|checkbox|radio|spinbutton|slider|switch)\b/gi;
 
 /**
  * Upstream driver error code / error message challenge signature used strictly
@@ -64,11 +86,18 @@ export interface ChallengeMatch {
   matchedText?: string;
 }
 
+export interface TitleChallengeOptions {
+  /** True when the page is known to be a multi-field business form / full app view. */
+  isLargeForm?: boolean;
+}
+
 export interface PageChallengeInput {
   title?: unknown;
   url?: unknown;
   text?: unknown;
   extraParts?: readonly unknown[];
+  /** Optional caller hint when the page is known to contain a multi-field business form. */
+  isLargeForm?: boolean;
 }
 
 export interface ChallengeDetails extends Record<string, unknown> {
@@ -92,13 +121,17 @@ export interface ChallengeErrorContext {
 function inferProviderFromMatchedText(matched: string): string {
   const lower = matched.toLowerCase();
   if (
+    lower.includes("cloudflare") ||
     lower.includes("turnstile") ||
     lower.includes("just a moment") ||
     lower.includes("checking your browser") ||
     lower.includes("attention required") ||
     lower.includes("ddos protection") ||
     lower.includes("enable javascript and cookies") ||
-    lower.includes("正在验证您的浏览器")
+    lower.includes("正在验证您的浏览器") ||
+    lower.includes("ray id") ||
+    lower.includes("cf-error") ||
+    lower.includes("cf-turnstile")
   ) {
     return "cloudflare_turnstile";
   }
@@ -119,12 +152,41 @@ function inferProviderFromMatchedText(matched: string): string {
   return "text_challenge";
 }
 
-function toChallengeMatch(matched: string): ChallengeMatch {
+function toChallengeMatch(matched: string, signalPrefix: "text" | "title" = "text"): ChallengeMatch {
   return {
     provider: inferProviderFromMatchedText(matched),
-    signal: `text:${matched}`,
+    signal: `${signalPrefix}:${matched}`,
     matchedText: matched
   };
+}
+
+function detectCloudflareTextCombo(part: string): ChallengeMatch | null {
+  if (!CLOUDFLARE_WORD_RE.test(part)) return null;
+  if (CLOUDFLARE_SECURE_CONN_RE.test(part)) {
+    return {
+      provider: "cloudflare_turnstile",
+      signal: "text:cloudflare+checking if the site connection is secure",
+      matchedText: "Cloudflare checking if the site connection is secure"
+    };
+  }
+  if (
+    CLOUDFLARE_RAY_ID_DIRECT_RE.test(part) ||
+    (CLOUDFLARE_RAY_ID_RE.test(part) && CLOUDFLARE_BLOCK_CONTEXT_RE.test(part))
+  ) {
+    return {
+      provider: "cloudflare_turnstile",
+      signal: "text:cloudflare+ray id",
+      matchedText: "Cloudflare Ray ID"
+    };
+  }
+  if (CLOUDFLARE_TECH_MARKER_RE.test(part) && CLOUDFLARE_CHALLENGE_CONTEXT_RE.test(part)) {
+    return {
+      provider: "cloudflare_turnstile",
+      signal: "text:cloudflare+cf-challenge",
+      matchedText: "Cloudflare challenge"
+    };
+  }
+  return null;
 }
 
 function matchStandaloneChallengeLine(part: string): ChallengeMatch | null {
@@ -148,10 +210,29 @@ function matchStandaloneChallengeLine(part: string): ChallengeMatch | null {
 }
 
 /**
+ * Heuristic indicating that AXTree / snapshot text represents a multi-field
+ * business form or full application view rather than a short WAF interstitial.
+ */
+export function isLikelyBusinessFormText(text: string): boolean {
+  if (text.length === 0) return false;
+  const fieldMatches = text.match(AX_FORM_FIELD_ROLE_RE);
+  if (fieldMatches !== null && fieldMatches.length >= 3) return true;
+  let nonEmptyLines = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim().length > 0) {
+      nonEmptyLines += 1;
+      if (nonEmptyLines >= 40) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Inspect page body / AXTree text fragments for unambiguous bilingual
- * human-verification challenge directives and full-page interstitial phrases.
- * Never triggers on isolated nouns (`CAPTCHA`, `reCAPTCHA`, `Turnstile`,
- * `security check`, `安全验证`) in ordinary prose, docs, or policy text.
+ * human-verification challenge directives and Cloudflare-specific combinations.
+ * Never triggers on generic UI/form/2FA labels (`Attention required`,
+ * `Just a moment...`, `Please verify`, `Security check`, `请完成验证`, `安全验证`)
+ * or isolated nouns in ordinary prose, docs, or policy text.
  */
 export function detectChallengeFromText(...parts: unknown[]): ChallengeMatch | null {
   for (const part of parts) {
@@ -159,6 +240,10 @@ export function detectChallengeFromText(...parts: unknown[]): ChallengeMatch | n
     const match = CHALLENGE_RE.exec(part);
     if (match !== null) {
       return toChallengeMatch(match[0]);
+    }
+    const cfCombo = detectCloudflareTextCombo(part);
+    if (cfCombo !== null) {
+      return cfCombo;
     }
     const standalone = matchStandaloneChallengeLine(part);
     if (standalone !== null) {
@@ -169,22 +254,36 @@ export function detectChallengeFromText(...parts: unknown[]): ChallengeMatch | n
 }
 
 /**
- * Inspect a page `document.title` (or desktop window title) for strict
- * challenge-page titles such as `Just a moment...`, `Attention Required!`,
- * `CAPTCHA`, `Security Check`, `Human Verification`, or `安全验证`.
+ * Inspect a genuine page `document.title` (or desktop window title) for strict
+ * challenge-page titles such as `Attention Required! | Cloudflare`, `Just a moment...`
+ * (suppressed on large multi-field business forms), `CAPTCHA`, `Human Verification`,
+ * `Bot Verification`, or `人机验证`.
  */
-export function detectChallengeFromTitle(title: unknown): ChallengeMatch | null {
+export function detectChallengeFromTitle(
+  title: unknown,
+  options?: TitleChallengeOptions
+): ChallengeMatch | null {
   if (typeof title !== "string") return null;
   const trimmed = title.trim();
   if (trimmed.length === 0) return null;
 
+  if (CHALLENGE_TITLE_INTERSTITIAL_RE.test(trimmed)) {
+    if (options?.isLargeForm === true) return null;
+    return toChallengeMatch(trimmed, "title");
+  }
+
   const exact = CHALLENGE_TITLE_EXACT_RE.exec(trimmed);
   if (exact !== null) {
-    return toChallengeMatch(exact[0]);
+    return toChallengeMatch(exact[0], "title");
   }
 
   const textMatch = detectChallengeFromText(trimmed);
-  if (textMatch !== null) return textMatch;
+  if (textMatch !== null) {
+    return {
+      ...textMatch,
+      signal: `title:${textMatch.matchedText ?? trimmed}`
+    };
+  }
 
   const segments = trimmed.split(/\s*[|—–·]\s*|\s+-\s+|\s*[:：]\s*/);
   if (segments.length > 1) {
@@ -193,7 +292,7 @@ export function detectChallengeFromTitle(title: unknown): ChallengeMatch | null 
       if (s.length === 0) continue;
       const segMatch = CHALLENGE_TITLE_SEGMENT_RE.exec(s);
       if (segMatch !== null) {
-        return toChallengeMatch(segMatch[0]);
+        return toChallengeMatch(segMatch[0], "title");
       }
     }
   }
@@ -218,15 +317,29 @@ export function detectChallengeFromError(...parts: unknown[]): ChallengeMatch | 
 }
 
 /**
- * Inspect structured page signals with distinct rules for `title` vs `url`/body `text`.
+ * Inspect structured page signals with distinct rules for genuine `document.title`
+ * vs `url`/body `text`. Suppresses transient `Just a moment...` title hits on
+ * multi-field business form pages unless Cloudflare indicators are present.
  */
 export function detectChallengeFromPage(input: PageChallengeInput): ChallengeMatch | null {
-  const titleMatch = detectChallengeFromTitle(input.title);
-  if (titleMatch !== null) return titleMatch;
   const parts: unknown[] = [];
   if (input.url !== undefined) parts.push(input.url);
   if (input.text !== undefined) parts.push(input.text);
   if (input.extraParts !== undefined) parts.push(...input.extraParts);
+
+  const combinedBody = parts
+    .filter((p): p is string => typeof p === "string" && p.length > 0)
+    .join("\n");
+  const hasCloudflareBodySignal =
+    /\b(?:cloudflare|cf-turnstile|cf-error|challenges\.cloudflare\.com|checking if the site connection is secure|checking your browser)\b/i.test(
+      combinedBody
+    );
+  const isLargeForm =
+    !hasCloudflareBodySignal &&
+    (input.isLargeForm === true || isLikelyBusinessFormText(combinedBody));
+
+  const titleMatch = detectChallengeFromTitle(input.title, { isLargeForm });
+  if (titleMatch !== null) return titleMatch;
   return detectChallengeFromText(...parts);
 }
 
