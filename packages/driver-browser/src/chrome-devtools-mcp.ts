@@ -34,6 +34,7 @@ import {
 } from "@any-use/core";
 import {
   assertNoChallengeWithContext,
+  CDT_TRAILING_SECTION_HEADING_RE,
   challengeError,
   findField,
   imageDimensions,
@@ -174,8 +175,9 @@ export function buildMcpRoots(uploadDirs?: readonly string[]): McpFilesystemRoot
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
 const DEFAULT_CLICK_TOOL_TIMEOUT_MS = 8_000;
 const DEFAULT_DOM_HELPER_TIMEOUT_MS = 6_000;
-const DEFAULT_POST_SNAPSHOT_TIMEOUT_MS = 6_000;
-const DEFAULT_CLICK_ACT_DEADLINE_MS = 20_000;
+const DEFAULT_POST_SNAPSHOT_TIMEOUT_MS = 5_000;
+const DEFAULT_POST_CLICK_CAPTURE_BUDGET_MS = 5_000;
+const DEFAULT_CLICK_ACT_DEADLINE_MS = 18_000;
 const DEFAULT_POST_CLICK_SETTLE_MS = 140;
 const DEFAULT_SELECT_PAGE_TIMEOUT_MS = 5_000;
 const DEFAULT_SCREENSHOT_TIMEOUT_MS = 15_000;
@@ -639,13 +641,32 @@ function requireUploadPaths(req: ActRequest): string[] {
   return paths;
 }
 
-function extractSnapshotSection(text: string): string {
-  const marker = "## Latest page snapshot";
-  const index = text.indexOf(marker);
-  if (index < 0) return text;
-  const after = text.slice(index + marker.length);
-  const nextHeading = after.search(/\r?\n##\s+/);
-  return (nextHeading >= 0 ? after.slice(0, nextHeading) : after).trim();
+export function extractSnapshotSection(text: string): string {
+  const headingMatch = /(?:^|\r?\n)## Latest page snapshot(?=\r?\n|$)/.exec(text);
+  let after: string;
+  if (headingMatch !== null) {
+    after = text.slice(headingMatch.index + headingMatch[0].length);
+  } else {
+    const marker = "## Latest page snapshot";
+    const index = text.indexOf(marker);
+    if (index < 0) return text;
+    after = text.slice(index + marker.length);
+  }
+  const lines = after.split(/\r?\n/);
+  let lastUidLineIndex = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (/^\s*(?:[-*]\s+)?uid=[^\s]+(?:\s|$)/.test(lines[i] as string)) {
+      lastUidLineIndex = i;
+    }
+  }
+  let cutIndex = lines.length;
+  for (let i = lastUidLineIndex + 1; i < lines.length; i += 1) {
+    if (CDT_TRAILING_SECTION_HEADING_RE.test((lines[i] as string).trim())) {
+      cutIndex = i;
+      break;
+    }
+  }
+  return lines.slice(0, cutIndex).join("\n").trim();
 }
 
 function readSavedScreenshotBase64(text: string): string | undefined {
@@ -718,6 +739,18 @@ function findUidByMarker(nodes: A11yNode[], marker: string): string | undefined 
     return undefined;
   };
   return walk(nodes, true) ?? walk(nodes, false);
+}
+
+function findUidByMarkerInRawText(rawText: string, marker: string): string | undefined {
+  if (rawText === "" || marker === "") return undefined;
+  const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const exactRe = new RegExp(`^\\s*(?:[-*]\\s+)?uid=([^\\s]+)\\s+[^\\r\\n]*"${escaped}"`, "m");
+  const exact = exactRe.exec(rawText);
+  if (exact !== null) return exact[1];
+  const lineRe = new RegExp(`^\\s*(?:[-*]\\s+)?uid=([^\\s]+)\\s+[^\\r\\n]*${escaped}`, "m");
+  const lineMatch = lineRe.exec(rawText);
+  if (lineMatch !== null) return lineMatch[1];
+  return undefined;
 }
 
 function isClickAtUnavailableError(error: unknown): boolean {
@@ -2090,55 +2123,86 @@ export class ChromeDevtoolsMcpUpstream {
       preferTakeSnapshot: boolean;
     }
   ): Promise<A11yNode[] | undefined> {
-    const settleBudget = Math.min(DEFAULT_POST_CLICK_SETTLE_MS, Math.max(0, options.remainingMs() - 600));
-    if (settleBudget > 0) {
-      await this.settleBrief(settleBudget);
-    }
-    const domScanBudget = Math.min(DEFAULT_DOM_SCAN_TIMEOUT_MS, Math.max(250, options.remainingMs()));
-    const domScan = await this.scanDomInteractiveNodes(pageId, domScanBudget);
-    if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
+    const postCapMs = Math.min(DEFAULT_POST_CLICK_CAPTURE_BUDGET_MS, options.remainingMs());
+    if (postCapMs <= 0) return undefined;
+    const postDeadlineAt = Date.now() + postCapMs;
+    const postRemainingMs = (): number =>
+      Math.max(0, Math.min(options.remainingMs(), postDeadlineAt - Date.now()));
 
-    const canReusePreviousWithoutSnapshot =
-      !options.preferTakeSnapshot &&
-      options.previousNodes !== undefined &&
-      options.previousNodes.length > 0 &&
-      hasNewDomInteractiveItems(options.previousNodes, domScan.items);
+    let latestDomItems: DomInteractiveCandidate[] = [];
+    const buildDomFallback = (): A11yNode[] | undefined => {
+      if (latestDomItems.length === 0) return undefined;
+      const baseNodes = stripDomSyntheticNodes(options.previousNodes ?? []);
+      return mergeDomInteractiveNodes(baseNodes, latestDomItems);
+    };
 
-    if (!canReusePreviousWithoutSnapshot) {
-      const snapRemaining = options.remainingMs();
-      if (snapRemaining > 0) {
-        const snapBudget = Math.min(DEFAULT_POST_SNAPSHOT_TIMEOUT_MS, Math.max(50, snapRemaining));
-        try {
-          const snapResult = await this.tool(
-            "take_snapshot",
-            { pageId, verbose: false },
-            { timeoutMs: snapBudget }
-          );
-          this.assertNoToolChallenge(pageId, snapResult);
-          this.observePageResult(pageId, snapResult);
-          const data = mcpData(snapResult);
-          const text = mcpText(snapResult);
-          const source =
-            data !== undefined && typeof data !== "string"
-              ? data
-              : extractSnapshotSection(typeof data === "string" ? data : text);
-          const axNodes = nodesFromAny(source);
-          if (axNodes.length > 0) {
-            return domScan.items.length > 0 ? mergeDomInteractiveNodes(axNodes, domScan.items) : axNodes;
+    const runCapture = async (): Promise<A11yNode[] | undefined> => {
+      const remForSettle = postRemainingMs();
+      const settleBudget = Math.min(DEFAULT_POST_CLICK_SETTLE_MS, Math.max(0, remForSettle - 600));
+      if (settleBudget > 0) {
+        await this.settleBrief(settleBudget);
+      }
+
+      const remForDom = postRemainingMs();
+      if (remForDom <= 0) return undefined;
+      const domScanBudget = Math.min(DEFAULT_DOM_SCAN_TIMEOUT_MS, remForDom);
+      const domScan = await this.scanDomInteractiveNodes(pageId, domScanBudget);
+      if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
+      latestDomItems = domScan.items;
+
+      const canReusePreviousWithoutSnapshot =
+        !options.preferTakeSnapshot &&
+        options.previousNodes !== undefined &&
+        options.previousNodes.length > 0 &&
+        hasNewDomInteractiveItems(options.previousNodes, domScan.items);
+
+      if (!canReusePreviousWithoutSnapshot) {
+        const snapRemaining = postRemainingMs();
+        if (snapRemaining > 0) {
+          const snapBudget = Math.min(DEFAULT_POST_SNAPSHOT_TIMEOUT_MS, snapRemaining);
+          try {
+            const snapResult = await this.tool(
+              "take_snapshot",
+              { pageId, verbose: false },
+              { timeoutMs: snapBudget }
+            );
+            this.assertNoToolChallenge(pageId, snapResult);
+            this.observePageResult(pageId, snapResult);
+            const data = mcpData(snapResult);
+            const text = mcpText(snapResult);
+            const source =
+              data !== undefined && typeof data !== "string"
+                ? data
+                : extractSnapshotSection(typeof data === "string" ? data : text);
+            const axNodes = nodesFromAny(source);
+            if (axNodes.length > 0) {
+              return domScan.items.length > 0 ? mergeDomInteractiveNodes(axNodes, domScan.items) : axNodes;
+            }
+          } catch (error) {
+            // Challenge errors must always surface immediately; slow/failing post-snapshot
+            // must NEVER turn a completed click into a 30s wait_timeout!
+            if (error instanceof AnyError && error.code === "challenge_detected") throw error;
           }
-        } catch (error) {
-          // Challenge errors must always surface immediately; slow/failing post-snapshot
-          // must NEVER turn a completed click into a 30s wait_timeout!
-          if (error instanceof AnyError && error.code === "challenge_detected") throw error;
         }
       }
-    }
 
-    if (domScan.items.length > 0) {
-      const baseNodes = stripDomSyntheticNodes(options.previousNodes ?? []);
-      return mergeDomInteractiveNodes(baseNodes, domScan.items);
+      return buildDomFallback();
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const capturePromise = runCapture();
+    capturePromise.catch(() => { /* handled via race */ });
+    try {
+      return await new Promise<A11yNode[] | undefined>((resolve, reject) => {
+        timer = setTimeout(() => {
+          resolve(buildDomFallback());
+        }, postCapMs);
+        timer.unref?.();
+        capturePromise.then(resolve, reject);
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
-    return undefined;
   }
 
   private async domClickByUid(
@@ -2152,7 +2216,8 @@ export class ChromeDevtoolsMcpUpstream {
     const action = dblClick ? "dblclick" : "click";
     const skipPostSnapshot = req.skipPostSnapshot === true;
     const shouldRevealPost = !dblClick && !skipPostSnapshot && req.revealDiff !== false;
-    const clickBudget = Math.min(DEFAULT_DOM_HELPER_TIMEOUT_MS, Math.max(1_500, remainingMs()));
+    const rem = remainingMs();
+    const clickBudget = Math.min(DEFAULT_DOM_HELPER_TIMEOUT_MS, Math.max(1, rem));
     const clicked = await this.runInternalDomHelper(
       pageId,
       buildElementClickScript(action),
@@ -2179,7 +2244,7 @@ export class ChromeDevtoolsMcpUpstream {
         ...(num(clicked.y) !== undefined ? { y: num(clicked.y) } : {})
       }
     };
-    if (shouldRevealPost) {
+    if (shouldRevealPost && remainingMs() > 0) {
       const postNodes = await this.capturePostClickNodes(pageId, {
         previousNodes,
         remainingMs,
@@ -2196,7 +2261,8 @@ export class ChromeDevtoolsMcpUpstream {
     locator: DomTargetLocator,
     dblClick: boolean,
     isDomRef = false,
-    previousNodes?: A11yNode[]
+    previousNodes?: A11yNode[],
+    sharedBudget?: { totalMs: number; remainingMs: () => number }
   ): Promise<ChromeDevtoolsActResult> {
     const action = dblClick ? "dblclick" : "click";
     const meta = locatorResultMeta(locator);
@@ -2207,19 +2273,19 @@ export class ChromeDevtoolsMcpUpstream {
       !skipPostSnapshot &&
       req.revealDiff !== false &&
       (previousNodes !== undefined || req.revealDiff === true);
-    const budget = this.clickActBudget();
+    const budget = sharedBudget ?? this.clickActBudget();
     if (this.clickAtAvailable !== false) {
       const located = await this.runInternalDomHelper(pageId, buildSelectorLocateScript(locator, action), {
         waitForStableDom: false,
         locator,
         isDomRef,
         actionLabel: action,
-        timeoutMs: Math.min(4_000, Math.max(500, budget.remainingMs()))
+        timeoutMs: Math.min(3_000, Math.max(1, budget.remainingMs()))
       });
       const x = num(located.x);
       const y = num(located.y);
       const inViewport = located.inViewport === true;
-      if (inViewport && x !== undefined && y !== undefined) {
+      if (inViewport && x !== undefined && y !== undefined && budget.remainingMs() > 0) {
         try {
           const clickResult = await this.tool(
             "click_at",
@@ -2230,7 +2296,7 @@ export class ChromeDevtoolsMcpUpstream {
               ...(dblClick ? { dblClick: true } : {}),
               includeSnapshot: !skipPostSnapshot
             },
-            { timeoutMs: Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.max(500, budget.remainingMs())) }
+            { timeoutMs: Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.max(1, budget.remainingMs())) }
           );
           this.clickAtAvailable = true;
           this.assertNoToolChallenge(pageId, clickResult);
@@ -2244,11 +2310,13 @@ export class ChromeDevtoolsMcpUpstream {
           };
           if (!skipPostSnapshot) {
             let postNodes = extractCdtSnapshotNodes(clickResult);
-            if (shouldRevealDom) {
-              const domScan = await this.scanDomInteractiveNodes(
-                pageId,
-                Math.min(DEFAULT_DOM_SCAN_TIMEOUT_MS, Math.max(250, budget.remainingMs()))
-              );
+            const postDomBudget = Math.min(
+              DEFAULT_DOM_SCAN_TIMEOUT_MS,
+              DEFAULT_POST_CLICK_CAPTURE_BUDGET_MS,
+              budget.remainingMs()
+            );
+            if (shouldRevealDom && postDomBudget > 0) {
+              const domScan = await this.scanDomInteractiveNodes(pageId, postDomBudget);
               if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
               if (domScan.items.length > 0) {
                 const baseNodes = postNodes ?? stripDomSyntheticNodes(previousNodes ?? []);
@@ -2277,7 +2345,7 @@ export class ChromeDevtoolsMcpUpstream {
         locator,
         isDomRef,
         actionLabel: action,
-        timeoutMs: Math.min(DEFAULT_DOM_HELPER_TIMEOUT_MS, Math.max(1_500, budget.remainingMs()))
+        timeoutMs: Math.min(DEFAULT_DOM_HELPER_TIMEOUT_MS, Math.max(1, budget.remainingMs()))
       }
     );
     const out: ChromeDevtoolsActResult = {
@@ -2404,12 +2472,15 @@ export class ChromeDevtoolsMcpUpstream {
       this.assertNoToolChallenge(pageId, snapResult);
       const data = mcpData(snapResult);
       const text = mcpText(snapResult);
+      const rawSnapshotText = typeof data === "string" ? data : text;
       const source =
         data !== undefined && typeof data !== "string"
           ? data
-          : extractSnapshotSection(typeof data === "string" ? data : text);
+          : extractSnapshotSection(rawSnapshotText);
       const nodes = nodesFromAny(source);
-      const targetUid = findUidByMarker(nodes, marker);
+      const targetUid =
+        findUidByMarker(nodes, marker) ??
+        findUidByMarkerInRawText(rawSnapshotText, marker);
       if (targetUid === undefined) {
         throw new AnyError(
           "not_found",
@@ -2562,12 +2633,26 @@ export class ChromeDevtoolsMcpUpstream {
         hint: 'Example: act browser:chrome:1 eval --expression "document.title"'
       });
     }
-    const pageId = await this.pageIdFor(target);
+    const isClickKind = req.kind === "click" || req.kind === "dblclick";
+    const clickBudget = isClickKind ? this.clickActBudget() : undefined;
+    const pageId = await this.pageIdFor(
+      target,
+      clickBudget !== undefined
+        ? Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, Math.max(1, clickBudget.remainingMs()))
+        : undefined
+    );
     if (req.kind === "eval") return this.evalScript(target, req, pageId);
     if (req.kind === "upload") {
       return this.uploadFiles(target, req, upstreamRef, uploadPaths, pageId);
     }
-    await this.selectPage(target, pageId);
+    await this.selectPage(
+      target,
+      pageId,
+      false,
+      clickBudget !== undefined
+        ? Math.min(DEFAULT_SELECT_PAGE_TIMEOUT_MS, Math.max(1, clickBudget.remainingMs()))
+        : undefined
+    );
     const skipPostSnapshot = req.skipPostSnapshot === true;
     const domSel = domRefSelector(upstreamRef);
     const uid = domSel !== undefined
@@ -2596,6 +2681,7 @@ export class ChromeDevtoolsMcpUpstream {
       case "dblclick": {
         const dblClick = req.kind === "dblclick";
         const resolved = requireTarget();
+        const budget = clickBudget ?? this.clickActBudget();
         if (resolved.uid === undefined && resolved.locator !== undefined) {
           return this.clickByLocator(
             pageId,
@@ -2603,11 +2689,11 @@ export class ChromeDevtoolsMcpUpstream {
             resolved.locator,
             dblClick,
             resolved.isDomRef,
-            state?.previousNodes
+            state?.previousNodes,
+            budget
           );
         }
         const clickUid = resolved.uid as string;
-        const budget = this.clickActBudget();
         const nativeClickBudget = Math.max(
           1,
           Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.trunc(budget.totalMs * 0.4), budget.remainingMs())
@@ -2634,17 +2720,20 @@ export class ChromeDevtoolsMcpUpstream {
           };
           if (!skipPostSnapshot) {
             let postNodes = extractCdtSnapshotNodes(clickResult);
+            const postDomBudget = Math.min(
+              DEFAULT_DOM_SCAN_TIMEOUT_MS,
+              DEFAULT_POST_CLICK_CAPTURE_BUDGET_MS,
+              budget.remainingMs()
+            );
             if (
               !dblClick &&
               req.revealDiff !== false &&
               (state?.previousNodes !== undefined || req.revealDiff === true) &&
               postNodes !== undefined &&
-              postNodes.length > 0
+              postNodes.length > 0 &&
+              postDomBudget > 0
             ) {
-              const domScan = await this.scanDomInteractiveNodes(
-                pageId,
-                Math.min(DEFAULT_DOM_SCAN_TIMEOUT_MS, Math.max(250, budget.remainingMs()))
-              );
+              const domScan = await this.scanDomInteractiveNodes(pageId, postDomBudget);
               if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
               if (domScan.items.length > 0) {
                 postNodes = mergeDomInteractiveNodes(postNodes, domScan.items);

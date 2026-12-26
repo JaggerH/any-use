@@ -1862,104 +1862,301 @@ export function buildPrepareUploadScript(
   target: string | DomTargetLocator | null,
   marker: string
 ): string {
-  const resolveSnippet = target === null
-    ? `(rootEl) => {
-  if (!rootEl) return { ok: false, reason: "not_found" };
-  const findFileInput = (start) => {
-    if (start.tagName && start.tagName.toUpperCase() === "INPUT" && String(start.type || "").toLowerCase() === "file") {
-      return start;
-    }
-    if (typeof start.querySelector === "function") {
-      const direct = start.querySelector('input[type="file"]');
-      if (direct) return direct;
-    }
-    const container = typeof start.closest === "function"
-      ? start.closest('.el-upload, .ant-upload, [class*="upload"], label, form')
-      : null;
-    if (container && typeof container.querySelector === "function") {
-      const inContainer = container.querySelector('input[type="file"]');
-      if (inContainer) return inContainer;
-    }
-    let parent = start.parentElement;
-    for (let depth = 0; depth < 3 && parent; depth += 1) {
-      if (typeof parent.querySelector === "function") {
-        const nearby = parent.querySelector('input[type="file"]');
-        if (nearby) return nearby;
-      }
-      parent = parent.parentElement;
+  const sharedUploadHelpers = `
+  const isFileInputEl = (node) =>
+    !!(node && node.tagName && node.tagName.toUpperCase() === "INPUT" && String(node.type || "").toLowerCase() === "file");
+  const getParentEl = (node) => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    if (typeof node.getRootNode === "function") {
+      const root = node.getRootNode();
+      if (root && root.host) return root.host;
     }
     return null;
   };
-  const el = findFileInput(rootEl);
-  if (!el) return { ok: false, reason: "no_file_input" };`
+  const queryFileInputs = (container) => {
+    if (!container) return [];
+    if (typeof container.querySelectorAll === "function") {
+      try {
+        return Array.from(container.querySelectorAll('input[type="file"]')).filter(isFileInputEl);
+      } catch {}
+    }
+    if (typeof container.querySelector === "function") {
+      try {
+        const single = container.querySelector('input[type="file"]');
+        return isFileInputEl(single) ? [single] : [];
+      } catch {}
+    }
+    return [];
+  };
+  const findFileInput = (start, allowFormFallback) => {
+    if (!start) return null;
+    if (isFileInputEl(start)) return start;
+    if (start.tagName && start.tagName.toUpperCase() === "LABEL" && typeof start.getAttribute === "function") {
+      const forId = start.getAttribute("for");
+      if (forId) {
+        const root = typeof start.getRootNode === "function" ? start.getRootNode() : document;
+        const forEl =
+          (root && typeof root.getElementById === "function" ? root.getElementById(forId) : null) ||
+          (typeof document.getElementById === "function" ? document.getElementById(forId) : null);
+        if (isFileInputEl(forEl)) return forEl;
+      }
+    }
+    const direct = queryFileInputs(start);
+    if (direct.length === 1) return direct[0];
+    if (direct.length > 1) return direct[0];
+    if (typeof start.closest === "function") {
+      const tightContainer = start.closest('.ant-upload, .el-upload, [class*="upload"], label');
+      if (tightContainer) {
+        const inContainer = queryFileInputs(tightContainer);
+        if (inContainer.length === 1) return inContainer[0];
+      }
+    }
+    let parent = getParentEl(start);
+    for (let depth = 0; depth < 3 && parent; depth += 1) {
+      const pTag = (parent.tagName || "").toUpperCase();
+      if (pTag === "BODY" || pTag === "HTML" || pTag === "FORM") break;
+      const nearby = queryFileInputs(parent);
+      if (nearby.length === 1) return nearby[0];
+      if (nearby.length > 1) break;
+      parent = getParentEl(parent);
+    }
+    if (allowFormFallback && typeof start.closest === "function") {
+      const form = start.closest("form");
+      if (form) {
+        const inForm = queryFileInputs(form);
+        if (inForm.length === 1) return inForm[0];
+      }
+    }
+    return null;
+  };
+`;
+
+  const resolveSnippet = target === null
+    ? `(rootEl) => {
+  if (!rootEl) return { ok: false, reason: "not_found" };
+  ${sharedUploadHelpers}
+  const el = findFileInput(rootEl, true);
+  if (!el) return { ok: false, reason: "no_file_input" };
+  const resolvedFromButton = el !== rootEl;`
     : `() => {
 ${buildLocatorPreamble(target, "upload")}
-  let el = found.el;
-  const isDirectFile = el.tagName && el.tagName.toUpperCase() === "INPUT" && String(el.type || "").toLowerCase() === "file";
-  if (!isDirectFile && typeof el.querySelector === "function") {
-    const nested = el.querySelector('input[type="file"]');
-    if (nested) el = nested;
-  }`;
+  ${sharedUploadHelpers}
+  const associated = findFileInput(found.el, false);
+  const el = associated || found.el;
+  const resolvedFromButton = el !== found.el;`;
 
   return `${resolveSnippet}
   const marker = ${JSON.stringify(marker)};
+  const inspectHidden = (node) => {
+    const hasHidden = typeof node.hasAttribute === "function" && node.hasAttribute("hidden");
+    const ariaHiddenVal = typeof node.getAttribute === "function" ? node.getAttribute("aria-hidden") : null;
+    const hasAriaHidden = typeof ariaHiddenVal === "string" && ariaHiddenVal.trim().toLowerCase() === "true";
+    const computed = typeof window.getComputedStyle === "function" ? window.getComputedStyle(node) : null;
+    const isDisplayNone = !!(computed && computed.display === "none");
+    const isVisHidden = !!(computed && computed.visibility === "hidden");
+    const opacityNum = computed ? parseFloat(computed.opacity || "1") : NaN;
+    const isZeroOpacity = !Number.isNaN(opacityNum) && opacityNum <= 0;
+    const rect = typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null;
+    const isZeroBox = !rect || rect.width <= 0 || rect.height <= 0;
+    return {
+      hasHidden,
+      hasAriaHidden,
+      isDisplayNone,
+      isVisHidden,
+      isZeroOpacity,
+      isZeroBox,
+      hidden: hasHidden || hasAriaHidden || isDisplayNone || isVisHidden || isZeroOpacity || isZeroBox
+    };
+  };
+
+  const targetState = inspectHidden(el);
+  let unhiddenAncestors = 0;
+  let anc = getParentEl(el);
+  for (let depth = 0; depth < 32 && anc; depth += 1) {
+    const aTag = (anc.tagName || "").toUpperCase();
+    if (aTag === "HTML") break;
+    const aState = inspectHidden(anc);
+    if (aTag === "BODY") {
+      if (aState.hasAriaHidden) {
+        const bodyOrig = {
+          style: typeof anc.getAttribute === "function" ? anc.getAttribute("style") : null,
+          hidden: typeof anc.hasAttribute === "function" && anc.hasAttribute("hidden"),
+          ariaHidden: typeof anc.getAttribute === "function" ? anc.getAttribute("aria-hidden") : null
+        };
+        anc.setAttribute("data-any-use-upload-ancestor", marker);
+        anc.setAttribute("data-any-use-upload-orig", JSON.stringify(bodyOrig));
+        if (typeof anc.removeAttribute === "function") anc.removeAttribute("aria-hidden");
+        unhiddenAncestors += 1;
+      }
+      break;
+    }
+    const ancNeedsUnhide =
+      aState.hasHidden ||
+      aState.hasAriaHidden ||
+      aState.isDisplayNone ||
+      aState.isVisHidden ||
+      aState.isZeroOpacity ||
+      aState.isZeroBox;
+    if (ancNeedsUnhide) {
+      const ancOrig = {
+        style: typeof anc.getAttribute === "function" ? anc.getAttribute("style") : null,
+        hidden: typeof anc.hasAttribute === "function" && anc.hasAttribute("hidden"),
+        ariaHidden: typeof anc.getAttribute === "function" ? anc.getAttribute("aria-hidden") : null
+      };
+      anc.setAttribute("data-any-use-upload-ancestor", marker);
+      anc.setAttribute("data-any-use-upload-orig", JSON.stringify(ancOrig));
+      if (aState.hasHidden && typeof anc.removeAttribute === "function") anc.removeAttribute("hidden");
+      if (aState.hasAriaHidden && typeof anc.removeAttribute === "function") anc.removeAttribute("aria-hidden");
+      if (anc.style && typeof anc.style.setProperty === "function") {
+        if (aState.isDisplayNone || aState.hasHidden) {
+          anc.style.setProperty("display", "block", "important");
+        }
+        if (aState.isVisHidden || aState.isDisplayNone || aState.hasHidden) {
+          anc.style.setProperty("visibility", "visible", "important");
+        }
+        if (aState.isDisplayNone || aState.isVisHidden || aState.hasHidden || aState.isZeroOpacity) {
+          anc.style.setProperty("opacity", "0.01", "important");
+        }
+        if (aState.isZeroBox) {
+          anc.style.setProperty("min-width", "1px", "important");
+          anc.style.setProperty("min-height", "1px", "important");
+        }
+        if (aState.isDisplayNone || aState.isVisHidden || aState.hasHidden) {
+          anc.style.setProperty("pointer-events", "none", "important");
+        }
+      }
+      unhiddenAncestors += 1;
+    }
+    anc = getParentEl(anc);
+  }
+
   const orig = {
     style: el.getAttribute("style"),
     hidden: el.hasAttribute("hidden"),
+    ariaHidden: el.getAttribute("aria-hidden"),
     ariaLabel: el.getAttribute("aria-label"),
     tabIndex: el.getAttribute("tabindex")
   };
   el.setAttribute("data-any-use-upload-id", marker);
   el.setAttribute("data-any-use-upload-orig", JSON.stringify(orig));
-  const computed = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
-  const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
-  const wasHidden =
-    el.hasAttribute("hidden") ||
-    (computed !== null && (computed.display === "none" || computed.visibility === "hidden" || computed.opacity === "0")) ||
-    !rect ||
-    rect.width <= 0 ||
-    rect.height <= 0;
-  if (wasHidden) {
-    el.removeAttribute("hidden");
+  const isFileInput = isFileInputEl(el);
+  const wasHidden = targetState.hidden || unhiddenAncestors > 0;
+  if (el.hasAttribute("hidden")) el.removeAttribute("hidden");
+  if (el.hasAttribute("aria-hidden")) el.removeAttribute("aria-hidden");
+  if (wasHidden && isFileInput && el.style && typeof el.style.setProperty === "function") {
     el.style.setProperty("display", "block", "important");
     el.style.setProperty("visibility", "visible", "important");
-    el.style.setProperty("position", "fixed", "important");
-    el.style.setProperty("left", "-9999px", "important");
-    el.style.setProperty("top", "0", "important");
+    el.style.setProperty("opacity", "0.01", "important");
     el.style.setProperty("width", "1px", "important");
     el.style.setProperty("height", "1px", "important");
-    el.style.setProperty("opacity", "0.01", "important");
-    el.style.setProperty("pointer-events", "auto", "important");
+    el.style.setProperty("position", "fixed", "important");
+    el.style.setProperty("left", "0", "important");
+    el.style.setProperty("top", "0", "important");
+    el.style.setProperty("pointer-events", "none", "important");
+  } else if (wasHidden && !isFileInput && el.style && typeof el.style.setProperty === "function") {
+    if (targetState.isDisplayNone || targetState.hasHidden) {
+      el.style.setProperty("display", "block", "important");
+    }
+    if (targetState.isVisHidden || targetState.isDisplayNone || targetState.hasHidden) {
+      el.style.setProperty("visibility", "visible", "important");
+    }
   }
   el.setAttribute("aria-label", marker);
-  const isFileInput = !!(el.tagName && el.tagName.toUpperCase() === "INPUT" && String(el.type || "").toLowerCase() === "file");
-  return { ok: true, marker, isFileInput, wasHidden, tagName: el.tagName || "" };
+  return {
+    ok: true,
+    marker,
+    isFileInput,
+    wasHidden,
+    unhiddenAncestors,
+    resolvedFromButton,
+    tagName: el.tagName || ""
+  };
 }`;
 }
 
 export function buildRestoreUploadScript(marker: string): string {
   return `() => {
   const marker = ${JSON.stringify(marker)};
-  const el = document.querySelector('[data-any-use-upload-id="' + marker + '"]');
-  if (!el) return { ok: true, restored: false };
-  let orig = null;
-  try {
-    const raw = el.getAttribute("data-any-use-upload-orig");
-    if (raw) orig = JSON.parse(raw);
-  } catch {}
-  el.removeAttribute("data-any-use-upload-id");
-  el.removeAttribute("data-any-use-upload-orig");
-  if (orig) {
-    if (orig.style === null || orig.style === undefined) el.removeAttribute("style");
-    else el.setAttribute("style", orig.style);
-    if (orig.hidden) el.setAttribute("hidden", "");
-    else el.removeAttribute("hidden");
-    if (orig.ariaLabel === null || orig.ariaLabel === undefined) el.removeAttribute("aria-label");
-    else el.setAttribute("aria-label", orig.ariaLabel);
-    if (orig.tabIndex === null || orig.tabIndex === undefined) el.removeAttribute("tabindex");
-    else el.setAttribute("tabindex", orig.tabIndex);
+  const matched = [];
+  const seen = new Set();
+  const matchesMarker = (node) => {
+    if (!node || typeof node.getAttribute !== "function") return false;
+    return (
+      node.getAttribute("data-any-use-upload-id") === marker ||
+      node.getAttribute("data-any-use-upload-ancestor") === marker
+    );
+  };
+  const add = (node) => {
+    if (node && !seen.has(node) && matchesMarker(node)) {
+      seen.add(node);
+      matched.push(node);
+    }
+  };
+  const sel = '[data-any-use-upload-id="' + marker + '"], [data-any-use-upload-ancestor="' + marker + '"]';
+  if (typeof document.querySelectorAll === "function") {
+    try {
+      const list = document.querySelectorAll(sel);
+      for (let i = 0; i < list.length; i += 1) add(list[i]);
+    } catch {}
   }
-  return { ok: true, restored: true };
+  if (matched.length === 0 && typeof document.querySelector === "function") {
+    try {
+      add(document.querySelector('[data-any-use-upload-id="' + marker + '"]'));
+    } catch {}
+  }
+  const root = document.body || document.documentElement;
+  if (root) {
+    const stack = [root];
+    let visited = 0;
+    while (stack.length > 0 && visited < 12000) {
+      const cur = stack.pop();
+      if (!cur || cur.nodeType !== 1) continue;
+      visited += 1;
+      if (matchesMarker(cur)) add(cur);
+      if (cur.shadowRoot && cur.shadowRoot.children) {
+        const sKids = Array.from(cur.shadowRoot.children);
+        for (let i = sKids.length - 1; i >= 0; i -= 1) stack.push(sKids[i]);
+      }
+      if (cur.children) {
+        const kids = Array.from(cur.children);
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      }
+    }
+  }
+  if (matched.length === 0) return { ok: true, restored: false };
+  for (let i = 0; i < matched.length; i += 1) {
+    const el = matched[i];
+    let orig = null;
+    try {
+      const raw = el.getAttribute("data-any-use-upload-orig");
+      if (raw) orig = JSON.parse(raw);
+    } catch {}
+    el.removeAttribute("data-any-use-upload-id");
+    el.removeAttribute("data-any-use-upload-ancestor");
+    el.removeAttribute("data-any-use-upload-orig");
+    if (orig) {
+      if (orig.style === null || orig.style === undefined) el.removeAttribute("style");
+      else el.setAttribute("style", orig.style);
+      if (orig.hidden) el.setAttribute("hidden", "");
+      else el.removeAttribute("hidden");
+      if (Object.prototype.hasOwnProperty.call(orig, "ariaHidden")) {
+        if (orig.ariaHidden === null || orig.ariaHidden === undefined) el.removeAttribute("aria-hidden");
+        else el.setAttribute("aria-hidden", orig.ariaHidden);
+      }
+      if (Object.prototype.hasOwnProperty.call(orig, "ariaLabel")) {
+        if (orig.ariaLabel === null || orig.ariaLabel === undefined) el.removeAttribute("aria-label");
+        else el.setAttribute("aria-label", orig.ariaLabel);
+      }
+      if (Object.prototype.hasOwnProperty.call(orig, "tabIndex")) {
+        if (orig.tabIndex === null || orig.tabIndex === undefined) el.removeAttribute("tabindex");
+        else el.setAttribute("tabindex", orig.tabIndex);
+      }
+    }
+  }
+  return matched.length > 1
+    ? { ok: true, restored: true, restoredCount: matched.length }
+    : { ok: true, restored: true };
 }`;
 }
 

@@ -620,7 +620,9 @@ describe("Fix 3: Bulletproof act upload with --selector and hidden <input type='
     expect(prep).toMatchObject({ ok: true, wasHidden: true });
     expect(attrs.get("aria-label")).toBe("marker-1");
     expect(styleProps.get("display")).toBe("block");
-    expect(styleProps.get("left")).toBe("-9999px");
+    expect(styleProps.get("left")).toBe("0");
+    expect(styleProps.get("top")).toBe("0");
+    expect(styleProps.get("pointer-events")).toBe("none");
 
     const restoreFn = new Function("document", `return (${buildRestoreUploadScript("marker-1")})`)(fakeDoc) as () => { ok: boolean; restored: boolean };
     const restored = restoreFn();
