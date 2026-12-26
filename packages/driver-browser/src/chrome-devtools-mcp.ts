@@ -563,9 +563,35 @@ interface ParsedPage {
   selected: boolean;
 }
 
+function extractPagesSection(text: string): string | undefined {
+  const headingMatch = /(?:^|\r?\n)## Pages(?=\r?\n|$)/.exec(text);
+  if (headingMatch !== null) {
+    const after = text.slice(headingMatch.index + headingMatch[0].length);
+    const lines = after.split(/\r?\n/);
+    const kept: string[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("## ")) break;
+      kept.push(line);
+    }
+    return kept.join("\n").trim();
+  }
+  // Never parse AXTree / snapshot body lines (e.g. multiline markdown numbered lists
+  // like `1. \`sock_s_getnameinfo()\` ...` inside a textbox) as `list_pages` entries.
+  if (
+    /(?:^|\r?\n)## Latest page snapshot(?=\r?\n|$)/.test(text) ||
+    /(?:^|\r?\n)\s*(?:[-*]\s+)?uid=[^\s]+(?:\s|$)/.test(text)
+  ) {
+    return undefined;
+  }
+  return text;
+}
+
 function parsePagesText(text: string): Array<Record<string, unknown>> {
+  const section = extractPagesSection(text);
+  if (section === undefined || section === "") return [];
   const pages: Array<Record<string, unknown>> = [];
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of section.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (trimmed === "" || trimmed.startsWith("#")) continue;
     const match = trimmed.match(/^(\d+)[:.)]?\s+(.*)$/);
@@ -1386,23 +1412,18 @@ export class ChromeDevtoolsMcpUpstream {
     pageId: number,
     result?: McpToolResult,
     fallbackUrl?: string,
-    fallbackTitle?: string
+    fallbackTitle?: string,
+    domMeta?: { pageTitle?: string; pageUrl?: string }
   ): { target: string; url: string; title: string } {
-    let url: string | undefined;
-    let title: string | undefined;
+    // Priority: domScan.pageTitle -> structured result title -> RootWebArea depth-0 root title
+    //           -> ## Pages section -> explicit fallback -> cached list_pages title.
+    let url: string | undefined = str(domMeta?.pageUrl);
+    let title: string | undefined = str(domMeta?.pageTitle);
     if (result !== undefined) {
       const data = mcpData(result);
       if (isRecord(data)) {
-        url = str(data.url);
-        title = str(data.title);
-      }
-      if (url === undefined || title === undefined) {
-        const pages = this.parsePagesResult(result);
-        const match = pages.find((page) => page.pageId === pageId) ?? pages.find((page) => page.selected);
-        if (match !== undefined) {
-          url = url ?? match.url;
-          title = title ?? match.title;
-        }
+        url = url ?? str(data.pageUrl) ?? str(data.url);
+        title = title ?? str(data.pageTitle) ?? str(data.title);
       }
       if (url === undefined || title === undefined) {
         const rawText = typeof data === "string" ? data : mcpText(result);
@@ -1417,6 +1438,19 @@ export class ChromeDevtoolsMcpUpstream {
           }
         }
       }
+      if (url === undefined || title === undefined) {
+        const pages = this.parsePagesResult(result);
+        const match = pages.find((page) => page.pageId === pageId) ?? pages.find((page) => page.selected);
+        if (match !== undefined) {
+          url = url ?? match.url;
+          title = title ?? match.title;
+        }
+      }
+      this.rememberPageInfo(pageId, {
+        ...(url !== undefined ? { url } : {}),
+        ...(title !== undefined ? { title } : {})
+      });
+    } else if (url !== undefined || title !== undefined) {
       this.rememberPageInfo(pageId, {
         ...(url !== undefined ? { url } : {}),
         ...(title !== undefined ? { title } : {})
@@ -1435,9 +1469,10 @@ export class ChromeDevtoolsMcpUpstream {
     result: McpToolResult,
     extraParts?: unknown[],
     fallbackUrl?: string,
-    fallbackTitle?: string
+    fallbackTitle?: string,
+    domMeta?: { pageTitle?: string; pageUrl?: string }
   ): void {
-    const ctx = this.extractPageContext(pageId, result, fallbackUrl, fallbackTitle);
+    const ctx = this.extractPageContext(pageId, result, fallbackUrl, fallbackTitle, domMeta);
     const bodyText = extractToolChallengeBodyText(mcpText(result));
     const filteredExtras = (extraParts ?? []).map((part) =>
       typeof part === "string" ? extractToolChallengeBodyText(part) : part
@@ -1791,7 +1826,12 @@ export class ChromeDevtoolsMcpUpstream {
   private async scanDomInteractiveNodes(
     pageId: number,
     timeoutMs: number = DEFAULT_DOM_SCAN_TIMEOUT_MS
-  ): Promise<{ items: DomInteractiveCandidate[]; challenge: DomChallengeDetection | null }> {
+  ): Promise<{
+    items: DomInteractiveCandidate[];
+    challenge: DomChallengeDetection | null;
+    pageTitle?: string;
+    pageUrl?: string;
+  }> {
     try {
       const result = await this.tool(
         "evaluate_script",
@@ -1805,21 +1845,25 @@ export class ChromeDevtoolsMcpUpstream {
       );
       const value = parseEvaluateScriptResult(result);
       if (!isRecord(value) || value.ok !== true) return { items: [], challenge: null };
-      if (isRecord(value.pageMeta)) {
-        const metaUrl = str(value.pageMeta.url);
-        const metaTitle = str(value.pageMeta.title);
-        if (metaUrl !== undefined || metaTitle !== undefined) {
-          this.rememberPageInfo(pageId, {
-            ...(metaUrl !== undefined ? { url: metaUrl } : {}),
-            ...(metaTitle !== undefined ? { title: metaTitle } : {})
-          });
-        }
+      const metaUrl =
+        str(value.pageUrl) ?? (isRecord(value.pageMeta) ? str(value.pageMeta.url) : undefined);
+      const metaTitle =
+        str(value.pageTitle) ?? (isRecord(value.pageMeta) ? str(value.pageMeta.title) : undefined);
+      if (metaUrl !== undefined || metaTitle !== undefined) {
+        this.rememberPageInfo(pageId, {
+          ...(metaUrl !== undefined ? { url: metaUrl } : {}),
+          ...(metaTitle !== undefined ? { title: metaTitle } : {})
+        });
       }
+      const pageMetaOut = {
+        ...(metaTitle !== undefined ? { pageTitle: metaTitle } : {}),
+        ...(metaUrl !== undefined ? { pageUrl: metaUrl } : {})
+      };
       const challenge = this.parseDomChallenge(value.challenge);
       if (challenge !== null) {
-        return { items: [], challenge };
+        return { items: [], challenge, ...pageMetaOut };
       }
-      if (!Array.isArray(value.items)) return { items: [], challenge: null };
+      if (!Array.isArray(value.items)) return { items: [], challenge: null, ...pageMetaOut };
       const out: DomInteractiveCandidate[] = [];
       for (const raw of value.items) {
         if (!isRecord(raw) || typeof raw.refId !== "string" || raw.refId.trim() === "") continue;
@@ -1841,7 +1885,7 @@ export class ChromeDevtoolsMcpUpstream {
         };
         out.push(cand);
       }
-      return { items: out, challenge: null };
+      return { items: out, challenge: null, ...pageMetaOut };
     } catch {
       // Best-effort hybrid scan: failures/timeouts must never break snapshot.
       return { items: [], challenge: null };
@@ -1871,20 +1915,26 @@ export class ChromeDevtoolsMcpUpstream {
       });
       const data = mcpData(result);
       const text = mcpText(result);
+      const domScan = await this.scanDomInteractiveNodes(pageId);
+      if (domScan.challenge !== null) {
+        this.throwDomChallenge(pageId, domScan.challenge);
+      }
       this.assertNoToolChallenge(
         pageId,
         result,
-        typeof data === "string" && data !== text.trim() ? [data] : undefined
+        typeof data === "string" && data !== text.trim() ? [data] : undefined,
+        undefined,
+        undefined,
+        {
+          ...(domScan.pageTitle !== undefined ? { pageTitle: domScan.pageTitle } : {}),
+          ...(domScan.pageUrl !== undefined ? { pageUrl: domScan.pageUrl } : {})
+        }
       );
       const source =
         data !== undefined && typeof data !== "string"
           ? data
           : extractSnapshotSection(typeof data === "string" ? data : text);
       const axNodes = nodesFromAny(source);
-      const domScan = await this.scanDomInteractiveNodes(pageId);
-      if (domScan.challenge !== null) {
-        this.throwDomChallenge(pageId, domScan.challenge);
-      }
       const nodes = mergeDomInteractiveNodes(axNodes, domScan.items);
       return { result: buildSnapshot(nodes, opts), nodes };
     });
@@ -2219,7 +2269,10 @@ export class ChromeDevtoolsMcpUpstream {
               { pageId, verbose: false },
               { timeoutMs: snapBudget }
             );
-            this.assertNoToolChallenge(pageId, snapResult);
+            this.assertNoToolChallenge(pageId, snapResult, undefined, undefined, undefined, {
+              ...(domScan.pageTitle !== undefined ? { pageTitle: domScan.pageTitle } : {}),
+              ...(domScan.pageUrl !== undefined ? { pageUrl: domScan.pageUrl } : {})
+            });
             this.observePageResult(pageId, snapResult);
             const data = mcpData(snapResult);
             const text = mcpText(snapResult);

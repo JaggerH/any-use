@@ -264,7 +264,16 @@ describe("BrowserDriver: official agent-browser CLI upstream", () => {
     });
 
     const pageChallenge = agentDriver((args) => {
-      if (args.includes("snapshot")) return { success: true, data: { snapshot: '- heading "Just a moment..."' } };
+      if (args.includes("snapshot")) {
+        return {
+          success: true,
+          data: {
+            title: "Just a moment...",
+            url: "https://protected.example.com/",
+            snapshot: '- WebArea "Just a moment..."\n  - heading "Just a moment..."'
+          }
+        };
+      }
       return { success: true, data: {} };
     });
     await expect(pageChallenge.driver.snapshot(parseTarget("browser:chrome:t1"), {})).rejects.toMatchObject({

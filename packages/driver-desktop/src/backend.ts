@@ -269,12 +269,37 @@ const DESKTOP_TITLE_ROLES: ReadonlySet<string> = new Set([
   "frame"
 ]);
 
+const DESKTOP_FORM_FIELD_ROLES: ReadonlySet<string> = new Set([
+  "textbox",
+  "textfield",
+  "edit",
+  "entry",
+  "textentry",
+  "searchfield",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "checkbox",
+  "radiobutton",
+  "radio",
+  "spinbutton",
+  "slider",
+  "switch"
+]);
+
 function collectDesktopNodesChallengeParts(
   nodes: readonly A11yNode[],
-  out: { titles: string[]; body: string[] } = { titles: [], body: [] }
-): { titles: string[]; body: string[] } {
+  out: { titles: string[]; body: string[]; formFieldCount: number; totalNodes: number } = {
+    titles: [],
+    body: [],
+    formFieldCount: 0,
+    totalNodes: 0
+  }
+): { titles: string[]; body: string[]; formFieldCount: number; totalNodes: number } {
   for (const node of nodes) {
+    out.totalNodes += 1;
     const roleKey = node.role.toLowerCase().replace(/[\s_-]+/g, "");
+    if (DESKTOP_FORM_FIELD_ROLES.has(roleKey)) out.formFieldCount += 1;
     if (typeof node.name === "string" && node.name.length > 0) {
       if (DESKTOP_TITLE_ROLES.has(roleKey)) out.titles.push(node.name);
       else out.body.push(node.name);
@@ -287,14 +312,14 @@ function collectDesktopNodesChallengeParts(
   return out;
 }
 
-function throwDesktopChallenge(target: DesktopTarget, provider: string, signal: string): never {
+function throwDesktopChallenge(target: DesktopTarget, provider: string, signal: string, title?: string): never {
   throw createChallengeError(
     `Human-verification challenge detected on desktop (${provider}: ${signal}).`,
     {
       provider,
       signal,
       target: formatTarget(target),
-      title: target.id,
+      title: title !== undefined && title.trim() !== "" ? title.trim() : target.id,
       url: ""
     }
   );
@@ -308,14 +333,25 @@ function assertNoDesktopChallengeText(target: DesktopTarget, ...parts: unknown[]
 }
 
 function assertNoDesktopChallengeNodes(target: DesktopTarget, nodes: readonly A11yNode[]): void {
-  const { titles, body } = collectDesktopNodesChallengeParts(nodes);
+  const { titles, body, formFieldCount, totalNodes } = collectDesktopNodesChallengeParts(nodes);
+  const bodyJoined = body.join("\n");
+  const hasCloudflareBodySignal =
+    /\b(?:cloudflare|cf-turnstile|cf-error|challenges\.cloudflare\.com|checking if the site connection is secure|checking your browser)\b/i.test(
+      bodyJoined
+    );
+  const isLargeForm = !hasCloudflareBodySignal && (formFieldCount >= 3 || totalNodes >= 40);
   for (const title of titles) {
-    const titleMatch = detectChallengeFromTitle(title);
+    const titleMatch = detectChallengeFromTitle(title, { isLargeForm });
     if (titleMatch !== null) {
-      throwDesktopChallenge(target, titleMatch.provider, titleMatch.signal);
+      throwDesktopChallenge(target, titleMatch.provider, titleMatch.signal, title);
     }
   }
-  if (body.length > 0) assertNoDesktopChallengeText(target, ...body);
+  if (body.length > 0) {
+    const match = detectChallengeFromText(...body);
+    if (match !== null) {
+      throwDesktopChallenge(target, match.provider, match.signal, titles[0]);
+    }
+  }
 }
 
 function errorFromText(text: string, platform: DesktopPlatform, context: string, fallback: AnyErrorCode = "internal_error"): AnyError {

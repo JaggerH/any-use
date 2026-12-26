@@ -923,25 +923,97 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
       }
     }
 
-    if (pageTitle) {
-      const titleMatch = /(just a moment|attention required|checking your browser|ddos protection|security check|verify (?:that )?you are (?:a )?human|prove (?:that )?you are (?:a )?human|human verification|bot verification|are you a robot|turnstile|hcaptcha|recaptcha|captcha|正在验证您的浏览器|请完成验证|安全验证|人机验证|行为验证|验证您是真人)/i.exec(pageTitle);
-      if (titleMatch) {
-        const m = titleMatch[0];
-        const ml = m.toLowerCase();
-        const provider =
+    const trimmedTitle = pageTitle.trim();
+    if (trimmedTitle) {
+      let visibleFormControls = 0;
+      for (let i = 0; i < elements.length && visibleFormControls < 3; i += 1) {
+        const el = elements[i];
+        if (!el || el.nodeType !== 1 || !isNotCssHidden(el)) continue;
+        const tag = (el.tagName || "").toUpperCase();
+        if (tag === "TEXTAREA" || tag === "SELECT") {
+          visibleFormControls += 1;
+          continue;
+        }
+        if (tag === "INPUT") {
+          const t = String(el.type || getAttr(el, "type") || "text").toLowerCase();
+          if (t !== "hidden" && t !== "submit" && t !== "button" && t !== "reset" && t !== "image") {
+            visibleFormControls += 1;
+          }
+          continue;
+        }
+        const ce = getAttr(el, "contenteditable");
+        if (el.isContentEditable === true || ce === "" || ce === "true" || ce === "plaintext-only") {
+          visibleFormControls += 1;
+          continue;
+        }
+        const role = String(getAttr(el, "role") || "").toLowerCase();
+        if (
+          role === "textbox" ||
+          role === "searchbox" ||
+          role === "combobox" ||
+          role === "checkbox" ||
+          role === "radio" ||
+          role === "spinbutton"
+        ) {
+          visibleFormControls += 1;
+        }
+      }
+
+      const inferTitleProvider = (text) => {
+        const ml = text.toLowerCase();
+        if (
+          ml.includes("cloudflare") ||
           ml.includes("just a moment") ||
           ml.includes("attention required") ||
           ml.includes("checking your browser") ||
           ml.includes("ddos protection") ||
           ml.includes("turnstile") ||
           ml.includes("正在验证您的浏览器")
-            ? "cloudflare_turnstile"
-            : ml.includes("recaptcha")
-              ? "recaptcha"
-              : ml.includes("hcaptcha")
-                ? "hcaptcha"
-                : "text_challenge";
-        return makeResult(provider, "title:" + m);
+        ) {
+          return "cloudflare_turnstile";
+        }
+        if (ml.includes("recaptcha")) return "recaptcha";
+        if (ml.includes("hcaptcha")) return "hcaptcha";
+        return "text_challenge";
+      };
+
+      // Strict genuine document.title checks (synchronized with @any-use/core):
+      // - "Just a moment..." only triggers on short interstitials (< 3 visible form fields).
+      // - "Attention Required! | Cloudflare" requires explicit "| Cloudflare".
+      // - Never triggers on generic UI/2FA/doc titles ("Attention required", "Security Check",
+      //   "安全验证", "请完成验证", "Missing CAPTCHA on login - HackerOne", etc.).
+      if (/^just a moment(?:\\.{0,3}|…)$/i.test(trimmedTitle)) {
+        if (visibleFormControls < 3) {
+          return makeResult("cloudflare_turnstile", "title:" + trimmedTitle);
+        }
+      } else {
+        const exactTitleMatch =
+          /^(?:attention required!?\\s*\\|\\s*cloudflare|(?:re|h)?captcha(?:\\s+(?:verification|challenge|check))?|(?:cloudflare\\s+)?turnstile(?:\\s+(?:verification|challenge))?|(?:human|bot)\\s+verification(?:\\s+required)?|人机验证(?:中)?|行为验证|请完成人机验证|正在验证您的浏览器)[!！.?？。:：…]*$/i.exec(
+            trimmedTitle
+          );
+        if (exactTitleMatch) {
+          return makeResult(inferTitleProvider(exactTitleMatch[0]), "title:" + exactTitleMatch[0]);
+        }
+        const directiveTitleMatch =
+          /(?:\\battention required!?\\s*\\|\\s*cloudflare\\b|\\bddos protection by cloudflare\\b|\\bchecking your browser before accessing\\b|\\bcloudflare turnstile (?:verification|challenge)\\b|\\bverify (?:that )?you(?:'re|’re| are) (?:a )?human\\b|\\bprove (?:that )?you(?:'re|’re| are) (?:a )?human\\b|\\bconfirm (?:that )?you(?:'re|’re| are) not a (?:bot|robot)\\b|\\bare you a robot(?:\\?|\\b)|\\b(?:human|bot) verification required\\b|请完成人机验证|验证您是真人|正在验证您的浏览器)/i.exec(
+            trimmedTitle
+          );
+        if (directiveTitleMatch) {
+          return makeResult(inferTitleProvider(directiveTitleMatch[0]), "title:" + directiveTitleMatch[0]);
+        }
+        const segments = trimmedTitle.split(/\\s*[|—–·]\\s*|\\s+-\\s+|\\s*[:：]\\s*/);
+        if (segments.length > 1) {
+          const segRe =
+            /^(?:(?:human|bot)\\s+verification(?:\\s+required)?|(?:re|h)?captcha\\s+(?:verification|challenge)|(?:cloudflare\\s+)?turnstile\\s+(?:verification|challenge)|人机验证(?:中)?|行为验证|请完成人机验证|正在验证您的浏览器)[!！.?？。:：…]*$/i;
+          for (let s = 0; s < segments.length; s += 1) {
+            const seg = segments[s].trim();
+            if (!seg) continue;
+            const sm = segRe.exec(seg);
+            if (sm) {
+              return makeResult(inferTitleProvider(sm[0]), "title:" + sm[0]);
+            }
+          }
+        }
       }
     }
 
@@ -953,7 +1025,9 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
 export function buildDomChallengeCheckScript(): string {
   return `() => {
   ${DETECT_VISIBLE_CHALLENGE_SNIPPET}
-  return { ok: true, challenge: detectVisibleChallenge() };
+  const pageTitle = typeof document === "object" && document && typeof document.title === "string" ? document.title : "";
+  const pageUrl = typeof location === "object" && location && typeof location.href === "string" ? location.href : "";
+  return { ok: true, challenge: detectVisibleChallenge(), pageTitle, pageUrl };
 }`;
 }
 
@@ -1163,7 +1237,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
   const root = document.body || document.documentElement;
   if (!root) {
     const challenge = detectVisibleChallenge([]);
-    return { ok: true, items: [], challenge, pageMeta };
+    return { ok: true, items: [], challenge, pageTitle: pageMeta.title, pageUrl: pageMeta.url, pageMeta };
   }
 
   const all = [];
@@ -1185,7 +1259,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
   // (zero extra round-trip). Abort before stamping data-any-ref if a challenge is active.
   const challenge = detectVisibleChallenge(all);
   if (challenge !== null) {
-    return { ok: true, items: [], challenge, pageMeta };
+    return { ok: true, items: [], challenge, pageTitle: pageMeta.title, pageUrl: pageMeta.url, pageMeta };
   }
 
   // Clear stale data-any-ref markers so refs map 1:1 to this snapshot.
@@ -1318,7 +1392,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     items.push(entry);
   }
 
-  return { ok: true, items, challenge: null, pageMeta };
+  return { ok: true, items, challenge: null, pageTitle: pageMeta.title, pageUrl: pageMeta.url, pageMeta };
 }`;
 }
 

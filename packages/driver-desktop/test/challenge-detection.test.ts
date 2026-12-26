@@ -33,14 +33,14 @@ describe("Desktop bilingual challenge detection", () => {
       sideEffectDelivered: "no",
       hint: CHALLENGE_INTERVENTION_HINT,
       details: {
-        provider: "text_challenge",
-        signal: "text:安全验证",
+        provider: "yidun_or_slider",
+        signal: "text:拖动滑块",
         target: "desktop:app/Browser"
       }
     });
     await challengeDriver.close();
 
-    // Ordinary Chinese login window with SMS code button must NOT false-positive
+    // Ordinary Chinese SMS 2FA dialog titled "安全验证" and HackerOne "Attention required" modal must NOT false-positive
     const normalDriver = new DesktopA11yDriver({
       platform: "linux",
       exec: async (_cmd, args) => {
@@ -53,8 +53,10 @@ describe("Desktop bilingual challenge detection", () => {
               data: {
                 tree: {
                   role: "Window",
-                  name: "登录",
+                  name: "安全验证",
                   children: [
+                    { role: "Dialog", name: "Attention required" },
+                    { role: "StaticText", name: "请完成验证以继续登录（短信验证码）" },
                     { role: "TextField", name: "请输入手机号" },
                     { role: "Button", name: "获取短信验证码" }
                   ]
