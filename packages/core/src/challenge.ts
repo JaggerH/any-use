@@ -11,18 +11,64 @@ export const DEFAULT_CHALLENGE_WEBHOOK_TIMEOUT_MS = 3_000;
 export const DEFAULT_CHALLENGE_WEBHOOK_DEDUPE_MS = 30_000;
 
 /**
- * Bilingual (English + Chinese) human-verification / CAPTCHA / WAF challenge text pattern.
+ * Bilingual (English + Chinese) human-verification / CAPTCHA / WAF challenge
+ * directive and full-page interstitial pattern for page body / AXTree text.
  *
- * False-positive red line: NEVER matches standalone "验证码" (so ordinary login forms
- * with "获取短信验证码" / "请输入图形验证码" are never misclassified as challenge walls).
+ * False-positive red lines:
+ * - NEVER matches standalone "验证码" (ordinary SMS/graphic login forms).
+ * - NEVER matches isolated nouns ("captcha", "recaptcha", "hcaptcha", "turnstile",
+ *   "security check", "安全验证") embedded in ordinary prose, documentation, or
+ *   bug-bounty policy text (e.g. "Do not report missing CAPTCHA", "reCAPTCHA v3 docs",
+ *   "Cloudflare Turnstile setup", "安全验证机制").
  */
 export const CHALLENGE_RE =
-  /(challenge_detected|just a moment|checking your browser|verify (?:that )?you are (?:a )?human|prove (?:that )?you are (?:a )?human|attention required|turnstile|hcaptcha|recaptcha|captcha|human verification|bot verification|security check|ddos protection|are you a robot|拖动滑块|滑动滑块|向右滑动|完成拼图|滑动拼图|安全验证|人机验证|行为验证|点击图中|按顺序点击|依次点击|正在验证您的浏览器|请完成验证|验证您是真人)/i;
+  /(\bchallenge_detected\b|\bjust a moment(?:\.{3}|…)|\bchecking your browser\b|\battention required!\s*\|\s*cloudflare\b|\bddos protection by\b|\benable javascript and cookies to continue\b|\bverify (?:that )?you(?:'re|’re| are) (?:a )?human\b|\bprove (?:that )?you(?:'re|’re| are) (?:a )?human\b|\bconfirm (?:that )?you(?:'re|’re| are) not a (?:bot|robot)\b|\bare you a robot\b|\b(?:please )?(?:complete|solve|pass|enter|type|finish) (?:the |this |a )?(?:(?:security |human )?(?:(?:re|h)?captcha(?: (?:challenge|verification))?|challenge|puzzle|verification(?!\s+code\b))|security check)\b|\bpress (?:and|&) hold(?: to confirm| to verify)?\b|拖动滑块|滑动滑块|向右滑动|完成拼图|滑动拼图|行为验证|点击图中|按顺序点击|依次点击|正在验证您的浏览器|请完成安全验证|请完成人机验证|请完成验证|验证您是真人|请进行安全验证|安全验证中)/i;
+
+/**
+ * Standalone short-text / heading challenge labels (must match the entire
+ * trimmed text segment or AXTree node label so long policy/doc sentences
+ * containing phrases like "just a moment" or "human verification" never
+ * false-positive).
+ */
+export const CHALLENGE_STANDALONE_TEXT_RE =
+  /^(?:just a moment|attention required(?:\s*\|\s*cloudflare)?|human verification(?: required)?|bot verification(?: required)?|security check required|cloudflare turnstile (?:verification|challenge)|人机验证(?:中)?)[!！.?？。:：…]*$/i;
+
+/**
+ * Exact/full document-title challenge signature (e.g. `document.title === "CAPTCHA"`).
+ */
+export const CHALLENGE_TITLE_EXACT_RE =
+  /^(?:(?:re|h)?captcha(?:\s+(?:verification|challenge|check))?|(?:cloudflare\s+)?turnstile(?:\s+(?:verification|challenge))?|just a moment|attention required(?:\s*\|\s*cloudflare)?|security check(?:\s+required)?|(?:human|bot)\s+verification(?:\s+required)?|安全验证(?:中)?|人机验证(?:中)?|行为验证)[!！.?？。:：…]*$/i;
+
+/**
+ * Delimiter-separated page-title segment signature (e.g. `"Security Check - Example"`,
+ * `"安全验证 - 淘宝"`). Deliberately excludes bare nouns like `"CAPTCHA"` or `"Turnstile"`
+ * so documentation/encyclopedia titles such as `"CAPTCHA - Wikipedia"` or
+ * `"Turnstile | Cloudflare Docs"` never false-positive.
+ */
+const CHALLENGE_TITLE_SEGMENT_RE =
+  /^(?:just a moment|attention required|security check(?:\s+required)?|(?:human|bot)\s+verification(?:\s+required)?|(?:re|h)?captcha\s+(?:verification|challenge)|(?:cloudflare\s+)?turnstile\s+(?:verification|challenge)|安全验证(?:中)?|人机验证(?:中)?|行为验证)[!！.?？。:：…]*$/i;
+
+/**
+ * Upstream driver error code / error message challenge signature used strictly
+ * by driver error mappers (never for page-body / AXTree text scanning).
+ */
+export const CHALLENGE_ERROR_RE =
+  /\b(?:challenge_detected|(?:re|h)?captcha|turnstile)\b/i;
+
+const AXTREE_NODE_QUOTED_LABEL_RE =
+  /^\s*(?:(?:[-*]\s+)?uid=[^\s]+\s+(?:[A-Za-z][A-Za-z0-9_:-]*\s+)?|[-*]\s+[A-Za-z][A-Za-z0-9_:-]*\s+)"((?:\\.|[^"\r\n])*)"(?:\s+(?:[A-Za-z][A-Za-z0-9_-]*=|\[|(?:focused|focusable|disabled|disableable|selected|selectable|required|readonly|editable|contenteditable|multiline|expanded|expandable|clickable|checked|pressed|modal|busy|live|invalid|interactive)(?:\s|$))|$)/;
 
 export interface ChallengeMatch {
   provider: string;
   signal: string;
   matchedText?: string;
+}
+
+export interface PageChallengeInput {
+  title?: unknown;
+  url?: unknown;
+  text?: unknown;
+  extraParts?: readonly unknown[];
 }
 
 export interface ChallengeDetails extends Record<string, unknown> {
@@ -51,6 +97,7 @@ function inferProviderFromMatchedText(matched: string): string {
     lower.includes("checking your browser") ||
     lower.includes("attention required") ||
     lower.includes("ddos protection") ||
+    lower.includes("enable javascript and cookies") ||
     lower.includes("正在验证您的浏览器")
   ) {
     return "cloudflare_turnstile";
@@ -72,25 +119,115 @@ function inferProviderFromMatchedText(matched: string): string {
   return "text_challenge";
 }
 
+function toChallengeMatch(matched: string): ChallengeMatch {
+  return {
+    provider: inferProviderFromMatchedText(matched),
+    signal: `text:${matched}`,
+    matchedText: matched
+  };
+}
+
+function matchStandaloneChallengeLine(part: string): ChallengeMatch | null {
+  for (const rawLine of part.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) continue;
+    if (trimmed.length <= 120) {
+      const direct = CHALLENGE_STANDALONE_TEXT_RE.exec(trimmed);
+      if (direct !== null) return toChallengeMatch(direct[0]);
+    }
+    const axQuoted = AXTREE_NODE_QUOTED_LABEL_RE.exec(rawLine);
+    if (axQuoted !== null && axQuoted[1] !== undefined) {
+      const label = axQuoted[1].replace(/\\"/g, '"').trim();
+      if (label.length > 0 && label.length <= 120) {
+        const labelMatch = CHALLENGE_STANDALONE_TEXT_RE.exec(label);
+        if (labelMatch !== null) return toChallengeMatch(labelMatch[0]);
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Inspect text fragments (page title, URL, accessibility snapshot text, error text)
- * for bilingual human-verification challenge signatures. Returns the first match with
- * inferred `provider` and exact `signal`, or `null` when clean.
+ * Inspect page body / AXTree text fragments for unambiguous bilingual
+ * human-verification challenge directives and full-page interstitial phrases.
+ * Never triggers on isolated nouns (`CAPTCHA`, `reCAPTCHA`, `Turnstile`,
+ * `security check`, `安全验证`) in ordinary prose, docs, or policy text.
  */
 export function detectChallengeFromText(...parts: unknown[]): ChallengeMatch | null {
   for (const part of parts) {
     if (typeof part !== "string" || part.length === 0) continue;
     const match = CHALLENGE_RE.exec(part);
     if (match !== null) {
-      const matched = match[0];
-      return {
-        provider: inferProviderFromMatchedText(matched),
-        signal: `text:${matched}`,
-        matchedText: matched
-      };
+      return toChallengeMatch(match[0]);
+    }
+    const standalone = matchStandaloneChallengeLine(part);
+    if (standalone !== null) {
+      return standalone;
     }
   }
   return null;
+}
+
+/**
+ * Inspect a page `document.title` (or desktop window title) for strict
+ * challenge-page titles such as `Just a moment...`, `Attention Required!`,
+ * `CAPTCHA`, `Security Check`, `Human Verification`, or `安全验证`.
+ */
+export function detectChallengeFromTitle(title: unknown): ChallengeMatch | null {
+  if (typeof title !== "string") return null;
+  const trimmed = title.trim();
+  if (trimmed.length === 0) return null;
+
+  const exact = CHALLENGE_TITLE_EXACT_RE.exec(trimmed);
+  if (exact !== null) {
+    return toChallengeMatch(exact[0]);
+  }
+
+  const textMatch = detectChallengeFromText(trimmed);
+  if (textMatch !== null) return textMatch;
+
+  const segments = trimmed.split(/\s*[|—–·]\s*|\s+-\s+|\s*[:：]\s*/);
+  if (segments.length > 1) {
+    for (const seg of segments) {
+      const s = seg.trim();
+      if (s.length === 0) continue;
+      const segMatch = CHALLENGE_TITLE_SEGMENT_RE.exec(s);
+      if (segMatch !== null) {
+        return toChallengeMatch(segMatch[0]);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Inspect upstream driver error codes and error messages (e.g. `code: "captcha"`,
+ * `code: "challenge_detected"`, or error strings naming CAPTCHA/Turnstile).
+ */
+export function detectChallengeFromError(...parts: unknown[]): ChallengeMatch | null {
+  const strong = detectChallengeFromText(...parts);
+  if (strong !== null) return strong;
+  for (const part of parts) {
+    if (typeof part !== "string" || part.length === 0) continue;
+    const match = CHALLENGE_ERROR_RE.exec(part);
+    if (match !== null) {
+      return toChallengeMatch(match[0]);
+    }
+  }
+  return null;
+}
+
+/**
+ * Inspect structured page signals with distinct rules for `title` vs `url`/body `text`.
+ */
+export function detectChallengeFromPage(input: PageChallengeInput): ChallengeMatch | null {
+  const titleMatch = detectChallengeFromTitle(input.title);
+  if (titleMatch !== null) return titleMatch;
+  const parts: unknown[] = [];
+  if (input.url !== undefined) parts.push(input.url);
+  if (input.text !== undefined) parts.push(input.text);
+  if (input.extraParts !== undefined) parts.push(...input.extraParts);
+  return detectChallengeFromText(...parts);
 }
 
 /** Return true when any provided text fragment matches a bilingual challenge signature. */
