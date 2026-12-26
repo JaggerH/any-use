@@ -1,9 +1,12 @@
+import { delimiter } from "node:path";
 import {
   ANY_ERROR_CODES,
   ANY_USE_CALLER_HEADER,
   AnyError,
   formatTarget,
   parseTarget,
+  prepareRemoteUploadActRequest,
+  prepareRemoteUploadBatchRequest,
   readEnvWithFallback,
   resolveCallerIdentity,
   toErrorEnvelope,
@@ -61,6 +64,22 @@ export interface RemoteRelayClientOptions {
   transport?: "http" | "websocket";
   /** Auto-reconnect the persistent WebSocket channel after disconnects (default true). */
   wsReconnect?: boolean;
+  /**
+   * Client-side allowed directories for staging existing local files on remote
+   * `upload` actions. Providing `uploadDirs` enables local-file staging.
+   */
+  uploadDirs?: readonly string[];
+  /**
+   * When true, remote `upload` actions (and batch upload steps) check whether
+   * each path exists on the client filesystem: existing local files are
+   * validated against client `uploadDirs` and sent as `stagedFiles`, while
+   * non-existent paths (e.g. remote Windows paths) pass through unchanged.
+   */
+  stageLocalUploads?: boolean;
+  /** Per-file byte limit for client-side remote upload staging (default 25 MiB). */
+  maxUploadFileBytes?: number;
+  /** Per-request total byte limit for client-side remote upload staging (default 50 MiB). */
+  maxUploadTotalBytes?: number;
 }
 
 export interface RemoteCallOptions {
@@ -208,9 +227,32 @@ export class RemoteRelayClient {
   private readCache = new Map<string, { expiresAt: number; value: unknown }>();
   private readCacheTtlMs: number;
   private callerHeader: string;
+  private stageLocalUploads: boolean;
+  private uploadDirs: string[];
+  private maxUploadFileBytes: number | undefined;
+  private maxUploadTotalBytes: number | undefined;
 
   constructor(options: RemoteRelayClientOptions = {}) {
     this.options = options;
+    this.stageLocalUploads = options.stageLocalUploads === true || options.uploadDirs !== undefined;
+    if (options.uploadDirs !== undefined) {
+      this.uploadDirs = options.uploadDirs
+        .map((dir) => (typeof dir === "string" ? dir.trim() : ""))
+        .filter((dir) => dir.length > 0);
+    } else if (this.stageLocalUploads) {
+      const rawDirs = readEnvWithFallback("ANY_USE_UPLOAD_DIRS", "OMNI_USE_UPLOAD_DIRS", options.env, false);
+      this.uploadDirs =
+        typeof rawDirs === "string" && rawDirs.trim() !== ""
+          ? rawDirs
+              .split(delimiter)
+              .map((dir) => dir.trim())
+              .filter((dir) => dir.length > 0)
+          : [];
+    } else {
+      this.uploadDirs = [];
+    }
+    this.maxUploadFileBytes = options.maxUploadFileBytes;
+    this.maxUploadTotalBytes = options.maxUploadTotalBytes;
     this.callerHeader = resolveCallerIdentity({
       ...(options.caller !== undefined ? { caller: options.caller } : {}),
       role: "client",
@@ -519,7 +561,24 @@ export class RemoteRelayClient {
     target: string,
     req: ActRequest & { sessionId?: string } & RemoteCallOptions
   ): Promise<AnyEnvelope<ActResult>> {
-    const envelope = await this.requestEnvelope<ActResult>(host, "/v1/act", { ...req, target }, req);
+    let effectiveReq = req;
+    if (this.stageLocalUploads) {
+      try {
+        effectiveReq = prepareRemoteUploadActRequest(req, {
+          uploadDirs: this.uploadDirs,
+          ...(this.maxUploadFileBytes !== undefined ? { maxFileBytes: this.maxUploadFileBytes } : {}),
+          ...(this.maxUploadTotalBytes !== undefined ? { maxTotalBytes: this.maxUploadTotalBytes } : {})
+        }) as ActRequest & { sessionId?: string } & RemoteCallOptions;
+      } catch (error) {
+        return toErrorEnvelope(error, target);
+      }
+    }
+    const hasStaged = Array.isArray(effectiveReq.stagedFiles) && effectiveReq.stagedFiles.length > 0;
+    const call: RemoteCallOptions =
+      hasStaged && effectiveReq.timeoutMs === undefined
+        ? { ...effectiveReq, timeoutMs: Math.max(this.timeoutMs, 60_000) }
+        : effectiveReq;
+    const envelope = await this.requestEnvelope<ActResult>(host, "/v1/act", { ...effectiveReq, target }, call);
     return prefixActResultTargets(host, envelope);
   }
 
@@ -528,14 +587,40 @@ export class RemoteRelayClient {
     target: string,
     req: BatchRequest & { sessionId?: string } & RemoteCallOptions
   ): Promise<AnyEnvelope<BatchResult>> {
-    const stepCount = Array.isArray(req.steps) ? req.steps.length : 1;
+    let effectiveReq = req;
+    if (this.stageLocalUploads) {
+      try {
+        effectiveReq = prepareRemoteUploadBatchRequest(req, {
+          uploadDirs: this.uploadDirs,
+          ...(this.maxUploadFileBytes !== undefined ? { maxFileBytes: this.maxUploadFileBytes } : {}),
+          ...(this.maxUploadTotalBytes !== undefined ? { maxTotalBytes: this.maxUploadTotalBytes } : {})
+        }) as BatchRequest & { sessionId?: string } & RemoteCallOptions;
+      } catch (error) {
+        return toErrorEnvelope(error, target);
+      }
+    }
+    const stepCount = Array.isArray(effectiveReq.steps) ? effectiveReq.steps.length : 1;
+    const hasStaged =
+      Array.isArray(effectiveReq.steps) &&
+      effectiveReq.steps.some(
+        (step) =>
+          step.op === "act" &&
+          step.request !== undefined &&
+          Array.isArray((step.request as ActRequest).stagedFiles) &&
+          ((step.request as ActRequest).stagedFiles?.length ?? 0) > 0
+      );
+    const defaultBatchTimeout = batchTimeoutMs(stepCount);
     const call: RemoteCallOptions = {
-      ...req,
+      ...effectiveReq,
       timeoutMs:
-        req.timeoutMs ??
-        (this.options.timeoutMs !== undefined ? this.options.timeoutMs : batchTimeoutMs(stepCount))
+        effectiveReq.timeoutMs ??
+        (this.options.timeoutMs !== undefined
+          ? this.options.timeoutMs
+          : hasStaged
+            ? Math.max(defaultBatchTimeout, 60_000)
+            : defaultBatchTimeout)
     };
-    const envelope = await this.requestEnvelope<BatchResult>(host, "/v1/batch", { ...req, target }, call);
+    const envelope = await this.requestEnvelope<BatchResult>(host, "/v1/batch", { ...effectiveReq, target }, call);
     return prefixBatchResultTargets(host, envelope);
   }
 
@@ -716,7 +801,10 @@ export class RemoteDriverProxy {
       return toErrorEnvelope(error, rawTargetForError(target));
     }
     try {
-      return await this.client.batch(parts.host, parts.innerTarget, req);
+      const envelope = await this.client.batch(parts.host, parts.innerTarget, req);
+      return !envelope.ok && envelope.target === parts.innerTarget
+        ? { ...envelope, target: parts.remoteTarget }
+        : envelope;
     } catch (error) {
       return toErrorEnvelope(error, parts.remoteTarget);
     }

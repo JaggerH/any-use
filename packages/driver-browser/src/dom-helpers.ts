@@ -1253,8 +1253,9 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       && parseInt(el.getAttribute("tabindex") || "", 10) >= 0;
     const parentStyle = parent ? getStyle(parent) : null;
     const hasNonInheritedPointer = !!(style && style.cursor === "pointer" && (!parentStyle || parentStyle.cursor !== "pointer"));
+    const hasExplicitInteractiveRole = explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole);
 
-    if (!editableRoot && !hasNonInheritedPointer && !hasTabIndex && !hasExplicitOnClick) continue;
+    if (!editableRoot && !hasNonInheritedPointer && !hasTabIndex && !hasExplicitOnClick && !hasExplicitInteractiveRole) continue;
 
     const box = {
       left: rect.left,
@@ -1340,24 +1341,63 @@ ${buildLocatorPreamble(target, actionHint)}
 }
 
 export function buildSelectorPointerActionScript(
-  target: string | DomTargetLocator,
+  target: string | DomTargetLocator | null,
   action: "click" | "dblclick" | "hover" | "focus"
 ): string {
-  return `() => {
-  const action = ${JSON.stringify(action)};
-${buildLocatorPreamble(target, action)}
-  ${SCROLL_AND_CENTER_SNIPPET}
-  const el = found.el;
-  const box = scrollAndCenter(el);
+  const preamble =
+    target === null
+      ? `(rootEl) => {\n  const action = ${JSON.stringify(action)};\n  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}\n  if (!rootEl) return { ok: false, reason: "not_found" };\n  const found = { el: rootEl };`
+      : `() => {\n  const action = ${JSON.stringify(action)};\n${buildLocatorPreamble(target, action)}`;
+  return `${preamble}
+  const scrollNearest = (node) => {
+    if (typeof node.scrollIntoView === "function") {
+      try {
+        node.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      } catch {
+        try { node.scrollIntoView(true); } catch {}
+      }
+    }
+    const rect = typeof node.getBoundingClientRect === "function"
+      ? node.getBoundingClientRect()
+      : { left: 0, top: 0, width: 0, height: 0 };
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    return { x, y, width: Math.round(rect.width), height: Math.round(rect.height) };
+  };
+  const resolveInteractiveClickTarget = (node) => {
+    if (!node) return { el: node, promotedToContainer: false };
+    const tag = (node.tagName || "").toUpperCase();
+    const isReadonlyInput =
+      tag === "INPUT" &&
+      (node.readOnly === true || (typeof node.hasAttribute === "function" && node.hasAttribute("readonly")));
+    if (isReadonlyInput && typeof node.closest === "function") {
+      const picker = node.closest(
+        '.ant-cascader-picker, .ant-select-selector, .ant-select, .el-cascader, .el-select, [role="combobox"]'
+      );
+      if (picker && picker !== node) {
+        const pr = typeof picker.getBoundingClientRect === "function" ? picker.getBoundingClientRect() : null;
+        if (!pr || (pr.width > 0 && pr.height > 0)) {
+          return { el: picker, promotedToContainer: true };
+        }
+      }
+    }
+    return { el: node, promotedToContainer: false };
+  };
+  const resolvedTarget =
+    action === "click" || action === "dblclick"
+      ? resolveInteractiveClickTarget(found.el)
+      : { el: found.el, promotedToContainer: false };
+  const el = resolvedTarget.el;
+  const box = scrollNearest(el);
   const commonInit = { bubbles: true, cancelable: true, composed: true, clientX: box.x, clientY: box.y };
-  const dispatchPointer = (type) => {
+  const dispatchPointer = (type, bubbles = true) => {
     if (typeof PointerEvent === "function") {
-      try { el.dispatchEvent(new PointerEvent(type, { ...commonInit, pointerType: "mouse", isPrimary: true })); } catch {}
+      try { el.dispatchEvent(new PointerEvent(type, { ...commonInit, bubbles, pointerType: "mouse", isPrimary: true })); } catch {}
     }
   };
-  const dispatchMouse = (type, detail = 1) => {
+  const dispatchMouse = (type, detail = 1, bubbles = true) => {
     if (typeof MouseEvent === "function") {
-      try { el.dispatchEvent(new MouseEvent(type, { ...commonInit, button: 0, buttons: type.includes("down") ? 1 : 0, detail })); } catch {}
+      try { el.dispatchEvent(new MouseEvent(type, { ...commonInit, bubbles, button: 0, buttons: type.includes("down") ? 1 : 0, detail })); } catch {}
     }
   };
   if (action === "focus") {
@@ -1367,34 +1407,59 @@ ${buildLocatorPreamble(target, action)}
     return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
   }
   if (action === "hover") {
-    dispatchPointer("pointerover");
-    dispatchPointer("pointerenter");
-    dispatchMouse("mouseover", 0);
-    dispatchMouse("mouseenter", 0);
-    dispatchMouse("mousemove", 0);
+    dispatchPointer("pointerover", true);
+    dispatchPointer("pointerenter", false);
+    dispatchMouse("mouseover", 0, true);
+    dispatchMouse("mouseenter", 0, false);
+    dispatchMouse("mousemove", 0, true);
     return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
   }
   const performClick = (detail) => {
-    dispatchPointer("pointerdown");
-    dispatchMouse("mousedown", detail);
+    // Dispatch hover/enter sequence before pointerdown/click so cascader/menu items
+    // supporting either expandTrigger="hover" or expandTrigger="click" both respond.
+    dispatchPointer("pointerover", true);
+    dispatchPointer("pointerenter", false);
+    dispatchMouse("mouseover", 0, true);
+    dispatchMouse("mouseenter", 0, false);
+    dispatchMouse("mousemove", 0, true);
+    dispatchPointer("pointerdown", true);
+    dispatchMouse("mousedown", detail, true);
     if (typeof el.focus === "function") {
       try { el.focus({ preventScroll: true }); } catch {}
     }
-    dispatchPointer("pointerup");
-    dispatchMouse("mouseup", detail);
+    dispatchPointer("pointerup", true);
+    dispatchMouse("mouseup", detail, true);
     if (typeof el.click === "function") {
       el.click();
     } else {
-      dispatchMouse("click", detail);
+      dispatchMouse("click", detail, true);
     }
   };
   performClick(1);
   if (action === "dblclick") {
     performClick(2);
-    dispatchMouse("dblclick", 2);
+    dispatchMouse("dblclick", 2, true);
   }
-  return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
+  return {
+    ok: true,
+    action,
+    x: box.x,
+    y: box.y,
+    tagName: el.tagName || "",
+    ...(resolvedTarget.promotedToContainer ? { promotedToContainer: true } : {}),
+    challenge: detectVisibleChallenge()
+  };
 }`;
+}
+
+/**
+ * Controlled DOM click helper bound to an existing chrome-devtools-mcp element UID
+ * (`args: [uid]`). Used as a fast fallback when native `click(uid)` reports
+ * "did not become interactive" or times out (e.g. Ant Design Vue readonly cascader
+ * `<input>` overlapped by `.ant-cascader-picker-label` or animated `menuitem`s).
+ */
+export function buildElementClickScript(action: "click" | "dblclick" = "click"): string {
+  return buildSelectorPointerActionScript(null, action);
 }
 
 export function buildElementFocusScript(): string {

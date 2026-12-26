@@ -3,12 +3,16 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname as osHostname } from "node:os";
 import { attachWebSocketEndpoint, type WebSocketEndpoint } from "./ws-server.js";
+import { RelayUploadStager } from "./upload-staging.js";
 import {
   AnyError,
   BrowserAuditWriter,
   CHALLENGE_WEBHOOK_ENV,
   ChallengeWebhookNotifier,
   LEGACY_CHALLENGE_WEBHOOK_ENV,
+  REMOTE_UPLOAD_DEFAULT_TTL_MS,
+  REMOTE_UPLOAD_MAX_FILE_BYTES,
+  REMOTE_UPLOAD_MAX_TOTAL_BYTES,
   assertActSecurity,
   normalizeChallengeWebhookUrl,
   readEnvWithFallback,
@@ -36,6 +40,8 @@ export const RELAY_DEFAULT_HOST = "127.0.0.1";
 export const RELAY_DEFAULT_PORT = 8766;
 export const RELAY_SERVER_VERSION = "0.1.0";
 export const RELAY_MAX_BODY_BYTES = 5 * 1024 * 1024;
+/** Maximum JSON body size for authenticated /v1/act and /v1/batch requests carrying stagedFiles (50 MiB base64 + overhead). */
+export const RELAY_MAX_UPLOAD_BODY_BYTES = 72 * 1024 * 1024;
 export const RELAY_TOKEN_ENV = "ANY_USE_RELAY_TOKEN";
 export const LEGACY_RELAY_TOKEN_ENV = "OMNI_USE_RELAY_TOKEN";
 export const RELAY_EVAL_TOKEN_ENV = "ANY_USE_EVAL_TOKEN";
@@ -80,6 +86,14 @@ export interface RelayServerOptions {
   hostName?: string;
   version?: string;
   maxBodyBytes?: number;
+  /** Maximum JSON body size for authenticated /v1/act and /v1/batch requests carrying stagedFiles (default 72 MiB). */
+  maxUploadBodyBytes?: number;
+  /** Maximum decoded byte size of a single staged upload file (default 25 MiB). */
+  maxUploadFileBytes?: number;
+  /** Maximum decoded byte size of all staged upload files in one request (default 50 MiB). */
+  maxUploadTotalBytes?: number;
+  /** Retention TTL in ms for staged cross-host upload files (default 300_000 = 5 minutes). */
+  uploadStagingTtlMs?: number;
   env?: NodeJS.ProcessEnv;
   /** Default-safe policy for `eval`/`upload` (denies both unless explicitly enabled). */
   security?: ActSecurityPolicy;
@@ -323,7 +337,10 @@ function asObjectBody(value: unknown): Record<string, unknown> {
   return value;
 }
 
-async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number
+): Promise<{ parsed: unknown; totalBytes: number }> {
   const declared = req.headers["content-length"];
   if (typeof declared === "string" && Number.isFinite(Number(declared)) && Number(declared) > maxBytes) {
     throw new AnyError("invalid_argument", `Request body exceeds ${maxBytes} bytes.`);
@@ -344,16 +361,43 @@ async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unk
   if (tooLarge) {
     throw new AnyError("invalid_argument", `Request body exceeds ${maxBytes} bytes.`);
   }
-  if (total === 0) return {};
+  if (total === 0) return { parsed: {}, totalBytes: 0 };
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  if (text === "") return {};
+  if (text === "") return { parsed: {}, totalBytes: total };
   try {
-    return JSON.parse(text) as unknown;
+    return { parsed: JSON.parse(text) as unknown, totalBytes: total };
   } catch {
     throw new AnyError("invalid_argument", "Request body must be valid JSON.", {
       hint: "Ensure the request body is a single JSON object."
     });
   }
+}
+
+function hasStagedUploadPayload(pathname: string, body: Record<string, unknown>): boolean {
+  const nested = nestedRequest(body);
+  if (pathname === "/v1/act") {
+    const direct = body.stagedFiles;
+    if (Array.isArray(direct) && direct.length > 0) return true;
+    const nestedFiles = nested?.stagedFiles;
+    if (Array.isArray(nestedFiles) && nestedFiles.length > 0) return true;
+    return false;
+  }
+  if (pathname === "/v1/batch") {
+    const rawSteps = Array.isArray(body.steps)
+      ? body.steps
+      : nested !== undefined && Array.isArray(nested.steps)
+        ? nested.steps
+        : [];
+    return rawSteps.some(
+      (step) =>
+        isRecord(step) &&
+        step.op === "act" &&
+        isRecord(step.request) &&
+        Array.isArray(step.request.stagedFiles) &&
+        step.request.stagedFiles.length > 0
+    );
+  }
+  return false;
 }
 
 function nestedRequest(body: Record<string, unknown>): Record<string, unknown> | undefined {
@@ -417,7 +461,14 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   const hostName = options.hostName ?? osHostname();
   const version = options.version ?? RELAY_SERVER_VERSION;
   const maxBodyBytes = options.maxBodyBytes ?? RELAY_MAX_BODY_BYTES;
+  const maxUploadBodyBytes = options.maxUploadBodyBytes ?? Math.max(maxBodyBytes, RELAY_MAX_UPLOAD_BODY_BYTES);
   const actSecurity = resolveServerActSecurity(options.security);
+  const uploadStager = new RelayUploadStager({
+    uploadDirs: actSecurity.uploadDirs,
+    ttlMs: options.uploadStagingTtlMs ?? REMOTE_UPLOAD_DEFAULT_TTL_MS,
+    maxFileBytes: options.maxUploadFileBytes ?? REMOTE_UPLOAD_MAX_FILE_BYTES,
+    maxTotalBytes: options.maxUploadTotalBytes ?? REMOTE_UPLOAD_MAX_TOTAL_BYTES
+  });
   const auditFilePath = resolveAuditLogPath({
     ...(options.auditLogPath !== undefined ? { auditLogPath: options.auditLogPath } : {}),
     ...(options.env !== undefined ? { env: options.env } : {})
@@ -617,7 +668,30 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
           case "/v1/act": {
             const target = targetFromBody(body, nested);
             routeTarget = target;
-            const actReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
+            const rawActReq = optionsFromBody(body, nested) as unknown as ActRequest & { sessionId?: string };
+            let actReq = rawActReq;
+            if (rawActReq.stagedFiles !== undefined) {
+              if (rawActReq.kind !== "upload") {
+                return {
+                  status: 200,
+                  payload: envelopeError(
+                    new AnyError("invalid_argument", 'stagedFiles is only supported for act kind "upload".', {
+                      retryable: false,
+                      sideEffectDelivered: "no"
+                    }),
+                    target
+                  )
+                };
+              }
+              try {
+                const stagedPaths = uploadStager.stageFiles(rawActReq.stagedFiles);
+                const { stagedFiles: _discarded, ...rest } = rawActReq;
+                const existingPaths = Array.isArray(rawActReq.paths) ? rawActReq.paths : [];
+                actReq = { ...rest, paths: [...existingPaths, ...stagedPaths] };
+              } catch (error) {
+                return { status: 200, payload: envelopeError(error, target) };
+              }
+            }
             try {
               assertActSecurity(requestSecurity, actReq);
             } catch (error) {
@@ -629,17 +703,47 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
           case "/v1/batch": {
             const target = targetFromBody(body, nested);
             routeTarget = target;
-            const batchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
-            if (Array.isArray(batchReq.steps)) {
-              for (const step of batchReq.steps) {
+            const rawBatchReq = optionsFromBody(body, nested) as unknown as BatchRequest & { sessionId?: string };
+            let batchReq = rawBatchReq;
+            if (Array.isArray(rawBatchReq.steps)) {
+              const stagingBudget = { usedBytes: 0 };
+              const materializedSteps = [];
+              for (const step of rawBatchReq.steps) {
                 if (isRecord(step) && step.op === "act" && isRecord(step.request)) {
+                  let stepReq = step.request as unknown as ActRequest;
+                  if (stepReq.stagedFiles !== undefined) {
+                    if (stepReq.kind !== "upload") {
+                      return {
+                        status: 200,
+                        payload: envelopeError(
+                          new AnyError("invalid_argument", 'stagedFiles is only supported for act kind "upload".', {
+                            retryable: false,
+                            sideEffectDelivered: "no"
+                          }),
+                          target
+                        )
+                      };
+                    }
+                    try {
+                      const stagedPaths = uploadStager.stageFiles(stepReq.stagedFiles, stagingBudget);
+                      const { stagedFiles: _discarded, ...rest } = stepReq;
+                      const existingPaths = Array.isArray(stepReq.paths) ? stepReq.paths : [];
+                      stepReq = { ...rest, paths: [...existingPaths, ...stagedPaths] };
+                    } catch (error) {
+                      return { status: 200, payload: envelopeError(error, target) };
+                    }
+                  }
                   try {
-                    assertActSecurity(requestSecurity, step.request as unknown as ActRequest);
+                    assertActSecurity(requestSecurity, stepReq);
                   } catch (error) {
                     return { status: 200, payload: envelopeError(error, target) };
                   }
+                  materializedSteps.push(stepReq === (step.request as unknown as ActRequest) ? step : { ...step, request: stepReq });
+                } else {
+                  materializedSteps.push(step);
                 }
               }
+              batchReq = { ...rawBatchReq, steps: materializedSteps };
             }
             if (typeof router.batch !== "function") {
               return {
@@ -742,9 +846,18 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
       return;
     }
 
+    const readLimit =
+      (pathname === "/v1/act" || pathname === "/v1/batch") && actSecurity.uploadDirs.length > 0
+        ? Math.max(maxBodyBytes, maxUploadBodyBytes)
+        : maxBodyBytes;
+
     let body: Record<string, unknown>;
     try {
-      body = asObjectBody(await readJsonBody(req, maxBodyBytes));
+      const { parsed, totalBytes } = await readJsonBody(req, readLimit);
+      body = asObjectBody(parsed);
+      if (totalBytes > maxBodyBytes && !hasStagedUploadPayload(pathname, body)) {
+        throw new AnyError("invalid_argument", `Request body exceeds ${maxBodyBytes} bytes.`);
+      }
     } catch (error) {
       const status = error instanceof AnyError && /exceeds/.test(error.message) ? 413 : 400;
       sendJson(res, status, envelopeError(error));
@@ -828,6 +941,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
   };
 
   const closeAsync = (): Promise<void> => {
+    uploadStager.close();
     void webSocketEndpoint.close();
     return new Promise<void>((resolve, reject) => {
       if (!server.listening) {

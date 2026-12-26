@@ -50,6 +50,16 @@ export const ACT_KINDS = [
 
 export type ActKind = (typeof ACT_KINDS)[number];
 
+/** Client-staged file payload transferred to a remote relay for cross-host uploads. */
+export interface StagedUploadFile {
+  /** Sanitized basename (no directory separators or traversal segments). */
+  name: string;
+  /** Base64-encoded file bytes. */
+  contentBase64: string;
+  /** Exact decoded byte size of the file. */
+  sizeBytes: number;
+}
+
 export interface ActRequest {
   kind: ActKind | string;
   ref?: string;
@@ -75,6 +85,8 @@ export interface ActRequest {
   expression?: string;
   /** File paths on the browser host for the `upload` action. */
   paths?: string[];
+  /** Optional client-staged files transferred to a remote relay for cross-host `upload` actions. */
+  stagedFiles?: StagedUploadFile[];
   /** Optional CSS selector for browser actions (click, dblclick, hover, focus, fill, type, select, check, uncheck, upload) when no snapshot ref is available. */
   selector?: string;
   /** Skip capturing a post-action snapshot (used for fast intermediate batch steps). */
