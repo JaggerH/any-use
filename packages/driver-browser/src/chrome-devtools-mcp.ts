@@ -33,9 +33,10 @@ import {
   type WaitResult
 } from "@any-use/core";
 import {
-  assertNoChallengeWithContext,
+  assertNoPageChallenge,
   CDT_TRAILING_SECTION_HEADING_RE,
   challengeError,
+  extractRootWebAreaMeta,
   findField,
   imageDimensions,
   isRecord,
@@ -667,6 +668,30 @@ export function extractSnapshotSection(text: string): string {
     }
   }
   return lines.slice(0, cutIndex).join("\n").trim();
+}
+
+export function extractToolChallengeBodyText(raw: string): string {
+  if (raw.includes("## Latest page snapshot")) {
+    return extractSnapshotSection(raw);
+  }
+  if (/(?:^|\r?\n)## Pages(?=\r?\n|$)/.test(raw)) {
+    const lines = raw.split(/\r?\n/);
+    const kept: string[] = [];
+    let inPages = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed === "## Pages") {
+        inPages = true;
+        continue;
+      }
+      if (inPages && trimmed.startsWith("## ")) {
+        inPages = false;
+      }
+      if (!inPages) kept.push(line);
+    }
+    return kept.join("\n").trim();
+  }
+  return raw;
 }
 
 function readSavedScreenshotBase64(text: string): string | undefined {
@@ -1379,6 +1404,19 @@ export class ChromeDevtoolsMcpUpstream {
           title = title ?? match.title;
         }
       }
+      if (url === undefined || title === undefined) {
+        const rawText = typeof data === "string" ? data : mcpText(result);
+        if (rawText !== "") {
+          const snapshotText = rawText.includes("## Latest page snapshot")
+            ? extractSnapshotSection(rawText)
+            : rawText;
+          const rootMeta = extractRootWebAreaMeta(snapshotText);
+          if (rootMeta !== undefined) {
+            title = title ?? rootMeta.title;
+            url = url ?? rootMeta.url;
+          }
+        }
+      }
       this.rememberPageInfo(pageId, {
         ...(url !== undefined ? { url } : {}),
         ...(title !== undefined ? { title } : {})
@@ -1400,7 +1438,16 @@ export class ChromeDevtoolsMcpUpstream {
     fallbackTitle?: string
   ): void {
     const ctx = this.extractPageContext(pageId, result, fallbackUrl, fallbackTitle);
-    assertNoChallengeWithContext(ctx, ctx.title, ctx.url, mcpText(result), ...(extraParts ?? []));
+    const bodyText = extractToolChallengeBodyText(mcpText(result));
+    const filteredExtras = (extraParts ?? []).map((part) =>
+      typeof part === "string" ? extractToolChallengeBodyText(part) : part
+    );
+    assertNoPageChallenge(ctx, {
+      title: ctx.title,
+      url: ctx.url,
+      text: bodyText,
+      extraParts: filteredExtras
+    });
   }
 
   private throwDomChallenge(pageId: number, challenge: DomChallengeDetection): never {
@@ -1824,7 +1871,11 @@ export class ChromeDevtoolsMcpUpstream {
       });
       const data = mcpData(result);
       const text = mcpText(result);
-      this.assertNoToolChallenge(pageId, result, typeof data === "string" ? [data] : undefined);
+      this.assertNoToolChallenge(
+        pageId,
+        result,
+        typeof data === "string" && data !== text.trim() ? [data] : undefined
+      );
       const source =
         data !== undefined && typeof data !== "string"
           ? data
@@ -1889,14 +1940,16 @@ export class ChromeDevtoolsMcpUpstream {
       }
       const recovered = this.findRecoveredTab(listed, url, knownIds, req.foreground === true);
       if (recovered === undefined) throw error;
-      assertNoChallengeWithContext(
+      assertNoPageChallenge(
         {
           target: this.pageTarget(recovered.pageId),
           url: recovered.url ?? url,
           title: recovered.title ?? ""
         },
-        recovered.title,
-        recovered.url
+        {
+          title: recovered.title,
+          url: recovered.url
+        }
       );
       const tabId = String(recovered.pageId);
       this.pageIdByTab.set(tabId, recovered.pageId);

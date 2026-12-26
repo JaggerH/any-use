@@ -15,7 +15,8 @@ import {
   type WaitResult
 } from "@any-use/core";
 import {
-  assertNoChallengeWithContext,
+  assertNoPageChallenge,
+  extractRootWebAreaMeta,
   findField,
   imageDimensions,
   isRecord,
@@ -231,13 +232,13 @@ export class AgentBrowserUpstream {
     if (opts.maxDepth !== undefined) args.push("--depth", String(opts.maxDepth));
     const env = await this.call(args, target);
     const raw = findField(env, ["nodes", "snapshot", "tree", "elements", "text", "content"]);
-    const title = str(findField(env, ["title"])) ?? "";
-    const url = str(findField(env, ["url"])) ?? "";
-    assertNoChallengeWithContext(
+    const rawText = typeof raw === "string" ? raw : undefined;
+    const rootMeta = rawText !== undefined ? extractRootWebAreaMeta(rawText) : undefined;
+    const title = str(findField(env, ["title"])) ?? rootMeta?.title ?? "";
+    const url = str(findField(env, ["url"])) ?? rootMeta?.url ?? "";
+    assertNoPageChallenge(
       { target: this.targetUri(target), url, title },
-      title,
-      url,
-      typeof raw === "string" ? raw : undefined
+      { title, url, text: rawText }
     );
     const nodes = nodesFromAny(raw);
     return {
@@ -251,12 +252,9 @@ export class AgentBrowserUpstream {
     const data = isRecord(env.data) ? env.data : undefined;
     const title = str(env.title) ?? str(data?.title) ?? "";
     const url = str(env.url) ?? str(data?.url) ?? fallbackUrl ?? "";
-    assertNoChallengeWithContext(
+    assertNoPageChallenge(
       { target: this.targetUri(target), url, title },
-      env.title,
-      env.url,
-      data?.title,
-      data?.url
+      { title, url }
     );
   }
 
@@ -384,7 +382,13 @@ export class AgentBrowserUpstream {
       const title = str(findField(env, ["title"])) ?? "";
       const url = str(findField(env, ["url"])) ?? "";
       if (post.rawText !== undefined) {
-        assertNoChallengeWithContext({ target: this.targetUri(target), url, title }, post.rawText);
+        const rootMeta = extractRootWebAreaMeta(post.rawText);
+        const postTitle = title !== "" ? title : (rootMeta?.title ?? "");
+        const postUrl = url !== "" ? url : (rootMeta?.url ?? "");
+        assertNoPageChallenge(
+          { target: this.targetUri(target), url: postUrl, title: postTitle },
+          { title: postTitle, url: postUrl, text: post.rawText }
+        );
       }
       return applyPostSnapshot(base, post);
     }
@@ -472,15 +476,14 @@ export class AgentBrowserUpstream {
     }
     const observe = OBSERVE_ACT_KINDS.has(req.kind);
     const env = await this.call(args, target, undefined, { observe });
-    const title = str(findField(env, ["title"])) ?? "";
-    const url = str(findField(env, ["url"])) ?? "";
     const observation = observe ? observationOf(env) : undefined;
     const post = observation !== undefined ? observationPostSnapshot(observation, state?.previousText) : undefined;
-    assertNoChallengeWithContext(
+    const rootMeta = post?.rawText !== undefined ? extractRootWebAreaMeta(post.rawText) : undefined;
+    const title = str(findField(env, ["title"])) ?? rootMeta?.title ?? "";
+    const url = str(findField(env, ["url"])) ?? rootMeta?.url ?? "";
+    assertNoPageChallenge(
       { target: this.targetUri(target), url, title },
-      title,
-      url,
-      post?.rawText
+      { title, url, text: post?.rawText }
     );
     const base: ActResult = {
       kind: req.kind,

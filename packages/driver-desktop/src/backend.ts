@@ -5,7 +5,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   ANY_ERROR_CODES, AnyError, buildSnapshot, closeStdioClient, createChallengeError,
-  detectChallengeFromText, formatTarget, readEnvWithFallback, resolveBundledNodeBin,
+  detectChallengeFromError, detectChallengeFromText, detectChallengeFromTitle,
+  formatTarget, readEnvWithFallback, resolveBundledNodeBin,
   type A11yNode, type A11yRect, type ActRequest, type ActResult, type DesktopTarget,
   type DriverCapabilities, type DriverTargetInfo, type AnyErrorCode, type AnyErrorOptions,
   type ScreenshotFormat, type ScreenshotRequest, type ScreenshotResult, type SideEffectDelivered,
@@ -257,36 +258,64 @@ export function parseJsonLoose(text: string): unknown {
   return undefined;
 }
 
-function collectDesktopNodesText(nodes: readonly A11yNode[], out: string[] = []): string[] {
+const DESKTOP_TITLE_ROLES: ReadonlySet<string> = new Set([
+  "window",
+  "dialog",
+  "alertdialog",
+  "rootwebarea",
+  "webarea",
+  "document",
+  "sheet",
+  "frame"
+]);
+
+function collectDesktopNodesChallengeParts(
+  nodes: readonly A11yNode[],
+  out: { titles: string[]; body: string[] } = { titles: [], body: [] }
+): { titles: string[]; body: string[] } {
   for (const node of nodes) {
-    if (typeof node.name === "string" && node.name.length > 0) out.push(node.name);
-    if (typeof node.value === "string" && node.value.length > 0) out.push(node.value);
+    const roleKey = node.role.toLowerCase().replace(/[\s_-]+/g, "");
+    if (typeof node.name === "string" && node.name.length > 0) {
+      if (DESKTOP_TITLE_ROLES.has(roleKey)) out.titles.push(node.name);
+      else out.body.push(node.name);
+    }
+    if (typeof node.value === "string" && node.value.length > 0) out.body.push(node.value);
     if (node.children !== undefined && node.children.length > 0) {
-      collectDesktopNodesText(node.children, out);
+      collectDesktopNodesChallengeParts(node.children, out);
     }
   }
   return out;
 }
 
+function throwDesktopChallenge(target: DesktopTarget, provider: string, signal: string): never {
+  throw createChallengeError(
+    `Human-verification challenge detected on desktop (${provider}: ${signal}).`,
+    {
+      provider,
+      signal,
+      target: formatTarget(target),
+      title: target.id,
+      url: ""
+    }
+  );
+}
+
 function assertNoDesktopChallengeText(target: DesktopTarget, ...parts: unknown[]): void {
   const match = detectChallengeFromText(...parts);
   if (match !== null) {
-    throw createChallengeError(
-      `Human-verification challenge detected on desktop (${match.provider}: ${match.signal}).`,
-      {
-        provider: match.provider,
-        signal: match.signal,
-        target: formatTarget(target),
-        title: target.id,
-        url: ""
-      }
-    );
+    throwDesktopChallenge(target, match.provider, match.signal);
   }
 }
 
 function assertNoDesktopChallengeNodes(target: DesktopTarget, nodes: readonly A11yNode[]): void {
-  const parts = collectDesktopNodesText(nodes);
-  if (parts.length > 0) assertNoDesktopChallengeText(target, ...parts);
+  const { titles, body } = collectDesktopNodesChallengeParts(nodes);
+  for (const title of titles) {
+    const titleMatch = detectChallengeFromTitle(title);
+    if (titleMatch !== null) {
+      throwDesktopChallenge(target, titleMatch.provider, titleMatch.signal);
+    }
+  }
+  if (body.length > 0) assertNoDesktopChallengeText(target, ...body);
 }
 
 function errorFromText(text: string, platform: DesktopPlatform, context: string, fallback: AnyErrorCode = "internal_error"): AnyError {
@@ -294,7 +323,7 @@ function errorFromText(text: string, platform: DesktopPlatform, context: string,
   const lower = trimmed.toLowerCase();
   const msg = trimmed !== "" ? `${context}: ${trimmed.slice(0, 500)}` : `${context}: command failed`;
   if (isWindowNotFocusedText(trimmed)) return windowNotFocusedError(msg);
-  const challengeMatch = detectChallengeFromText(trimmed);
+  const challengeMatch = detectChallengeFromError(trimmed);
   if (challengeMatch !== null) {
     return createChallengeError(msg, {
       provider: challengeMatch.provider,
@@ -3493,7 +3522,7 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
         hint: FOREGROUND_APPROVAL_HINT
       });
     }
-    const challengeMatch = detectChallengeFromText(message);
+    const challengeMatch = detectChallengeFromError(message);
     if (challengeMatch !== null) {
       return createChallengeError(message, {
         provider: challengeMatch.provider,

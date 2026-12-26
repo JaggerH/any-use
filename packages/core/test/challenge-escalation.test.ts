@@ -4,7 +4,10 @@ import {
   AnyRouter,
   CHALLENGE_INTERVENTION_HINT,
   createChallengeError,
+  detectChallengeFromError,
+  detectChallengeFromPage,
   detectChallengeFromText,
+  detectChallengeFromTitle,
   isChallengeText,
   normalizeChallengeWebhookUrl,
   toErrorEnvelope,
@@ -88,9 +91,22 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
       ["Cloudflare Turnstile verification", "cloudflare_turnstile"],
       ["DDoS protection by Cloudflare", "cloudflare_turnstile"],
       ["Verify you are a human", "text_challenge"],
+      ["Verify you're human", "text_challenge"],
       ["Prove you are human to continue", "text_challenge"],
+      ["Prove you're a human", "text_challenge"],
+      ["Confirm you are not a robot", "text_challenge"],
+      ["Confirm you're not a bot", "text_challenge"],
+      ["Are you a robot?", "text_challenge"],
+      ["Please complete the CAPTCHA to continue", "text_challenge"],
+      ["Enable JavaScript and cookies to continue", "cloudflare_turnstile"],
+      ["Attention Required! | Cloudflare", "cloudflare_turnstile"],
+      ["Press & Hold to confirm", "text_challenge"],
+      ["Press and hold to verify", "text_challenge"],
+      ["Human verification", "text_challenge"],
+      ["Human verification required", "text_challenge"],
       ["Security check required", "text_challenge"],
       ["Bot verification", "text_challenge"],
+      ["Bot verification required", "text_challenge"],
       ["Please complete reCAPTCHA", "recaptcha"],
       ["Solve hCaptcha challenge", "hcaptcha"],
       ["请拖动滑块完成拼图", "yidun_or_slider"],
@@ -99,6 +115,9 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
       ["按顺序点击图中文字", "yidun_or_slider"],
       ["依次点击下列汉字", "yidun_or_slider"],
       ["请完成安全验证", "text_challenge"],
+      ["请完成人机验证", "text_challenge"],
+      ["请进行安全验证", "text_challenge"],
+      ["安全验证中", "text_challenge"],
       ["人机验证", "text_challenge"],
       ["行为验证", "text_challenge"],
       ["正在验证您的浏览器", "cloudflare_turnstile"],
@@ -112,7 +131,10 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
       expect(isChallengeText(sample)).toBe(true);
     }
 
-    // False-positive red line: ordinary login forms with SMS/graphic code prompts MUST NOT trigger!
+    // False-positive red lines:
+    // 1. Ordinary login forms with SMS/graphic/email verification code prompts MUST NOT trigger.
+    // 2. Policy, documentation, and bug-bounty Out-of-Scope text containing isolated nouns
+    //    (CAPTCHA, reCAPTCHA, hCaptcha, Turnstile, security check, 安全验证) MUST NOT trigger.
     const negatives = [
       "获取短信验证码",
       "请输入手机号和验证码",
@@ -121,12 +143,75 @@ describe("Structured challenge_detected errors & bilingual text detection", () =
       "验证码登录",
       "重新获取验证码 (59s)",
       "OPPO 安全响应中心 - 提交漏洞",
-      "Welcome to Checkout — Enter Email & Password"
+      "Welcome to Checkout — Enter Email & Password",
+      "Please enter the verification code sent to your email",
+      "Do not report missing CAPTCHA",
+      "missing CAPTCHA on login",
+      "Out of scope: Do not report missing CAPTCHA, missing rate limiting, reCAPTCHA configuration, Turnstile headers, or security check bypasses on public forms",
+      "Do not report ways to bypass the CAPTCHA or bypass the security check",
+      "reCAPTCHA v3 docs",
+      "Cloudflare Turnstile setup",
+      "hCaptcha integration guide",
+      "安全验证机制",
+      "禁止提交缺少安全验证机制或获取短信验证码的问题",
+      "Wait just a moment before submitting your report if attachments are still uploading.",
+      "Our policy explains how human verification and bot verification are out of scope.",
+      "CAPTCHA",
+      "reCAPTCHA",
+      "hCaptcha",
+      "Turnstile",
+      "Security Check",
+      "安全验证"
     ];
     for (const sample of negatives) {
       expect(detectChallengeFromText(sample), `false positive on: ${sample}`).toBeNull();
       expect(isChallengeText(sample)).toBe(false);
     }
+  });
+
+  it("strictly distinguishes document.title matching, upstream error matching, and page-body scanning", () => {
+    // 1. Real challenge page titles MUST trigger via detectChallengeFromTitle / detectChallengeFromPage
+    const challengeTitles: Array<[string, string]> = [
+      ["Just a moment...", "cloudflare_turnstile"],
+      ["Attention Required!", "cloudflare_turnstile"],
+      ["Attention Required! | Cloudflare", "cloudflare_turnstile"],
+      ["CAPTCHA", "text_challenge"],
+      ["Security Check", "text_challenge"],
+      ["Security Check - Example", "text_challenge"],
+      ["Human Verification", "text_challenge"],
+      ["Bot Verification", "text_challenge"],
+      ["安全验证", "text_challenge"],
+      ["安全验证 - 某站点", "text_challenge"],
+      ["请完成安全验证", "text_challenge"],
+      ["人机验证", "text_challenge"]
+    ];
+    for (const [title, expectedProvider] of challengeTitles) {
+      const match = detectChallengeFromTitle(title);
+      expect(match, `expected title challenge match for: ${title}`).not.toBeNull();
+      expect(match?.provider).toBe(expectedProvider);
+      expect(detectChallengeFromPage({ title, url: "https://example.com", text: "uid=1_0 button \"OK\"" })?.provider).toBe(expectedProvider);
+    }
+
+    // 2. Normal page titles (including docs & HackerOne report pages mentioning CAPTCHA) MUST NOT trigger
+    const cleanTitles = [
+      "Submit Report to Chia Network - HackerOne",
+      "Missing CAPTCHA on login - HackerOne",
+      "reCAPTCHA v3 docs - Google Developers",
+      "Cloudflare Turnstile setup | Cloudflare Docs",
+      "CAPTCHA - Wikipedia",
+      "安全验证机制说明 - 文档中心",
+      "账号登录 - 示例网站"
+    ];
+    for (const title of cleanTitles) {
+      expect(detectChallengeFromTitle(title), `false positive title: ${title}`).toBeNull();
+    }
+
+    // 3. Upstream driver error codes/messages mentioning captcha/challenge_detected MUST map to challenge_detected
+    expect(detectChallengeFromError("challenge_detected", "Cloudflare challenge")).not.toBeNull();
+    expect(detectChallengeFromError("captcha", "Blocked by upstream")).not.toBeNull();
+    expect(detectChallengeFromError("", "Error: blocked by reCAPTCHA")).toMatchObject({ provider: "recaptcha" });
+    expect(detectChallengeFromError("", "Cloudflare Turnstile rejected request")).toMatchObject({ provider: "cloudflare_turnstile" });
+    expect(detectChallengeFromError("not_found", "Element not found")).toBeNull();
   });
 });
 

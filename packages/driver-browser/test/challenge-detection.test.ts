@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CHALLENGE_INTERVENTION_HINT, parseTarget } from "@any-use/core";
+import { AnyRouter, CHALLENGE_INTERVENTION_HINT, parseTarget } from "@any-use/core";
 import {
   BrowserDriver,
   buildDomChallengeCheckScript,
@@ -8,6 +8,7 @@ import {
   buildDomSelectScript,
   buildDomToggleScript,
   buildSelectorPointerActionScript,
+  mapUpstreamError,
   type DomChallengeDetection,
   type McpToolCaller,
   type McpToolResult
@@ -713,12 +714,232 @@ describe("BrowserDriver full-path challenge detection (chrome-devtools-mcp & age
       hint: CHALLENGE_INTERVENTION_HINT,
       details: {
         provider: "text_challenge",
-        signal: "text:安全验证",
+        signal: "text:请完成安全验证",
         url: "https://cn.example.com/verify",
         title: "请完成安全验证",
         target: "browser:chrome:t1"
       }
     });
     await driver.close();
+  });
+
+  it("ZERO false positives on HackerOne normal vulnerability submission page containing policy CAPTCHA/Turnstile/security-check prose (snapshot & act return ok: true)", async () => {
+    const h1Url = "https://hackerone.com/chia_network/reports/new?type=team&report_type=vulnerability";
+    const h1Title = "Submit Report to Chia Network - HackerOne";
+    const h1Snapshot = [
+      "# take_snapshot response",
+      "## Latest page snapshot",
+      `uid=1_0 RootWebArea "${h1Title}" url="${h1Url}"`,
+      '  uid=1_1 banner',
+      '    uid=1_2 StaticText "Signal Requirement: Please review the program scope carefully before submitting."',
+      '  uid=1_3 main',
+      '    uid=1_4 heading "Submit Vulnerability Report" level="1"',
+      '    uid=1_5 StaticText "Out of scope: Do not report missing CAPTCHA, missing rate limiting, reCAPTCHA configuration, Turnstile headers, or security check bypasses on public forms"',
+      '    uid=1_6 StaticText "Do not report missing CAPTCHA on login or reCAPTCHA v3 docs / Cloudflare Turnstile setup issues."',
+      '    uid=1_7 StaticText "禁止提交缺少安全验证机制或获取短信验证码的问题"',
+      '    uid=1_8 textbox "Title"',
+      '    uid=1_9 textbox "Description" multiline',
+      '    uid=1_10 button "Submit report"'
+    ].join("\n");
+
+    // 1. chrome-devtools-mcp via AnyRouter (snapshot -i, snapshot full, act fill, act click -> all ok: true)
+    const cdtDriver = new BrowserDriver({
+      browser: "chrome",
+      mcpToolCaller: async (name) => {
+        if (name === "list_pages") {
+          return textResult(`1: ${h1Title} (${h1Url}) [selected]`, {
+            pages: [{ id: 1, title: h1Title, url: h1Url, selected: true }]
+          });
+        }
+        if (name === "select_page") return textResult("{}");
+        if (name === "take_snapshot") return textResult(h1Snapshot);
+        if (name === "fill") return textResult(`# fill response\n## Latest page snapshot\n${h1Snapshot.split("## Latest page snapshot\n")[1]}`);
+        if (name === "click") return textResult(`# click response\n## Latest page snapshot\n${h1Snapshot.split("## Latest page snapshot\n")[1]}`);
+        if (name === "evaluate_script") return jsonScriptResult({ ok: true, items: [], challenge: null });
+        return textResult("{}");
+      }
+    });
+    const router = new AnyRouter();
+    router.registerDriver(cdtDriver);
+
+    const interactiveSnap = await router.snapshot("browser:chrome:1", { interactive: true, noCache: true });
+    expect(interactiveSnap.ok).toBe(true);
+    if (!interactiveSnap.ok) return;
+    expect(interactiveSnap.snapshot?.text).toContain("Submit report");
+
+    const fullSnap = await router.snapshot("browser:chrome:1", { fullTree: true, noCache: true });
+    expect(fullSnap.ok).toBe(true);
+    if (!fullSnap.ok || fullSnap.snapshot === undefined) return;
+    expect(fullSnap.snapshot.text).toContain("Do not report missing CAPTCHA");
+
+    const titleRef = Object.entries(fullSnap.snapshot.refs).find(([, entry]) => entry.name === "Title")?.[0];
+    const submitRef = Object.entries(fullSnap.snapshot.refs).find(([, entry]) => entry.name === "Submit report")?.[0];
+    expect(titleRef).toBeDefined();
+    expect(submitRef).toBeDefined();
+
+    const fillEnv = await router.act("browser:chrome:1", {
+      kind: "fill",
+      ref: titleRef,
+      text: "Stored XSS in profile bio"
+    });
+    expect(fillEnv.ok).toBe(true);
+
+    const clickEnv = await router.act("browser:chrome:1", {
+      kind: "click",
+      ref: submitRef
+    });
+    expect(clickEnv.ok).toBe(true);
+    await router.close();
+
+    // 2. agent-browser via AnyRouter (snapshot & act -> ok: true)
+    const abSnapshot = [
+      `- WebArea "${h1Title}"`,
+      '  - StaticText "Signal Requirement: Please review the program scope carefully before submitting."',
+      '  - StaticText "Out of scope: Do not report missing CAPTCHA, missing rate limiting, reCAPTCHA configuration, Turnstile headers, or security check bypasses on public forms"',
+      '  - StaticText "禁止提交缺少安全验证机制或获取短信验证码的问题"',
+      '  - textbox "Title" [ref=e1]',
+      '  - button "Submit report" [ref=e2]'
+    ].join("\n");
+    const abDriver = new BrowserDriver({
+      browser: "chrome",
+      upstream: "agent-browser",
+      detect: async () => ({ agentBrowser: true, chromeDevtoolsMcp: false }),
+      exec: async (_cmd, args) => {
+        if (args.includes("snapshot")) {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              success: true,
+              data: { title: h1Title, url: h1Url, snapshot: abSnapshot }
+            })
+          };
+        }
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            success: true,
+            data: {
+              title: h1Title,
+              url: h1Url,
+              observation: { snapshot: { kind: "full", tree: abSnapshot } }
+            }
+          })
+        };
+      }
+    });
+    const abRouter = new AnyRouter();
+    abRouter.registerDriver(abDriver);
+
+    const abSnapEnv = await abRouter.snapshot("browser:chrome:t1", { interactive: true, noCache: true });
+    expect(abSnapEnv.ok).toBe(true);
+    const abActEnv = await abRouter.act("browser:chrome:t1", { kind: "click", ref: "@e2" });
+    expect(abActEnv.ok).toBe(true);
+    await abRouter.close();
+  });
+
+  it("still detects real challenge page titles, explicit directives, and upstream error codes without regression", async () => {
+    // 1. Real challenge document titles (including bare "CAPTCHA", "Just a moment...", "Attention Required! | Cloudflare", "Security Check", "Human Verification", "安全验证")
+    const titleCases: Array<{ title: string; expectedProvider: string }> = [
+      { title: "Just a moment...", expectedProvider: "cloudflare_turnstile" },
+      { title: "Attention Required! | Cloudflare", expectedProvider: "cloudflare_turnstile" },
+      { title: "CAPTCHA", expectedProvider: "text_challenge" },
+      { title: "Security Check", expectedProvider: "text_challenge" },
+      { title: "Human Verification", expectedProvider: "text_challenge" },
+      { title: "安全验证", expectedProvider: "text_challenge" }
+    ];
+    for (const tc of titleCases) {
+      const driver = new BrowserDriver({
+        browser: "chrome",
+        mcpToolCaller: async (name) => {
+          if (name === "list_pages") {
+            return textResult(`1: ${tc.title} (https://target.test/gate) [selected]`, {
+              pages: [{ id: 1, title: tc.title, url: "https://target.test/gate", selected: true }]
+            });
+          }
+          if (name === "select_page") return textResult("{}");
+          if (name === "take_snapshot") {
+            return textResult(`uid=1_0 RootWebArea "${tc.title}"\n  uid=1_1 button "Continue"`);
+          }
+          return textResult("{}");
+        }
+      });
+      await expect(driver.snapshot(parseTarget("browser:chrome:1"), {})).rejects.toMatchObject({
+        code: "challenge_detected",
+        details: {
+          provider: tc.expectedProvider,
+          title: tc.title,
+          target: "browser:chrome:1"
+        }
+      });
+      await driver.close();
+    }
+
+    // 2. Real directive phrases in body text on a page with an innocuous title
+    const bodyCases: Array<{ body: string; expectedProvider: string }> = [
+      { body: 'uid=1_1 StaticText "Please complete the CAPTCHA to continue"', expectedProvider: "text_challenge" },
+      { body: 'uid=1_1 StaticText "Verify you are human to proceed"', expectedProvider: "text_challenge" },
+      { body: 'uid=1_1 StaticText "请完成安全验证"', expectedProvider: "text_challenge" },
+      { body: 'uid=1_1 StaticText "拖动滑块完成拼图"', expectedProvider: "yidun_or_slider" }
+    ];
+    for (const tc of bodyCases) {
+      const driver = new BrowserDriver({
+        browser: "chrome",
+        mcpToolCaller: async (name) => {
+          if (name === "list_pages") {
+            return textResult("1: Account Login (https://target.test/login) [selected]", {
+              pages: [{ id: 1, title: "Account Login", url: "https://target.test/login", selected: true }]
+            });
+          }
+          if (name === "select_page") return textResult("{}");
+          if (name === "take_snapshot") {
+            return textResult(`uid=1_0 RootWebArea "Account Login"\n  ${tc.body}`);
+          }
+          return textResult("{}");
+        }
+      });
+      await expect(driver.snapshot(parseTarget("browser:chrome:1"), {})).rejects.toMatchObject({
+        code: "challenge_detected",
+        details: { provider: tc.expectedProvider }
+      });
+      await driver.close();
+    }
+
+    // 3. Unrelated background tab in `## Pages` must NOT false-positive when opening/navigating a clean tab
+    const multiTabDriver = new BrowserDriver({
+      browser: "chrome",
+      mcpToolCaller: async (name) => {
+        if (name === "new_page") {
+          return textResult(
+            [
+              "# new_page response",
+              "## Pages",
+              "1: Just a moment... (https://other-site.test/)",
+              "2: Submit Report - HackerOne (https://hackerone.com/chia_network/reports/new) [selected]"
+            ].join("\n")
+          );
+        }
+        return textResult("{}");
+      }
+    });
+    const openRes = await multiTabDriver.act(parseTarget("browser:chrome"), {
+      kind: "tab-open",
+      url: "https://hackerone.com/chia_network/reports/new"
+    });
+    expect(openRes.sideEffectDelivered).toBe("yes");
+    expect(openRes.data?.tabId).toBe("2");
+    await multiTabDriver.close();
+
+    // 4. Upstream error mapping still maps code: "challenge_detected" / "captcha" and CAPTCHA error messages
+    expect(mapUpstreamError({ code: "challenge_detected", message: "Cloudflare challenge" })).toMatchObject({
+      code: "challenge_detected"
+    });
+    expect(mapUpstreamError({ code: "captcha", message: "Blocked" })).toMatchObject({
+      code: "challenge_detected"
+    });
+    expect(mapUpstreamError("Error: blocked by CAPTCHA")).toMatchObject({
+      code: "challenge_detected"
+    });
   });
 });

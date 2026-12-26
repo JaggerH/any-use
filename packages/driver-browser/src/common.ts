@@ -1,19 +1,26 @@
 import { execFile } from "node:child_process";
 import {
+  CHALLENGE_ERROR_RE,
   CHALLENGE_INTERVENTION_HINT,
   CHALLENGE_RE,
+  CHALLENGE_STANDALONE_TEXT_RE,
+  CHALLENGE_TITLE_EXACT_RE,
   GRID_CONTAINER_ROLES,
   isInteractiveNode,
   ANY_ERROR_CODES,
   AnyError,
   createChallengeError,
+  detectChallengeFromError,
+  detectChallengeFromPage,
   detectChallengeFromText,
+  detectChallengeFromTitle,
   isChallengeText,
   type A11yNode,
   type AnyErrorCode,
   type AnyErrorOptions,
   type ChallengeErrorContext,
   type ChallengeMatch,
+  type PageChallengeInput,
   type ScreenshotFormat,
   type SnapshotBuildResult,
   type WaitRequest,
@@ -38,8 +45,19 @@ export function findField(obj: unknown, keys: string[]): unknown {
   for (const nested of ["data", "result"]) if (isRecord(obj[nested])) { const found = findField(obj[nested], keys); if (found !== undefined) return found; }
   return undefined
 }
-export { CHALLENGE_INTERVENTION_HINT, CHALLENGE_RE, detectChallengeFromText, isChallengeText };
-export type { ChallengeErrorContext, ChallengeMatch };
+export {
+  CHALLENGE_ERROR_RE,
+  CHALLENGE_INTERVENTION_HINT,
+  CHALLENGE_RE,
+  CHALLENGE_STANDALONE_TEXT_RE,
+  CHALLENGE_TITLE_EXACT_RE,
+  detectChallengeFromError,
+  detectChallengeFromPage,
+  detectChallengeFromText,
+  detectChallengeFromTitle,
+  isChallengeText
+};
+export type { ChallengeErrorContext, ChallengeMatch, PageChallengeInput };
 export const challengeError = (
   detail = "Human-verification challenge detected.",
   context: ChallengeErrorContext = {}
@@ -53,11 +71,24 @@ export const assertNoChallenge = (...parts: unknown[]): void => {
     });
   }
 };
+export const assertNoPageChallenge = (
+  context: ChallengeErrorContext,
+  input: PageChallengeInput
+): void => {
+  const match = detectChallengeFromPage(input);
+  if (match !== null) {
+    throw challengeError(`Human-verification challenge detected (${match.provider}: ${match.signal}).`, {
+      ...context,
+      provider: context.provider ?? match.provider,
+      signal: context.signal ?? match.signal
+    });
+  }
+};
 export const assertNoChallengeWithContext = (
   context: ChallengeErrorContext,
   ...parts: unknown[]
 ): void => {
-  const match = detectChallengeFromText(...parts);
+  const match = detectChallengeFromTitle(context.title) ?? detectChallengeFromText(...parts);
   if (match !== null) {
     throw challengeError(`Human-verification challenge detected (${match.provider}: ${match.signal}).`, {
       ...context,
@@ -86,7 +117,7 @@ export function mapUpstreamError(input: unknown): AnyError {
     const err = isRecord(input.error) ? input.error : input; message = str(err.message) ?? str(err.error) ?? JSON.stringify(err); rawCode = str(err.code) ?? str(err.type) ?? str(err.name) ?? "";
     const delivered = str(err.sideEffectDelivered); if (delivered === "no" || delivered === "maybe" || delivered === "yes") side = delivered;
   }
-  const challengeMatch = detectChallengeFromText(rawCode, message);
+  const challengeMatch = detectChallengeFromError(rawCode, message);
   if (challengeMatch !== null) {
     return challengeError(message, { provider: challengeMatch.provider, signal: challengeMatch.signal });
   }
@@ -668,6 +699,31 @@ export function parseSnapshotText(text: string): A11yNode[] {
   }
   return roots;
 }
+export function extractRootWebAreaMeta(text: string): { title?: string; url?: string } | undefined {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed === "") continue;
+    if (/^(?:[-*]\s+)?(?:uid=[^\s]+\s+)?(?:RootWebArea|WebArea)(?:\s|$)/.test(trimmed)) {
+      const nodes = parseSnapshotText(trimmed);
+      const root = nodes[0];
+      const title = typeof root?.name === "string" && root.name.trim() !== "" ? root.name.trim() : undefined;
+      const urlMatch = /\burl="([^"]+)"/.exec(trimmed) ?? /\burl=(\S+)/.exec(trimmed);
+      const url = urlMatch?.[1];
+      if (title !== undefined || url !== undefined) {
+        return {
+          ...(title !== undefined ? { title } : {}),
+          ...(url !== undefined ? { url } : {})
+        };
+      }
+      return undefined;
+    }
+    if (/^(?:[-*]\s+)?(?:uid=[^\s]+|[A-Za-z][A-Za-z0-9_:-]*\s+)/.test(trimmed)) {
+      break;
+    }
+  }
+  return undefined;
+}
+
 export function nodesFromAny(v: unknown): A11yNode[] {
   if (typeof v === "string") return parseSnapshotText(v); if (Array.isArray(v)) return v.map(nodeFromRaw).filter((n): n is A11yNode => n !== undefined); if (!isRecord(v)) return [];
   for (const k of ["nodes", "elements", "tree", "snapshot"]) if (v[k] !== undefined) { const nodes = nodesFromAny(v[k]); if (nodes.length > 0) return nodes; }
