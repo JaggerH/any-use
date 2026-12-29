@@ -445,6 +445,21 @@ function envelopeError(error: unknown, target?: string): AnyEnvelope<never> {
   return toErrorEnvelope(error, target);
 }
 
+function validateRelayActFields(req: ActRequest): void {
+  if (req.html !== undefined && typeof req.html !== "string") {
+    throw new AnyError("invalid_argument", 'act "html" must be a string.', {
+      retryable: false,
+      sideEffectDelivered: "no"
+    });
+  }
+  if (req.append !== undefined && typeof req.append !== "boolean") {
+    throw new AnyError("invalid_argument", 'act "append" must be a boolean.', {
+      retryable: false,
+      sideEffectDelivered: "no"
+    });
+  }
+}
+
 /**
  * Create a thin HTTP relay in front of an AnyRouter. Exposes the six any-use
  * verbs as POST JSON endpoints and returns AnyEnvelope JSON for every call.
@@ -693,6 +708,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
               }
             }
             try {
+              validateRelayActFields(actReq);
               assertActSecurity(requestSecurity, actReq);
             } catch (error) {
               return { status: 200, payload: envelopeError(error, target) };
@@ -734,6 +750,7 @@ export function createRelayServer(router: RelayRouter, options: RelayServerOptio
                     }
                   }
                   try {
+                    validateRelayActFields(stepReq);
                     assertActSecurity(requestSecurity, stepReq);
                   } catch (error) {
                     return { status: 200, payload: envelopeError(error, target) };

@@ -2587,9 +2587,64 @@ export function buildElementFocusScript(): string {
 }`;
 }
 
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  nbsp: " ",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  amp: "&"
+};
+
+/**
+ * Derive clean plain text from an HTML snippet with a single `\n` between
+ * block-level elements (used as the `text/plain` companion on synthetic
+ * `ClipboardEvent('paste')` DataTransfer when `req.html` is supplied without
+ * explicit `req.text`).
+ */
+export function htmlToPlainText(html: string): string {
+  if (typeof html !== "string" || html === "") return "";
+  const stripped = html
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(
+      /<\/?(?:p|div|section|article|header|footer|aside|main|nav|h[1-6]|li|ul|ol|blockquote|pre|tr|table|thead|tbody|tfoot|figure|figcaption|hr|dt|dd|dl)\b[^>]*>/gi,
+      "\n"
+    )
+    .replace(/<\/(?:td|th)\s*>/gi, " ")
+    .replace(/<[^>]+>/g, "");
+  const decoded = stripped.replace(
+    /&(?:#x([0-9a-fA-F]+)|#(\d+)|(nbsp|lt|gt|quot|apos|amp));/gi,
+    (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (hex !== undefined) {
+        const cp = Number.parseInt(hex, 16);
+        return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      if (dec !== undefined) {
+        const cp = Number.parseInt(dec, 10);
+        return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      if (named !== undefined) {
+        return HTML_NAMED_ENTITIES[named.toLowerCase()] ?? match;
+      }
+      return match;
+    }
+  );
+  return decoded
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t\f\v]+/g, " ").trim())
+    .filter((line) => line.length > 0)
+    .join("\n");
+}
+
 export interface DomFillScriptOptions {
   /** When true on fill of a non-empty contenteditable, select all and return needsCdpClear so caller can clear via real CDP Backspace before paste. */
   deferClearToCdp?: boolean;
+  /** Optional rich HTML payload for contenteditable paste (sets both text/html and text/plain on DataTransfer). */
+  html?: string;
+  /** When true on fill, do not clear existing editor contents; collapse caret to the end and append cleanly. */
+  append?: boolean;
 }
 
 export function buildDomFillScript(
@@ -2602,10 +2657,17 @@ export function buildDomFillScript(
     ? `(rootEl) => {\n  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}\n  const el = rootEl;\n  if (!el) return { ok: false, reason: "not_found" };`
     : `() => {\n${buildLocatorPreamble(target, mode)}\n  const el = found.el;`;
 
+  const htmlPayload = typeof options.html === "string" ? options.html : null;
+  const append = mode === "fill" && options.append === true;
+  const effectivePlain = value !== "" || htmlPayload === null ? value : htmlToPlainText(htmlPayload);
+
   return `${header}
-  const value = ${JSON.stringify(value)};
+  const value = ${JSON.stringify(effectivePlain)};
+  const htmlPayload = ${JSON.stringify(htmlPayload)};
   const mode = ${JSON.stringify(mode)};
-  const deferClearToCdp = ${JSON.stringify(options.deferClearToCdp === true)};
+  const append = ${JSON.stringify(append)};
+  const isAppendMode = mode === "type" || append;
+  const deferClearToCdp = ${JSON.stringify(options.deferClearToCdp === true && !append)};
   ${SCROLL_AND_CENTER_SNIPPET}
   const isContentEditableEl = (node) => {
     if (!node || node.nodeType !== 1) return false;
@@ -2654,7 +2716,7 @@ export function buildDomFillScript(
   };
 
   if (isInput) {
-    const nextValue = mode === "type" ? String(target.value || "") + value : value;
+    const nextValue = isAppendMode ? String(target.value || "") + value : value;
     const proto = (target.tagName || "").toUpperCase() === "TEXTAREA"
       ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null)
       : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null);
@@ -2677,7 +2739,7 @@ export function buildDomFillScript(
     };
   }
 
-  // ContentEditable rich-text editor path (WangEditor / Slate.js / ProseMirror / TipTap / Quill).
+  // ContentEditable rich-text editor path (WangEditor / Slate.js / ProseMirror / TipTap / Quill / Draft.js).
   // Background-tab safe, zero OS clipboard mutation.
   const normalizeText = (raw) => String(raw || "").replace(/\\r\\n?/g, "\\n");
   const readEditableText = () => {
@@ -2687,25 +2749,28 @@ export function buildDomFillScript(
   };
   const beforeText = readEditableText();
   const normalizedValue = normalizeText(value);
+  const hasHtml = htmlPayload !== null && htmlPayload !== "";
   const expectedLines = normalizedValue.split("\\n").map((line) => line.trim()).filter((line) => line.length > 0);
   const textReflectsExpected = (actualText) => {
-    if (mode === "fill" && normalizedValue === "") return actualText.trim() === "";
+    if (!isAppendMode && normalizedValue === "" && !hasHtml) return actualText.trim() === "";
     if (expectedLines.length === 0) return actualText.includes(normalizedValue);
     return expectedLines.every((line) => actualText.includes(line));
   };
 
-  // Select all children on fill (cross-OS, no Ctrl vs Meta divergence) or collapse to end on type.
+  // Select all children on replace fill (cross-OS, no Ctrl vs Meta divergence) or collapse caret to end on type / append fill.
   try {
     const sel = typeof window.getSelection === "function" ? window.getSelection() : null;
     if (sel) {
-      if (mode === "fill" && typeof sel.selectAllChildren === "function") {
+      if (!isAppendMode && typeof sel.selectAllChildren === "function") {
         sel.selectAllChildren(target);
       } else if (typeof document.createRange === "function") {
         const range = document.createRange();
         range.selectNodeContents(target);
-        if (mode === "type") range.collapse(false);
-        sel.removeAllRanges();
-        sel.addRange(range);
+        if (isAppendMode) range.collapse(false);
+        if (typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+        if (typeof sel.addRange === "function") sel.addRange(range);
+      } else if (isAppendMode && typeof sel.collapseToEnd === "function") {
+        sel.collapseToEnd();
       }
       if (typeof document.dispatchEvent === "function" && typeof Event === "function") {
         try { document.dispatchEvent(new Event("selectionchange")); } catch {}
@@ -2713,9 +2778,9 @@ export function buildDomFillScript(
     }
   } catch {}
 
-  // When filling a non-empty rich editor from CDP, let the caller clear the AST cleanly via
+  // When filling a non-empty rich editor in replace mode from CDP, let the caller clear the AST cleanly via
   // real CDP press_key("Backspace") on the selected children before dispatching paste.
-  if (mode === "fill" && deferClearToCdp && beforeText.trim() !== "") {
+  if (mode === "fill" && !append && deferClearToCdp && beforeText.trim() !== "") {
     return {
       ok: true,
       kind: "contenteditable",
@@ -2727,14 +2792,17 @@ export function buildDomFillScript(
 
   // Primary AST-Sync Insertion Path: synthetic ClipboardEvent("paste") with real DataTransfer.
   // Slate.js / WangEditor v5 / ProseMirror / TipTap / Quill / Draft.js intercept paste via
-  // clipboardData.getData("text/plain"), call preventDefault(), and atomically sync internal AST + v-model.
+  // clipboardData.getData("text/html") / getData("text/plain"), call preventDefault(), and atomically sync internal AST + v-model.
   if (
-    normalizedValue !== "" &&
+    (normalizedValue !== "" || hasHtml) &&
     typeof ClipboardEvent === "function" &&
     typeof DataTransfer === "function"
   ) {
     try {
       const dt = new DataTransfer();
+      if (htmlPayload !== null) {
+        dt.setData("text/html", htmlPayload);
+      }
       dt.setData("text/plain", normalizedValue);
       const pasteEvent = new ClipboardEvent("paste", {
         bubbles: true,
@@ -2747,8 +2815,9 @@ export function buildDomFillScript(
       const afterPaste = readEditableText();
       const pasteChangedDom =
         afterPaste !== beforeText &&
-        (mode === "type"
-          ? afterPaste.length >= beforeText.length + (expectedLines[0] ? expectedLines[0].length : normalizedValue.length)
+        (isAppendMode
+          ? (afterPaste.length >= beforeText.length + (expectedLines[0] ? expectedLines[0].length : normalizedValue.length) ||
+             (expectedLines.length > 0 && afterPaste.length > beforeText.length && textReflectsExpected(afterPaste)))
           : textReflectsExpected(afterPaste));
       if (pastePrevented || pasteChangedDom) {
         return {
@@ -2757,6 +2826,8 @@ export function buildDomFillScript(
           astSync: "paste",
           verified: pastePrevented || textReflectsExpected(afterPaste),
           usedFallback: false,
+          ...(htmlPayload !== null ? { hasHtml: true } : {}),
+          ...(append ? { append: true } : {}),
           length: afterPaste.length,
           tagName: target.tagName || "",
           challenge: detectVisibleChallenge()
@@ -2765,7 +2836,7 @@ export function buildDomFillScript(
     } catch {}
   }
 
-  // Secondary AST-Sync Path: beforeinput -> execCommand("insertText") (strictly mutually exclusive
+  // Secondary AST-Sync Path: beforeinput -> execCommand("insertHTML"/"insertText") (strictly mutually exclusive
   // so editors that intercept beforeinput never receive a duplicate execCommand insertion).
   let beforeInputHandled = false;
   try {
@@ -2774,9 +2845,9 @@ export function buildDomFillScript(
         bubbles: true,
         cancelable: true,
         composed: true,
-        inputType: mode === "fill"
-          ? (normalizedValue === "" ? "deleteContentBackward" : "insertReplacementText")
-          : "insertText",
+        inputType: isAppendMode
+          ? "insertText"
+          : (normalizedValue === "" ? "deleteContentBackward" : "insertReplacementText"),
         data: normalizedValue === "" ? null : normalizedValue
       });
       const notCancelled = target.dispatchEvent(biEvent);
@@ -2785,7 +2856,7 @@ export function buildDomFillScript(
         notCancelled === false ||
         biEvent.defaultPrevented === true ||
         (normalizedValue !== "" && afterBi !== beforeText) ||
-        (mode === "fill" && normalizedValue === "" && beforeText.trim() !== "" && afterBi.trim() === "");
+        (!isAppendMode && normalizedValue === "" && beforeText.trim() !== "" && afterBi.trim() === "");
     }
   } catch {}
 
@@ -2797,6 +2868,8 @@ export function buildDomFillScript(
       astSync: "beforeinput",
       verified: textReflectsExpected(afterBi) || afterBi !== beforeText,
       usedFallback: false,
+      ...(htmlPayload !== null ? { hasHtml: true } : {}),
+      ...(append ? { append: true } : {}),
       length: afterBi.length,
       tagName: target.tagName || "",
       challenge: detectVisibleChallenge()
@@ -2806,8 +2879,13 @@ export function buildDomFillScript(
   let execOk = false;
   if (typeof document.execCommand === "function") {
     try {
-      if (mode === "fill" && normalizedValue === "") {
+      if (!isAppendMode && normalizedValue === "" && !hasHtml) {
         execOk = document.execCommand("delete", false);
+      } else if (hasHtml) {
+        execOk = document.execCommand("insertHTML", false, htmlPayload);
+        if (!execOk && normalizedValue !== "") {
+          execOk = document.execCommand("insertText", false, normalizedValue);
+        }
       } else {
         execOk = document.execCommand("insertText", false, normalizedValue);
       }
@@ -2819,14 +2897,14 @@ export function buildDomFillScript(
   let afterExec = readEditableText();
   let usedFallback = false;
   const needsFallback =
-    mode === "type"
+    isAppendMode
       ? (!execOk || (normalizedValue.length > 0 && afterExec === beforeText))
       : (!execOk || !textReflectsExpected(afterExec));
 
   if (needsFallback) {
     usedFallback = true;
     const lines = normalizedValue.split("\\n");
-    if (mode === "fill") {
+    if (!isAppendMode) {
       while (target.firstChild) target.removeChild(target.firstChild);
       if (normalizedValue !== "") {
         if (lines.length === 1) {
@@ -2858,6 +2936,8 @@ export function buildDomFillScript(
     astSync: usedFallback ? "dom_fallback" : "execCommand",
     verified: textReflectsExpected(finalText),
     usedFallback,
+    ...(htmlPayload !== null ? { hasHtml: true } : {}),
+    ...(append ? { append: true } : {}),
     length: finalText.length,
     tagName: target.tagName || "",
     challenge: detectVisibleChallenge()

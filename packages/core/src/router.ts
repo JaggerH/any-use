@@ -740,6 +740,12 @@ export class AnyRouter {
           hint: `Supported kinds: ${ACT_KINDS.join(", ")}`
         });
       }
+      if (req.html !== undefined && typeof req.html !== "string") {
+        throw new AnyError("invalid_argument", 'act "html" must be a string.');
+      }
+      if (req.append !== undefined && typeof req.append !== "boolean") {
+        throw new AnyError("invalid_argument", 'act "append" must be a boolean.');
+      }
       const effectiveReq: ActRequest =
         req.foreground === undefined && lease?.foreground === true
           ? { ...req, foreground: true }

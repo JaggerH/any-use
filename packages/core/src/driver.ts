@@ -73,6 +73,10 @@ export interface ActRequest {
   ref?: string;
   /** Input text for type/fill/select, or visible-text locator for click/dblclick/hover/focus/check/uncheck/upload. */
   text?: string;
+  /** Optional rich HTML payload for `fill` on `[contenteditable="true"]` editors (sets both text/html and text/plain on synthetic paste). */
+  html?: string;
+  /** When true on `fill`, do not clear existing editor contents; collapse caret to the end and append cleanly. */
+  append?: boolean;
   /** Explicit visible-text locator usable on all browser actions (including fill/type/select without colliding with input `text`). */
   matchText?: string;
   /** Semantic label locator (<label>, aria-label, aria-labelledby, or visual proximity for unlinked SPA labels). */

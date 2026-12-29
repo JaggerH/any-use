@@ -70,6 +70,7 @@ import {
   buildSelectorPointerActionScript,
   buildSomOverlayInjectScript,
   buildSomOverlayRemoveScript,
+  htmlToPlainText,
   type DomChallengeDetection,
   type DomInteractiveCandidate,
   type DomTargetLocator,
@@ -2594,13 +2595,22 @@ export class ChromeDevtoolsMcpUpstream {
     isDomRef = false
   ): Promise<ChromeDevtoolsActResult> {
     const mode = req.kind === "type" ? "type" : "fill";
-    const value = req.text ?? "";
+    const append = mode === "fill" && req.append === true;
+    const html = typeof req.html === "string" ? req.html : undefined;
+    const value = req.text !== undefined ? req.text : (html !== undefined ? htmlToPlainText(html) : "");
     const skipPostSnapshot = req.skipPostSnapshot === true;
     const waitForStableDom = !skipPostSnapshot;
     const targetArg = uid !== undefined ? null : (locator ?? "");
+    const fillScriptOpts = {
+      ...(html !== undefined ? { html } : {}),
+      ...(append ? { append: true } : {})
+    };
     let filled = await this.runInternalDomHelper(
       pageId,
-      buildDomFillScript(targetArg, value, mode, { deferClearToCdp: mode === "fill" }),
+      buildDomFillScript(targetArg, value, mode, {
+        ...fillScriptOpts,
+        deferClearToCdp: mode === "fill" && !append
+      }),
       {
         ...(uid !== undefined ? { args: [uid] } : {}),
         waitForStableDom,
@@ -2609,7 +2619,7 @@ export class ChromeDevtoolsMcpUpstream {
         actionLabel: mode
       }
     );
-    if (filled.needsCdpClear === true) {
+    if (filled.needsCdpClear === true && !append) {
       // Cross-platform clear: DOM selectAllChildren already selected all editor children,
       // so a single real CDP Backspace clears Slate/WangEditor/ProseMirror AST cleanly
       // on Windows, Linux, and macOS without Ctrl-vs-Meta divergence.
@@ -2624,7 +2634,10 @@ export class ChromeDevtoolsMcpUpstream {
       }
       filled = await this.runInternalDomHelper(
         pageId,
-        buildDomFillScript(targetArg, value, mode, { deferClearToCdp: false }),
+        buildDomFillScript(targetArg, value, mode, {
+          ...fillScriptOpts,
+          deferClearToCdp: false
+        }),
         {
           ...(uid !== undefined ? { args: [uid] } : {}),
           waitForStableDom,
@@ -2646,6 +2659,8 @@ export class ChromeDevtoolsMcpUpstream {
         fieldKind: str(filled.kind) ?? "input",
         verified: filled.verified === true,
         ...(str(filled.astSync) !== undefined ? { astSync: str(filled.astSync) } : {}),
+        ...(html !== undefined ? { hasHtml: true } : {}),
+        ...(append ? { append: true } : {}),
         ...(num(filled.length) !== undefined ? { length: num(filled.length) } : {}),
         ...(filled.usedFallback === true ? { usedFallback: true } : {}),
         ...(locator !== undefined ? locatorResultMeta(locator) : {})
@@ -3155,7 +3170,7 @@ export class ChromeDevtoolsMcpUpstream {
         if (resolved.uid === undefined && resolved.locator !== undefined) {
           return this.domFill(pageId, req, undefined, resolved.locator, resolved.isDomRef);
         }
-        if (state?.targetNodeEditable === true) {
+        if (state?.targetNodeEditable === true || req.html !== undefined || req.append === true) {
           return this.domFill(pageId, req, resolved.uid as string, undefined);
         }
         try {

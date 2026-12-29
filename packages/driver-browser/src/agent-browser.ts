@@ -33,6 +33,7 @@ import {
   type ExecCommandFn,
   type WaitClock
 } from "./common.js";
+import { htmlToPlainText } from "./dom-helpers.js";
 
 export interface AgentBrowserOptions {
   exec: ExecCommandFn;
@@ -423,9 +424,11 @@ export class AgentBrowserUpstream {
       case "right-click":
         args = ["click", requireRef(), "--button", "right"];
         break;
-      case "fill":
-        args = ["fill", requireRef(), "--", req.text ?? ""];
+      case "fill": {
+        const text = req.text ?? (req.html !== undefined ? htmlToPlainText(req.html) : "");
+        args = [req.append === true ? "type" : "fill", requireRef(), "--", text];
         break;
+      }
       case "type":
         args = ["type", requireRef(), "--", req.text ?? ""];
         break;

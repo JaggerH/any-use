@@ -415,13 +415,15 @@ Commands:
   snapshot <target> [-i|--interactive] [--compact] [--query <text>] [--max-nodes <n>] [--max-depth <n>] [--root @eN] [--full-tree] [--no-cache] [--json] [--mock]
       Print the accessibility tree with @eN refs; --root limits to one subtree; --max-depth prunes deep subtrees; incremental treeDiff on repeat calls.
 
-  act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--value <text>] [--match-text <text>]
-      [--label <label>] [--placeholder <text>] [--near <text>] [--role <role>] [--nth <n>] [--url <url>] [--key <key>]
-      [--direction up|down|left|right] [--amount <px>] [--expression <js>] [--file <path>]...
+  act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--text-file <path|->]
+      [--value <text>] [--value-file <path|->] [--html <htmlString>] [--html-file <path|->] [--append]
+      [--match-text <text>] [--label <label>] [--placeholder <text>] [--near <text>] [--role <role>] [--nth <n>]
+      [--url <url>] [--key <key>] [--direction up|down|left|right] [--amount <px>] [--expression <js>] [--file <path>]...
       [--selector <css>] [--expect-download] [--download-dir <dir>] [--download-timeout <ms>]
       [--allow-eval] [--upload-dir <dir>]... [--foreground] [--json] [--mock]
       Atomic action: click, dblclick, right-click, type, fill, select, check, uncheck, press, key, scroll,
       navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload.
+      Rich-text fill (browser [contenteditable="true"]): pass --html or --html-file <path|-> (reads local UTF-8 file) to paste both text/html and text/plain; add --append to collapse caret to the end and paste without clearing existing content. --text-file / --value-file read long plain-text values from UTF-8 files (or '-' for stdin).
       Semantic locators (browser): --label, --placeholder, --near, --role, --nth (0-based visible non-occluded match), --match-text (and --text on click/dblclick/hover/focus/check/uncheck/upload; on fill/type/select --text is input value, or pass --text <locator> --value <input>).
       Download verification (browser click): --expect-download monitors --download-dir (default ~/Downloads on execution host) for --download-timeout ms (default 15000, max 60000) and fails with download_not_triggered if 0 files land.
 
@@ -674,12 +676,39 @@ async function handleSnapshot(io: CliIO, argv: string[]): Promise<number> {
   }
 }
 
+function readActInputFile(
+  io: CliIO,
+  flagName: string,
+  filePath: string,
+  target: string
+): string | AnyFailureEnvelope {
+  try {
+    if (filePath === "-") {
+      return io.readStdin !== undefined ? io.readStdin() : readFileSync(0, "utf8");
+    }
+    const resolved = isAbsolute(filePath) ? filePath : resolve(io.cwd, filePath);
+    return readFileSync(resolved, "utf8");
+  } catch (error) {
+    return failure(
+      "not_found",
+      `Failed to read ${flagName} "${filePath}": ${error instanceof Error ? error.message : String(error)}`,
+      "Provide an existing UTF-8 file path or '-' to read from stdin.",
+      target
+    );
+  }
+}
+
 async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   const specs: OptionSpec[] = [
     ...COMMON_TARGET_SPECS,
     { name: "ref", type: "string" },
     { name: "text", type: "string" },
+    { name: "text-file", type: "string" },
     { name: "value", type: "string" },
+    { name: "value-file", type: "string" },
+    { name: "html", type: "string" },
+    { name: "html-file", type: "string" },
+    { name: "append", type: "boolean" },
     { name: "match-text", type: "string" },
     { name: "label", type: "string" },
     { name: "placeholder", type: "string" },
@@ -753,6 +782,54 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
       return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
   }
+  const htmlFlag = getString(parsed, "html");
+  const htmlFileFlag = getString(parsed, "html-file");
+  if (htmlFlag !== undefined && htmlFileFlag !== undefined) {
+    return finishError(
+      io,
+      failure("invalid_argument", "Pass either --html or --html-file, not both.", undefined, target),
+      json
+    );
+  }
+  let html: string | undefined = htmlFlag;
+  if (htmlFileFlag !== undefined) {
+    const loaded = readActInputFile(io, "--html-file", htmlFileFlag, target);
+    if (typeof loaded !== "string") return finishError(io, loaded, json);
+    html = loaded;
+  }
+
+  const textFlag = getString(parsed, "text");
+  const textFileFlag = getString(parsed, "text-file");
+  if (textFlag !== undefined && textFileFlag !== undefined) {
+    return finishError(
+      io,
+      failure("invalid_argument", "Pass either --text or --text-file, not both.", undefined, target),
+      json
+    );
+  }
+  let rawText: string | undefined = textFlag;
+  if (textFileFlag !== undefined) {
+    const loaded = readActInputFile(io, "--text-file", textFileFlag, target);
+    if (typeof loaded !== "string") return finishError(io, loaded, json);
+    rawText = loaded;
+  }
+
+  const valueFlag = getString(parsed, "value");
+  const valueFileFlag = getString(parsed, "value-file");
+  if (valueFlag !== undefined && valueFileFlag !== undefined) {
+    return finishError(
+      io,
+      failure("invalid_argument", "Pass either --value or --value-file, not both.", undefined, target),
+      json
+    );
+  }
+  let rawValue: string | undefined = valueFlag;
+  if (valueFileFlag !== undefined) {
+    const loaded = readActInputFile(io, "--value-file", valueFileFlag, target);
+    if (typeof loaded !== "string") return finishError(io, loaded, json);
+    rawValue = loaded;
+  }
+
   const files = getStrings(parsed, "file");
   const security = resolveCliActSecurity(
     io,
@@ -764,8 +841,6 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   try {
     const expression = getString(parsed, "expression");
     const selector = getString(parsed, "selector");
-    const rawText = getString(parsed, "text");
-    const rawValue = getString(parsed, "value");
     const rawMatchText = getString(parsed, "match-text");
     const label = getString(parsed, "label");
     const placeholder = getString(parsed, "placeholder");
@@ -786,6 +861,8 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
       kind,
       ref: getString(parsed, "ref"),
       text,
+      ...(html !== undefined ? { html } : {}),
+      ...(parsed.flags.has("append") ? { append: getBool(parsed, "append") } : {}),
       ...(matchText !== undefined ? { matchText } : {}),
       ...(label !== undefined ? { label } : {}),
       ...(placeholder !== undefined ? { placeholder } : {}),

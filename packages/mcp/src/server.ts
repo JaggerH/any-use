@@ -164,6 +164,14 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
           .string()
           .optional()
           .describe("Text to type/fill/select, or visible-text locator for click/dblclick/hover/focus/check/uncheck/upload"),
+        html: z
+          .string()
+          .optional()
+          .describe("Optional rich HTML payload for fill on [contenteditable=\"true\"] editors (sets both text/html and text/plain on synthetic paste DataTransfer)"),
+        append: z
+          .boolean()
+          .optional()
+          .describe("When true on fill, do not clear existing editor contents; collapse caret to the end and append cleanly"),
         matchText: z
           .string()
           .optional()
@@ -223,6 +231,8 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         kind: args.kind,
         ref: args.ref,
         text: args.text,
+        html: args.html,
+        append: args.append,
         matchText: args.matchText,
         label: args.label,
         placeholder: args.placeholder,

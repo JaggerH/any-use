@@ -1063,14 +1063,25 @@ export class MockDriver implements AnyDriver {
   }
 
   private typeInto(world: MockWorldData, target: ParsedTarget, page: MockPageState, req: ActRequest, kind: "type" | "fill"): ActResult {
-    if (req.text === undefined) {
-      throw new AnyError("invalid_argument", `${kind} requires "text"`, {
+    const hasHtml = kind === "fill" && typeof req.html === "string";
+    const append = kind === "fill" && req.append === true;
+    if (req.text === undefined && !hasHtml) {
+      throw new AnyError("invalid_argument", `${kind} requires "text"${kind === "fill" ? ' or "html"' : ""}`, {
         hint: `Example: act <target> ${kind} --ref @e1 --text "hello"`
       });
     }
-    if (kind === "type" && req.text.length === 0) {
+    if (kind === "type" && (req.text ?? "").length === 0) {
       throw new AnyError("invalid_argument", '"type" requires non-empty "text" (use "fill" to clear a field)');
     }
+    const effectiveText =
+      req.text !== undefined
+        ? req.text
+        : (req.html ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    const richMeta: Record<string, unknown> = {
+      ...(req.text !== undefined ? { text: req.text } : {}),
+      ...(hasHtml ? { html: req.html } : {}),
+      ...(append ? { append: true } : {})
+    };
     if (page.kind === "browser" && (req.ref === undefined || req.ref.trim() === "") && this.hasBrowserDirectLocator(req)) {
       if (page.challenge) throw this.challengeError();
       const loc = this.locatorData(req) ?? {};
@@ -1078,8 +1089,8 @@ export class MockDriver implements AnyDriver {
       return {
         kind,
         sideEffectDelivered: "yes",
-        message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(req.text)} into ${desc}.`,
-        data: { upstream: "mock", tool: kind, ...loc, text: req.text }
+        message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(effectiveText)} into ${desc}.`,
+        data: { upstream: "mock", tool: kind, ...loc, ...richMeta }
       };
     }
     const resolved = this.resolveChecked(world, target, page, req);
@@ -1091,13 +1102,13 @@ export class MockDriver implements AnyDriver {
         { hint: "Pass the ref of a textbox/searchbox element." }
       );
     }
-    const text = req.text;
     let updated: boolean;
+    const applyText = (current: string): string => (kind === "fill" && !append ? effectiveText : current + effectiveText);
     if (page.kind === "browser") {
-      updated = updateBrowserText(page, key, (current) => (kind === "fill" ? text : current + text));
+      updated = updateBrowserText(page, key, applyText);
       if (updated) page.focusedKey = key;
     } else {
-      updated = updateDesktopText(page, key, (current) => (kind === "fill" ? text : current + text));
+      updated = updateDesktopText(page, key, applyText);
       if (updated) page.focusedKey = key;
     }
     if (!updated) {
@@ -1107,7 +1118,8 @@ export class MockDriver implements AnyDriver {
       kind,
       ref,
       sideEffectDelivered: "yes",
-      message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(req.text)} into ${node.role} ${JSON.stringify(node.name ?? key)}.`
+      message: `${kind === "fill" ? "Filled" : "Typed"} ${JSON.stringify(effectiveText)} into ${node.role} ${JSON.stringify(node.name ?? key)}.`,
+      ...(hasHtml || append ? { data: { upstream: "mock", tool: kind, ...richMeta } } : {})
     };
   }
 
