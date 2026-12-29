@@ -118,7 +118,7 @@ const RESOLVE_TARGET_SNIPPET = `
       const cls = getClassString(cur);
       if (
         cls &&
-        /(?:^|\\s)(?:el-table__fixed|el-table__fixed-right|el-table__fixed-left|ant-table-fixed-right|ant-table-fixed-left|ant-table-cell-fix-right|ant-table-cell-fix-left)(?:\\s|$)/.test(
+        /(?:^|\\s)(?:el-table__fixed|el-table__fixed-right|el-table__fixed-left|el-table__fixed-body-wrapper|el-table-fixed-column--right|el-table-fixed-column--left|ant-table-fixed-right|ant-table-fixed-left|ant-table-cell-fix-right|ant-table-cell-fix-left|vxe-table--fixed-right-wrapper|vxe-table--fixed-left-wrapper|ivu-table-fixed|ivu-table-fixed-right)(?:\\s|$)/.test(
           cls
         )
       ) {
@@ -135,10 +135,92 @@ const RESOLVE_TARGET_SNIPPET = `
     let depth = 0;
     while (cur && depth < 16) {
       const cls = getClassString(cur);
-      if (cls && /(?:^|\\s)(?:el-table__body-wrapper|ant-table-body)(?:\\s|$)/.test(cls)) {
+      if (cls && /(?:^|\\s)(?:el-table__body-wrapper|ant-table-body|vxe-table--body-wrapper|ivu-table-body)(?:\\s|$)/.test(cls)) {
         return true;
       }
       if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return false;
+  };
+  const isTableContainerNode = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "TABLE" || tag === "THEAD" || tag === "TBODY" || tag === "TFOOT" || tag === "TR" || tag === "TD" || tag === "TH") {
+      return true;
+    }
+    const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+    return (
+      role === "table" ||
+      role === "grid" ||
+      role === "treegrid" ||
+      role === "rowgroup" ||
+      role === "row" ||
+      role === "cell" ||
+      role === "gridcell" ||
+      role === "columnheader" ||
+      role === "rowheader"
+    );
+  };
+  const isTableCellWrapperNode = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (isTableContainerNode(el)) return true;
+    return hasTokenClass(el, "cell") || hasTokenClass(el, "el-table__cell") || hasTokenClass(el, "ant-table-cell");
+  };
+  const findTableRowAndRoot = (el) => {
+    let row = null;
+    let tableRoot = null;
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 20) {
+      const tag = (cur.tagName || "").toUpperCase();
+      const role = typeof cur.getAttribute === "function" ? String(cur.getAttribute("role") || "").trim().toLowerCase() : "";
+      if (!row && (tag === "TR" || role === "row")) row = cur;
+      const cls = getClassString(cur);
+      if (!tableRoot && cls && /(?:^|\\s)(?:el-table|ant-table|ant-table-wrapper|vxe-table|ivu-table)(?:\\s|$)/.test(cls)) {
+        tableRoot = cur;
+      }
+      if (row && tableRoot) break;
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    let rowIndex = -1;
+    if (row) {
+      const rp = getParent(row);
+      if (rp) {
+        const sibs = getChildren(rp).filter((c) => {
+          const ct = (c.tagName || "").toUpperCase();
+          const cr = typeof c.getAttribute === "function" ? String(c.getAttribute("role") || "").trim().toLowerCase() : "";
+          return ct === "TR" || cr === "row";
+        });
+        rowIndex = sibs.indexOf(row);
+      }
+    }
+    return { row, rowIndex, tableRoot };
+  };
+  const isClippedByScrollContainer = (el, box) => {
+    if (!el || !box || box.width <= 0 || box.height <= 0) return false;
+    let cur = getParent(el);
+    let depth = 0;
+    while (cur && depth < 16) {
+      const tag = (cur.tagName || "").toUpperCase();
+      if (tag === "BODY" || tag === "HTML") break;
+      const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(cur) : null;
+      if (st) {
+        const ovX = st.overflowX || st.overflow || "";
+        const ovY = st.overflowY || st.overflow || "";
+        const clipsX = ovX === "hidden" || ovX === "auto" || ovX === "scroll" || ovX === "clip";
+        const clipsY = ovY === "hidden" || ovY === "auto" || ovY === "scroll" || ovY === "clip";
+        if (clipsX || clipsY) {
+          const cr = getBox(cur);
+          if (cr.width > 0 && cr.height > 0) {
+            if (clipsX && (box.right <= cr.left + 1 || box.left >= cr.right - 1)) return true;
+            if (clipsY && (box.bottom <= cr.top + 1 || box.top >= cr.bottom - 1)) return true;
+          }
+        }
+      }
       cur = getParent(cur);
       depth += 1;
     }
@@ -379,28 +461,53 @@ const RESOLVE_TARGET_SNIPPET = `
     }
     const role = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
     if (role !== "" && INTERACTIVE_ROLE_SET.has(role)) return el;
+    const baseText = normLower(elementText(el));
+    const isSemanticClickable = (node) => {
+      if (!node || node.nodeType !== 1) return false;
+      const nTag = (node.tagName || "").toUpperCase();
+      if (nTag === "BUTTON" || nTag === "OPTION" || (nTag === "A" && typeof node.hasAttribute === "function" && node.hasAttribute("href"))) {
+        return true;
+      }
+      const nRole = typeof node.getAttribute === "function" ? String(node.getAttribute("role") || "").trim().toLowerCase() : "";
+      if (nRole !== "" && INTERACTIVE_ROLE_SET.has(nRole)) return true;
+      if (typeof node.hasAttribute === "function" && (node.hasAttribute("onclick") || (node.hasAttribute("tabindex") && parseInt(node.getAttribute("tabindex") || "", 10) >= 0))) {
+        return true;
+      }
+      return false;
+    };
     let cur = el;
     for (let depth = 0; depth < 6 && cur; depth += 1) {
       const cTag = (cur.tagName || "").toUpperCase();
       if (cTag === "BODY" || cTag === "HTML") break;
-      if (cTag === "BUTTON" || cTag === "OPTION" || (cTag === "A" && typeof cur.hasAttribute === "function" && cur.hasAttribute("href"))) {
-        return cur;
-      }
-      const cRole = typeof cur.getAttribute === "function" ? String(cur.getAttribute("role") || "").trim().toLowerCase() : "";
-      if (cRole !== "" && INTERACTIVE_ROLE_SET.has(cRole)) return cur;
-      if (typeof cur.hasAttribute === "function" && (cur.hasAttribute("onclick") || (cur.hasAttribute("tabindex") && parseInt(cur.getAttribute("tabindex") || "", 10) >= 0))) {
-        return cur;
-      }
+      if (cur !== el && isTableContainerNode(cur)) break;
+      if (isSemanticClickable(cur)) return cur;
       const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(cur) : null;
       if (style && style.cursor === "pointer") {
+        // First check if a close ancestor is a semantic native/ARIA clickable control with matching text.
+        let sem = getParent(cur);
+        for (let sh = 0; sh < 3 && sem; sh += 1) {
+          const sTag = (sem.tagName || "").toUpperCase();
+          if (sTag === "BODY" || sTag === "HTML" || isTableCellWrapperNode(sem)) break;
+          if (isSemanticClickable(sem)) {
+            if (!baseText || normLower(elementText(sem)) === baseText) return sem;
+            break;
+          }
+          sem = getParent(sem);
+        }
+        // Climb a contiguous cursor:pointer wrapper chain with identical text, stopping before
+        // table containers (TD/TH/TR/TABLE/.cell) and—inside table cells—never climbing from a
+        // clickable <span>/<a> into a generic <div> container.
+        const curInTable = findTableRowAndRoot(cur).row !== null;
         let topPtr = cur;
         let p = getParent(topPtr);
         let hops = 0;
         while (p && hops < 4) {
           const pTag = (p.tagName || "").toUpperCase();
-          if (pTag === "BODY" || pTag === "HTML") break;
+          if (pTag === "BODY" || pTag === "HTML" || isTableCellWrapperNode(p)) break;
           const pStyle = typeof window.getComputedStyle === "function" ? window.getComputedStyle(p) : null;
           if (!pStyle || pStyle.cursor !== "pointer") break;
+          if (baseText !== "" && normLower(elementText(p)) !== baseText) break;
+          if (curInTable && (topPtr.tagName || "").toUpperCase() === "SPAN" && pTag === "DIV") break;
           topPtr = p;
           p = getParent(topPtr);
           hops += 1;
@@ -563,23 +670,70 @@ const RESOLVE_TARGET_SNIPPET = `
     Math.abs(a.top - b.top) <= 6 &&
     Math.abs(a.width - b.width) <= 10 &&
     Math.abs(a.height - b.height) <= 10;
+  const dedupePreferInnermost = (list) => {
+    if (!list || list.length <= 1) return list || [];
+    const texts = list.map((el) => normLower(elementText(el)));
+    return list.filter((el, idx) => {
+      const t = texts[idx];
+      for (let j = 0; j < list.length; j += 1) {
+        if (j === idx) continue;
+        const other = list[j];
+        if (isDescendantOf(other, el)) {
+          if (isTableContainerNode(el) || (t !== "" && texts[j] === t)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+  };
   const filterHitTestableCandidates = (candidates) => {
-    const visible = [];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const el = candidates[i];
-      if (!isVisibleElement(el)) continue;
+    const deduped = dedupePreferInnermost(candidates.filter((el) => isVisibleElement(el)));
+    const nonOccluded = [];
+    for (let i = 0; i < deduped.length; i += 1) {
+      const el = deduped[i];
+      const box = getBox(el);
+      if (isClippedByScrollContainer(el, box)) continue;
       const probe = probeHitPoint(el);
       if (probe.hitChecked && probe.occluded) continue;
-      visible.push({ el, box: getBox(el), inFixed: isInFixedTableOverlay(el), inBody: isInTableBodyWrapper(el) });
+      const meta = findTableRowAndRoot(el);
+      nonOccluded.push({
+        el,
+        box,
+        inFixed: isInFixedTableOverlay(el),
+        inBody: isInTableBodyWrapper(el),
+        tableRoot: meta.tableRoot,
+        rowIndex: meta.rowIndex,
+        normText: normLower(elementText(el))
+      });
     }
-    if (visible.length <= 1) return visible.map((v) => v.el);
-    // Drop underlying table body clones overlapped by a fixed-column overlay clone (even when off-viewport).
-    const fixedItems = visible.filter((v) => v.inFixed);
-    if (fixedItems.length === 0) return visible.map((v) => v.el);
-    return visible
+    if (nonOccluded.length <= 1) return nonOccluded.map((v) => v.el);
+    // Drop underlying table body clones shadowed by a fixed-column overlay clone
+    // (works when off-viewport AND when horizontally scrolled to a different x offset).
+    const fixedItems = nonOccluded.filter((v) => v.inFixed);
+    if (fixedItems.length === 0) return nonOccluded.map((v) => v.el);
+    return nonOccluded
       .filter((item) => {
         if (!item.inBody || item.inFixed) return true;
-        return !fixedItems.some((f) => sameRectApprox(item.box, f.box));
+        return !fixedItems.some((f) => {
+          if (sameRectApprox(item.box, f.box)) return true;
+          if (
+            item.tableRoot !== null &&
+            item.tableRoot === f.tableRoot &&
+            (item.rowIndex >= 0 && item.rowIndex === f.rowIndex || Math.abs(item.box.top - f.box.top) <= 12) &&
+            (item.normText === f.normText || item.normText === "" || f.normText === "")
+          ) {
+            return true;
+          }
+          if (
+            item.normText !== "" &&
+            item.normText === f.normText &&
+            Math.abs(item.box.top - f.box.top) <= 10
+          ) {
+            return true;
+          }
+          return false;
+        });
       })
       .map((v) => v.el);
   };
@@ -867,12 +1021,14 @@ const RESOLVE_TARGET_SNIPPET = `
         for (let i = 0; i < source.length; i += 1) {
           const rawEl = source[i];
           const target = promoteToClickable(rawEl);
-          // Do not promote a table cell action span up to an entire <tr> row when the span itself is hit-testable.
+          // Never promote a table cell action span up to a table container (TD/TH/TR/TABLE/cell)
+          // or to a wider container with extra text when the leaf itself is hit-testable.
+          const rawTextNorm = normLower(elementText(rawEl));
+          const targetTextNorm = target ? normLower(elementText(target)) : "";
           const chosen =
             target &&
             target !== rawEl &&
-            ((target.tagName || "").toUpperCase() === "TR" ||
-              (typeof target.getAttribute === "function" && String(target.getAttribute("role") || "").toLowerCase() === "row"))
+            (isTableCellWrapperNode(target) || (rawTextNorm !== "" && targetTextNorm !== rawTextNorm))
               ? rawEl
               : target;
           if (!chosen || seen.has(chosen)) continue;
@@ -1376,11 +1532,20 @@ function buildLocatorPreamble(target: string | DomTargetLocator, actionHint: Dom
  * and caps output to `maxNodes` (default 200). Stamps `data-any-ref="dom-N"` on
  * each surviving element so `act --ref @eN` routes directly via `[data-any-ref]`.
  */
-export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {}): string {
+export function buildDomInteractiveScanScript(options: { maxNodes?: number; query?: string } = {}): string {
   const rawMax = options.maxNodes ?? 200;
   const maxNodes = Number.isFinite(rawMax) ? Math.max(1, Math.min(500, Math.trunc(rawMax))) : 200;
+  const queryTokens =
+    typeof options.query === "string"
+      ? options.query
+          .trim()
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((token) => token.length > 0)
+      : [];
   return `() => {
   const maxNodes = ${JSON.stringify(maxNodes)};
+  const queryTokens = ${JSON.stringify(queryTokens)};
   const SKIP_TAGS = new Set([
     "HTML", "BODY", "HEAD", "SCRIPT", "STYLE", "META", "LINK", "NOSCRIPT", "TEMPLATE", "BR", "HR"
   ]);
@@ -1504,32 +1669,91 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     }
     return null;
   };
+  const FIXED_OVERLAY_CLASS_RE =
+    /(?:^|\\s)(?:el-table__fixed|el-table__fixed-right|el-table__fixed-left|el-table__fixed-body-wrapper|el-table-fixed-column--right|el-table-fixed-column--left|ant-table-fixed-right|ant-table-fixed-left|ant-table-cell-fix-right|ant-table-cell-fix-left|vxe-table--fixed-right-wrapper|vxe-table--fixed-left-wrapper|ivu-table-fixed|ivu-table-fixed-right)(?:\\s|$)/;
+  const inFixedCache = new WeakMap();
   const isInFixedColumnOverlay = (el) => {
+    if (!el) return false;
+    if (inFixedCache.has(el)) return inFixedCache.get(el);
     let cur = el;
     let depth = 0;
+    let found = false;
     while (cur && depth < 16) {
+      if (inFixedCache.has(cur)) {
+        found = inFixedCache.get(cur);
+        break;
+      }
       const cls = getClassStr(cur);
-      if (
-        cls &&
-        /(?:^|\\s)(?:el-table__fixed|el-table__fixed-right|el-table__fixed-left|ant-table-fixed-right|ant-table-fixed-left|ant-table-cell-fix-right|ant-table-cell-fix-left)(?:\\s|$)/.test(
-          cls
-        )
-      ) {
-        return true;
+      if (cls && FIXED_OVERLAY_CLASS_RE.test(cls)) {
+        found = true;
+        break;
       }
       if (cur === document.body || cur === document.documentElement) break;
       cur = getParent(cur);
       depth += 1;
     }
-    return false;
+    inFixedCache.set(el, found);
+    return found;
   };
   const isInTableBodyMain = (el) => {
     let cur = el;
     let depth = 0;
     while (cur && depth < 16) {
       const cls = getClassStr(cur);
-      if (cls && /(?:^|\\s)(?:el-table__body-wrapper|ant-table-body)(?:\\s|$)/.test(cls)) return true;
+      if (cls && /(?:^|\\s)(?:el-table__body-wrapper|ant-table-body|vxe-table--body-wrapper|ivu-table-body)(?:\\s|$)/.test(cls)) return true;
       if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return false;
+  };
+  const findEnclosingTableRoot = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 18) {
+      const cls = getClassStr(cur);
+      if (cls && /(?:^|\\s)(?:el-table|ant-table|ant-table-wrapper|vxe-table|ivu-table)(?:\\s|$)/.test(cls)) {
+        return cur;
+      }
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return null;
+  };
+  const isIconOnlyEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const t = (el.tagName || "").toUpperCase();
+    if (t === "SVG" || t === "IMG" || t === "ICON") return true;
+    if (t === "I") {
+      const txt = norm(el.innerText || el.textContent || "");
+      return txt.length === 0 || txt.length <= 1;
+    }
+    return false;
+  };
+  const isClippedByScrollParent = (el, box) => {
+    if (!el || !box || box.width <= 0 || box.height <= 0) return false;
+    let cur = getParent(el);
+    let depth = 0;
+    while (cur && depth < 16) {
+      const t = (cur.tagName || "").toUpperCase();
+      if (t === "BODY" || t === "HTML") break;
+      const st = getStyle(cur);
+      if (st) {
+        const ovX = st.overflowX || st.overflow || "";
+        const ovY = st.overflowY || st.overflow || "";
+        const clipsX = ovX === "hidden" || ovX === "auto" || ovX === "scroll" || ovX === "clip";
+        const clipsY = ovY === "hidden" || ovY === "auto" || ovY === "scroll" || ovY === "clip";
+        if (clipsX || clipsY) {
+          const cr = typeof cur.getBoundingClientRect === "function" ? cur.getBoundingClientRect() : null;
+          if (cr && cr.width > 0 && cr.height > 0) {
+            const crRight = typeof cr.right === "number" ? cr.right : cr.left + cr.width;
+            const crBottom = typeof cr.bottom === "number" ? cr.bottom : cr.top + cr.height;
+            if (clipsX && (box.right <= cr.left + 1 || box.left >= crRight - 1)) return true;
+            if (clipsY && (box.bottom <= cr.top + 1 || box.top >= crBottom - 1)) return true;
+          }
+        }
+      }
       cur = getParent(cur);
       depth += 1;
     }
@@ -1628,32 +1852,48 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       const own = norm(ownName);
       if (own && s.toLowerCase() === own.toLowerCase()) return "";
       if (own) {
-        const escaped = own.replace(/[.*+?^$()|[\\]\\\\]/g, "\\\\$&");
-        s = norm(s.replace(new RegExp(escaped, "gi"), " "));
+        const escaped = own.replace(/[.*+?^$"{}()|[\\]\\\\]/g, "\\\\$&");
+        try {
+          s = norm(s.replace(new RegExp(escaped, "gi"), " "));
+        } catch {
+          s = norm(s.split(own).join(" "));
+        }
       }
+      // Drop standalone placeholder dashes (e.g. empty table column "-")
+      s = norm(s.replace(/(?:^|\\s)[-—–]+(?=\\s|$)/g, " "));
       return clip(s, 60);
     };
-    let summary = cleanSummary(row.innerText || row.textContent || "");
-    if (!summary && isInFixedColumnOverlay(row)) {
-      let tableRoot = getParent(row);
-      let depth = 0;
-      while (tableRoot && depth < 12) {
-        const cls = getClassStr(tableRoot);
-        if (/(?:^|\\s)(?:el-table|ant-table|ant-table-wrapper)(?:\\s|$)/.test(cls)) break;
-        if (tableRoot === document.body || tableRoot === document.documentElement) {
-          tableRoot = null;
-          break;
-        }
-        tableRoot = getParent(tableRoot);
-        depth += 1;
-      }
+    const fixedSummary = cleanSummary(row.innerText || row.textContent || "");
+    let summary = fixedSummary;
+    if (isInFixedColumnOverlay(row)) {
+      const tableRoot = findEnclosingTableRoot(row);
       if (tableRoot && typeof tableRoot.querySelectorAll === "function") {
         try {
-          const mainRows = Array.from(
-            tableRoot.querySelectorAll('.el-table__body-wrapper tbody tr, .el-table__body-wrapper tr, .ant-table-body tbody tr, .ant-table-body tr')
-          );
+          const selectors = [
+            ".el-table__body-wrapper tbody tr",
+            ".ant-table-body tbody tr",
+            ".vxe-table--body-wrapper tbody tr",
+            ".ivu-table-body tbody tr",
+            ".el-table__body-wrapper tr",
+            ".ant-table-body tr"
+          ];
+          let mainRows = [];
+          for (let si = 0; si < selectors.length; si += 1) {
+            const found = Array.from(tableRoot.querySelectorAll(selectors[si]));
+            if (found.length > 0) {
+              mainRows = found;
+              break;
+            }
+          }
           if (rowIndex >= 0 && rowIndex < mainRows.length) {
-            summary = cleanSummary(mainRows[rowIndex].innerText || mainRows[rowIndex].textContent || "");
+            const mainSummary = cleanSummary(mainRows[rowIndex].innerText || mainRows[rowIndex].textContent || "");
+            if (mainSummary) {
+              if (fixedSummary && !mainSummary.toLowerCase().includes(fixedSummary.toLowerCase())) {
+                summary = clip(mainSummary + " · " + fixedSummary, 60);
+              } else {
+                summary = mainSummary;
+              }
+            }
           }
         } catch {}
       }
@@ -1780,7 +2020,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
 
   const all = [];
   const stack = [root];
-  const MAX_VISIT = 15000;
+  const MAX_VISIT = 25000;
   while (stack.length > 0 && all.length < MAX_VISIT) {
     const cur = stack.pop();
     if (!cur || cur.nodeType !== 1) continue;
@@ -1808,16 +2048,39 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     }
   }
 
+  const matchesQueryTokens = (text) => {
+    if (queryTokens.length === 0) return false;
+    const lower = norm(text).toLowerCase();
+    if (!lower) return false;
+    for (let qi = 0; qi < queryTokens.length; qi += 1) {
+      if (!lower.includes(queryTokens[qi])) return false;
+    }
+    return true;
+  };
+
   const selectedRects = new WeakMap();
+  const selectedNames = new WeakMap();
   const candidates = [];
+  const normalCap = maxNodes * 2;
+  const hardCap = Math.max(maxNodes * 5, 1000);
+  let normalCount = 0;
   let seq = 0;
 
-  for (let i = 0; i < all.length && candidates.length < maxNodes * 2; i += 1) {
+  for (let i = 0; i < all.length && candidates.length < hardCap; i += 1) {
     const el = all[i];
     const tag = (el.tagName || "").toUpperCase();
     if (SKIP_TAGS.has(tag)) continue;
 
     const isFileInput = tag === "INPUT" && String(el.type || "").toLowerCase() === "file";
+    const inFixed = isFileInput ? false : isInFixedColumnOverlay(el);
+    // Once general page chrome reaches normalCap, still continue scanning high-priority
+    // regions (file inputs, fixed-column table overlays, and query matches) so table
+    // actions at the end of the DOM are never cut off by an early cap.
+    if (normalCount >= normalCap && !isFileInput && !inFixed) {
+      if (queryTokens.length === 0) continue;
+      if (!matchesQueryTokens(el.textContent || "")) continue;
+    }
+
     const style = getStyle(el);
     const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
 
@@ -1831,7 +2094,9 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
         hidden,
         tagName: tag,
         inFixed: false,
-        inBodyMain: false
+        inBodyMain: false,
+        tableRoot: null,
+        priority: true
       };
       if (rect && rect.width > 0 && rect.height > 0) {
         entry.rect = {
@@ -1857,11 +2122,36 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       : "";
     const hasExplicitOnClick = typeof el.hasAttribute === "function" && el.hasAttribute("onclick");
     if (SVG_CHILD_TAGS.has(tag) && !hasExplicitOnClick && explicitRole === "") continue;
+    // Skip decorative icons inside a clickable parent wrapper unless they are standalone
+    // labeled icon buttons with their own non-inherited cursor:pointer.
+    if (isIconOnlyEl(el) && !hasExplicitOnClick && explicitRole === "") {
+      const iconParent = getParent(el);
+      const iconParentStyle = iconParent ? getStyle(iconParent) : null;
+      const iconAria = typeof el.getAttribute === "function"
+        ? norm((el.getAttribute("aria-label") || "") + " " + (el.getAttribute("title") || ""))
+        : "";
+      const ownIconPointer = !!(style && style.cursor === "pointer" && (!iconParentStyle || iconParentStyle.cursor !== "pointer"));
+      if (!ownIconPointer || iconAria === "") continue;
+    }
     // Skip table structural wrappers (TABLE/THEAD/TBODY/TFOOT/TR) unless explicitly marked with an interactive role;
     // CDP AXTree already exposes rows, and table-cell action elements inside cells are emitted individually.
     if (
       (tag === "TABLE" || tag === "THEAD" || tag === "TBODY" || tag === "TFOOT" || tag === "TR") &&
       !(explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole))
+    ) {
+      continue;
+    }
+
+    const kids = getChildren(el);
+    const hasExplicitInteractiveRole = explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole);
+    // Skip TD/TH and generic .cell table cell wrappers when they contain child elements with text,
+    // so inner action wrappers/spans (e.g. <span class="action"><svg/><span>下载日志</span></span>)
+    // are emitted cleanly instead of a whole-cell container.
+    if (
+      (tag === "TD" || tag === "TH" || hasClassToken(el, "cell")) &&
+      !hasExplicitInteractiveRole &&
+      !hasExplicitOnClick &&
+      kids.some((k) => !isIconOnlyEl(k) && readOwnText(k) !== "")
     ) {
       continue;
     }
@@ -1873,26 +2163,37 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       && parseInt(el.getAttribute("tabindex") || "", 10) >= 0;
     const parentStyle = parent ? getStyle(parent) : null;
     const hasNonInheritedPointer = !!(style && style.cursor === "pointer" && (!parentStyle || parentStyle.cursor !== "pointer"));
-    const hasExplicitInteractiveRole = explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole);
 
     const enclosingCell = findEnclosingTableCell(el);
     const inTableCell = enclosingCell !== null && el !== enclosingCell;
-    const inFixed = isInFixedColumnOverlay(el);
     const inBodyMain = isInTableBodyMain(el);
 
-    // Table-cell leaf action elements (e.g. ElementUI fixed-right <span>下载日志</span> inside a
-    // clickable <tr> or multi-action <div class="cell"> that also inherits cursor:pointer):
+    // Table-cell action elements inside clickable rows/cells (supports both leaf spans like
+    // <span>下载日志</span> and icon+text wrappers like <span class="action"><svg/><span>下载日志</span></span>):
     let hasTableCellPointerAction = false;
     if (!hasNonInheritedPointer && inTableCell && style && style.cursor === "pointer") {
       const ownT = readOwnText(el);
-      const kids = getChildren(el);
-      const textBearingKids = kids.filter((k) => readOwnText(k) !== "").length;
-      if (ownT !== "" && ownT.length <= 60 && textBearingKids === 0) {
-        const parentKidsWithText = parent ? getChildren(parent).filter((k) => readOwnText(k) !== "").length : 0;
-        const clsLower = getClassStr(el).toLowerCase();
-        const looksActionClass = /(?:btn|button|link|action|operate|op-|download|delete|edit|view|detail|click)/.test(clsLower);
-        if (parentKidsWithText >= 2 || inFixed || looksActionClass) {
-          hasTableCellPointerAction = true;
+      const isGenericCellWrapper = hasClassToken(el, "cell") || hasClassToken(el, "el-table__cell") || hasClassToken(el, "ant-table-cell");
+      const clsLower = getClassStr(el).toLowerCase();
+      const parentClsLower = parent ? getClassStr(parent).toLowerCase() : "";
+      const actionClsRe = /(?:btn|button|link|action|operate|op-|download|delete|edit|view|detail|click)/;
+      const looksActionClass = actionClsRe.test(clsLower);
+      const parentLooksActionClass = actionClsRe.test(parentClsLower);
+      if (ownT !== "" && ownT.length <= 60 && (!isGenericCellWrapper || looksActionClass)) {
+        const nonIconKids = kids.filter((k) => !isIconOnlyEl(k));
+        const textBearingNonIconKids = nonIconKids.filter((k) => readOwnText(k) !== "");
+        const hasIconChild = kids.some((k) => isIconOnlyEl(k));
+        const isLeafTextAction = textBearingNonIconKids.length === 0;
+        const isIconPlusSingleLeafText =
+          hasIconChild &&
+          textBearingNonIconKids.length === 1 &&
+          norm(readOwnText(textBearingNonIconKids[0])).toLowerCase() === ownT.toLowerCase() &&
+          getChildren(textBearingNonIconKids[0]).filter((gk) => !isIconOnlyEl(gk) && readOwnText(gk) !== "").length === 0;
+        if (isLeafTextAction || isIconPlusSingleLeafText) {
+          const parentKidsWithText = parent ? getChildren(parent).filter((k) => !isIconOnlyEl(k) && readOwnText(k) !== "").length : 0;
+          if (parentKidsWithText >= 2 || inFixed || looksActionClass || parentLooksActionClass || isIconPlusSingleLeafText) {
+            hasTableCellPointerAction = true;
+          }
         }
       }
     }
@@ -1917,9 +2218,37 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       height: rect.height
     };
 
+    // Skip elements clipped completely outside a scrollable ancestor (e.g. horizontally scrolled
+    // .el-table__body-wrapper cells hidden beneath .el-table__fixed-right).
+    if (isClippedByScrollParent(el, box)) continue;
+
     // Occlusion / topmost hit-test guard: skip elements occluded by a higher-z-index layer
     // (such as ElementUI .el-table__body-wrapper covered by .el-table__fixed-right).
     if (isOccludedInViewport(el, box)) continue;
+
+    let role = "clickable";
+    if (editableRoot) role = "textbox";
+    else if (explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole)) role = explicitRole;
+    else if (typeof el.getAttribute === "function" && el.getAttribute("aria-checked") !== null) role = "checkbox";
+
+    const name = extractName(el, false, false);
+    const normNameLower = norm(name).toLowerCase();
+
+    // Prevent emitting duplicate inner text span when its enclosing action wrapper in the
+    // same table cell (e.g. <span class="action"><svg/><span>下载日志</span></span>) was already selected.
+    if (inTableCell && normNameLower !== "") {
+      let dupInCell = false;
+      let anc = parent;
+      while (anc && anc !== enclosingCell && !isTableContainerEl(anc)) {
+        const ancName = selectedNames.get(anc);
+        if (ancName !== undefined && ancName === normNameLower) {
+          dupInCell = true;
+          break;
+        }
+        anc = getParent(anc);
+      }
+      if (dupInCell) continue;
+    }
 
     const isDistinctControl = editableRoot || explicitRole !== "" || hasTableCellPointerAction;
 
@@ -1951,14 +2280,12 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     }
 
     selectedRects.set(el, box);
+    if (normNameLower !== "") selectedNames.set(el, normNameLower);
 
-    let role = "clickable";
-    if (editableRoot) role = "textbox";
-    else if (explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole)) role = explicitRole;
-    else if (typeof el.getAttribute === "function" && el.getAttribute("aria-checked") !== null) role = "checkbox";
-
-    const name = extractName(el, false, false);
     const rowMeta = inTableCell || isTableCellEl(el) ? extractRowMeta(el, name) : null;
+    const tableRoot = inFixed || inBodyMain || inTableCell ? findEnclosingTableRoot(el) : null;
+    const isPriority = inFixed || matchesQueryTokens(name);
+    if (!isPriority) normalCount += 1;
     candidates.push({
       el,
       role,
@@ -1974,35 +2301,76 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       inTableCell: inTableCell || isTableCellEl(el),
       ...(rowMeta !== null ? { rowIndex: rowMeta.rowIndex, rowContext: rowMeta.rowContext } : {}),
       inFixed,
-      inBodyMain
+      inBodyMain,
+      tableRoot,
+      priority: isPriority
     });
   }
 
-  // Drop off-viewport underlying main-table body clones overlapped by fixed-column overlay clones.
+  // Drop underlying main-table body clones shadowed by fixed-column overlay clones
+  // (works off-viewport AND when horizontally scrolled to a different x coordinate).
   const fixedOverlayEntries = candidates.filter((c) => c.inFixed && c.rect);
   const filtered = candidates.filter((c) => {
     if (!c.inBodyMain || c.inFixed || !c.rect || fixedOverlayEntries.length === 0) return true;
-    return !fixedOverlayEntries.some(
-      (f) =>
+    const cName = norm(c.name || "").toLowerCase();
+    return !fixedOverlayEntries.some((f) => {
+      if (
         f.rect &&
         Math.abs(f.rect.x - c.rect.x) <= 6 &&
         Math.abs(f.rect.y - c.rect.y) <= 6 &&
         Math.abs(f.rect.width - c.rect.width) <= 10 &&
         Math.abs(f.rect.height - c.rect.height) <= 10
-    );
+      ) {
+        return true;
+      }
+      const fName = norm(f.name || "").toLowerCase();
+      if (
+        c.tableRoot !== null &&
+        c.tableRoot === f.tableRoot &&
+        ((typeof c.rowIndex === "number" && c.rowIndex === f.rowIndex) || (f.rect && Math.abs(f.rect.y - c.rect.y) <= 12)) &&
+        (cName === fName || cName === "" || fName === "")
+      ) {
+        return true;
+      }
+      if (cName !== "" && cName === fName && f.rect && Math.abs(f.rect.y - c.rect.y) <= 10) {
+        return true;
+      }
+      return false;
+    });
   });
+
+  // If filtered exceeds maxNodes, guarantee priority items (file inputs, fixed-column
+  // table actions, query matches) survive truncation while preserving DOM order.
+  let chosen = filtered;
+  if (filtered.length > maxNodes) {
+    const keep = new Array(filtered.length).fill(false);
+    let keptCount = 0;
+    for (let i = 0; i < filtered.length && keptCount < maxNodes; i += 1) {
+      if (filtered[i].priority) {
+        keep[i] = true;
+        keptCount += 1;
+      }
+    }
+    for (let i = 0; i < filtered.length && keptCount < maxNodes; i += 1) {
+      if (!keep[i]) {
+        keep[i] = true;
+        keptCount += 1;
+      }
+    }
+    chosen = filtered.filter((_, idx) => keep[idx]);
+  }
 
   // Count duplicate table-row action labels so identical buttons across rows receive concise row context.
   const labelCounts = new Map();
-  for (let i = 0; i < filtered.length; i += 1) {
-    const key = norm(filtered[i].name || "").toLowerCase();
+  for (let i = 0; i < chosen.length; i += 1) {
+    const key = norm(chosen[i].name || "").toLowerCase();
     if (!key) continue;
     labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
   }
 
   const items = [];
-  for (let i = 0; i < filtered.length && items.length < maxNodes; i += 1) {
-    const cand = filtered[i];
+  for (let i = 0; i < chosen.length && items.length < maxNodes; i += 1) {
+    const cand = chosen[i];
     const refId = "dom-" + (++seq);
     try { cand.el.setAttribute("data-any-ref", refId); } catch {}
     let finalName = cand.name || "";
@@ -2044,10 +2412,28 @@ export function buildSelectorLocateScript(
   return `() => {
 ${buildLocatorPreamble(target, actionHint)}
   ${SCROLL_AND_CENTER_SNIPPET}
-  let probe = probeHitPoint(found.el);
+  let targetEl = found.el;
+  let matchCount = found.matchCount;
+  let matchedIndex = found.matchedIndex;
+  let probe = probeHitPoint(targetEl);
   if (!probe.inView || probe.occluded) {
-    scrollAndCenter(found.el);
-    probe = probeHitPoint(found.el);
+    scrollAndCenter(targetEl);
+    probe = probeHitPoint(targetEl);
+    if (probe.occluded) {
+      // Scrolling brought the off-viewport target into view where elementFromPoint can
+      // distinguish topmost overlays from occluded clones; re-resolve to pick the visible element.
+      const retried = resolveTarget(locator, actionHint);
+      if (retried && retried.el) {
+        targetEl = retried.el;
+        if (typeof retried.matchCount === "number") matchCount = retried.matchCount;
+        if (typeof retried.matchedIndex === "number") matchedIndex = retried.matchedIndex;
+        probe = probeHitPoint(targetEl);
+        if (!probe.inView || probe.occluded) {
+          scrollAndCenter(targetEl);
+          probe = probeHitPoint(targetEl);
+        }
+      }
+    }
   }
   const hitEl = probe.hitEl;
   return {
@@ -2057,11 +2443,11 @@ ${buildLocatorPreamble(target, actionHint)}
     inViewport: probe.inView,
     hitTested: probe.hitChecked === true,
     occluded: probe.occluded === true,
-    tagName: found.el.tagName || "",
-    text: elementText(found.el).slice(0, 120),
+    tagName: targetEl.tagName || "",
+    text: elementText(targetEl).slice(0, 120),
     ...(hitEl ? { hitTagName: hitEl.tagName || "", hitText: elementText(hitEl).slice(0, 120) } : {}),
-    ...(typeof found.matchCount === "number" ? { matchCount: found.matchCount } : {}),
-    ...(typeof found.matchedIndex === "number" ? { matchedIndex: found.matchedIndex } : {})
+    ...(typeof matchCount === "number" ? { matchCount } : {}),
+    ...(typeof matchedIndex === "number" ? { matchedIndex } : {})
   };
 }`;
 }

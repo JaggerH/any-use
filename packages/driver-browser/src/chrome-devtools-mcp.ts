@@ -198,7 +198,7 @@ const DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS = 2_000;
 const DEFAULT_PRESS_KEY_TIMEOUT_MS = 10_000;
 const DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS = 2_000;
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000;
-const DEFAULT_DOM_SCAN_TIMEOUT_MS = 2_000;
+const DEFAULT_DOM_SCAN_TIMEOUT_MS = 4_000;
 const DEFAULT_DOM_SCAN_MAX_NODES = 200;
 
 const BROWSER_KEY_ALIASES: Readonly<Record<string, string>> = {
@@ -1877,7 +1877,8 @@ export class ChromeDevtoolsMcpUpstream {
 
   private async scanDomInteractiveNodes(
     pageId: number,
-    timeoutMs: number = DEFAULT_DOM_SCAN_TIMEOUT_MS
+    timeoutMs: number = DEFAULT_DOM_SCAN_TIMEOUT_MS,
+    query?: string
   ): Promise<{
     items: DomInteractiveCandidate[];
     challenge: DomChallengeDetection | null;
@@ -1890,7 +1891,10 @@ export class ChromeDevtoolsMcpUpstream {
         {
           pageId,
           format: "function",
-          function: buildDomInteractiveScanScript({ maxNodes: DEFAULT_DOM_SCAN_MAX_NODES }),
+          function: buildDomInteractiveScanScript({
+            maxNodes: DEFAULT_DOM_SCAN_MAX_NODES,
+            ...(typeof query === "string" && query.trim() !== "" ? { query: query.trim() } : {})
+          }),
           waitForStableDom: false
         },
         { timeoutMs }
@@ -1970,7 +1974,7 @@ export class ChromeDevtoolsMcpUpstream {
       });
       const data = mcpData(result);
       const text = mcpText(result);
-      const domScan = await this.scanDomInteractiveNodes(pageId);
+      const domScan = await this.scanDomInteractiveNodes(pageId, DEFAULT_DOM_SCAN_TIMEOUT_MS, opts.query);
       if (domScan.challenge !== null) {
         this.throwDomChallenge(pageId, domScan.challenge);
       }
