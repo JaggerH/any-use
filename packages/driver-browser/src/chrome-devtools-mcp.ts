@@ -197,7 +197,7 @@ const DEFAULT_BACKGROUND_SCREENSHOT_DEADLINE_MS = 5_500;
 const DEFAULT_SCREENSHOT_DEADLINE_MS = 18_000;
 const DEFAULT_SCREENSHOT_ANNOTATE_TIMEOUT_MS = 2_000;
 const DEFAULT_PRESS_KEY_TIMEOUT_MS = 10_000;
-const DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS = 2_000;
+const DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS = 5_000;
 const DEFAULT_NAVIGATION_TIMEOUT_MS = 15_000;
 const DEFAULT_DOM_SCAN_TIMEOUT_MS = 4_000;
 const DEFAULT_DOM_SCAN_MAX_NODES = 200;
@@ -352,6 +352,11 @@ function isTimeoutFailure(error: unknown): boolean {
     return /\b(?:timed?\s*out|timeout)\b/i.test(error.message);
   }
   return false;
+}
+
+function isTransientWaitPollTimeout(error: unknown): boolean {
+  if (error instanceof AnyError) return error.code === "wait_timeout";
+  return isTimeoutFailure(error);
 }
 
 const TRANSPORT_DEATH_MESSAGE_RE =
@@ -3389,7 +3394,15 @@ export class ChromeDevtoolsMcpUpstream {
     return out;
   }
 
-  private async checkSelectorPresent(pageId: number, selector: string): Promise<boolean> {
+  private waitSelectorPollTimeoutMs(remainingMs: number): number {
+    return Math.min(DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS, Math.max(500, remainingMs));
+  }
+
+  private async checkSelectorPresent(
+    pageId: number,
+    selector: string,
+    pollTimeoutMs: number = DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS
+  ): Promise<boolean> {
     const result = await this.tool(
       "evaluate_script",
       {
@@ -3398,7 +3411,7 @@ export class ChromeDevtoolsMcpUpstream {
         function: buildDomSelectorCheckScript(selector),
         waitForStableDom: false
       },
-      { timeoutMs: DEFAULT_WAIT_SELECTOR_POLL_TIMEOUT_MS }
+      { timeoutMs: pollTimeoutMs }
     );
     const value = parseEvaluateScriptResult(result);
     if (!isRecord(value)) return false;
@@ -3410,6 +3423,20 @@ export class ChromeDevtoolsMcpUpstream {
       );
     }
     return value.matched === true;
+  }
+
+  private async pollSelectorPresent(
+    pageId: number,
+    selector: string,
+    remainingMs: number
+  ): Promise<boolean> {
+    const pollTimeoutMs = this.waitSelectorPollTimeoutMs(remainingMs);
+    try {
+      return await this.checkSelectorPresent(pageId, selector, pollTimeoutMs);
+    } catch (error) {
+      if (isTransientWaitPollTimeout(error)) return false;
+      throw error;
+    }
   }
 
   async wait(target: BrowserTarget, req: WaitRequest, clock: WaitClock): Promise<WaitResult> {
@@ -3451,7 +3478,8 @@ export class ChromeDevtoolsMcpUpstream {
       const pollIntervalMs = req.pollIntervalMs ?? 100;
       const start = clock.now();
       for (;;) {
-        const matched = await this.checkSelectorPresent(pageId, req.selector);
+        const remainingMs = Math.max(0, timeoutMs - (clock.now() - start));
+        const matched = await this.pollSelectorPresent(pageId, req.selector, remainingMs);
         if (matched) {
           return {
             satisfied: true,
@@ -3508,8 +3536,9 @@ export class ChromeDevtoolsMcpUpstream {
       const pollIntervalMs = req.pollIntervalMs ?? 100;
       const start = clock.now();
       for (;;) {
+        const remainingMs = Math.max(0, timeoutMs - (clock.now() - start));
         const [selectorOk, snapRes] = await Promise.all([
-          this.checkSelectorPresent(pageId, req.selector),
+          this.pollSelectorPresent(pageId, req.selector, remainingMs),
           this.snapshot(target, { fullTree: true }).then((out) => out.result)
         ]);
         const text = snapRes.text.toLowerCase();
