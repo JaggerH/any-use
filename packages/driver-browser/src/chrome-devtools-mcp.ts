@@ -186,6 +186,7 @@ export function buildMcpRoots(uploadDirs?: readonly string[]): McpFilesystemRoot
 const DEFAULT_MCP_TOOL_TIMEOUT_MS = 25_000;
 const DEFAULT_CLICK_TOOL_TIMEOUT_MS = 8_000;
 const DEFAULT_DOM_HELPER_TIMEOUT_MS = 6_000;
+const DEFAULT_SELECTOR_LOCATE_TIMEOUT_MS = 8_000;
 const DEFAULT_POST_SNAPSHOT_TIMEOUT_MS = 5_000;
 const DEFAULT_POST_CLICK_CAPTURE_BUDGET_MS = 5_000;
 const DEFAULT_CLICK_ACT_DEADLINE_MS = 18_000;
@@ -2470,7 +2471,7 @@ export class ChromeDevtoolsMcpUpstream {
         locator,
         isDomRef,
         actionLabel: action,
-        timeoutMs: Math.min(3_000, Math.max(1, budget.remainingMs()))
+        timeoutMs: Math.min(DEFAULT_SELECTOR_LOCATE_TIMEOUT_MS, Math.max(1, budget.remainingMs()))
       });
       locatedInfo = located;
       const x = num(located.x);
