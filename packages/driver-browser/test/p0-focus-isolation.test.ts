@@ -225,7 +225,7 @@ describe("P0 focus & mouse isolation (chrome-devtools-mcp)", () => {
       "http://127.0.0.1:9222"
     ]);
     const httpBin = resolveChromeDevtoolsMcpBin({ cdpUrl: "http://127.0.0.1:9222", env: {} });
-    expect(httpBin.args).toEqual(["--browserUrl", "http://127.0.0.1:9222"]);
+    expect(httpBin.args).toEqual(["--browserUrl", "http://127.0.0.1:9222", "--experimentalVision"]);
     expect(httpBin.args).not.toContain("--autoConnect");
     expect(httpBin.args).not.toContain("--backgroundNewPages");
 

@@ -75,6 +75,15 @@ import {
   type DomTargetLocator,
   type SomAnnotateRef
 } from "./dom-helpers.js";
+import {
+  extractContentDispositionHeader,
+  parseNetworkRequestsOutput,
+  resolveDownloadDir,
+  resolveDownloadTimeoutMs,
+  snapshotDownloadDir,
+  waitForDownloads,
+  type NetworkRequestSummary
+} from "./download-monitor.js";
 
 export interface ChromeDevtoolsMcpCallerOptions {
   command?: string;
@@ -422,7 +431,7 @@ export async function createChromeDevtoolsMcpCaller(
 ): Promise<OwnedChromeDevtoolsMcpCaller> {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_MCP_TOOL_TIMEOUT_MS;
   const uploadDirs = normalizeUploadDirs(options.uploadDirs);
-  const baseArgs = options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect"];
+  const baseArgs = options.args ?? ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--experimentalVision"];
   const transport = new StdioClientTransport({
     command: options.command ?? "npx",
     args: [
@@ -534,6 +543,10 @@ export interface ChromeDevtoolsMcpOptions {
   timeoutMs: number;
   /** Optional sleep function for bounded post-click frame settle (injectable for tests). */
   sleep?: (ms: number) => Promise<void>;
+  /** Optional clock function (injectable for tests). */
+  now?: () => number;
+  /** Optional download directory poll interval override in ms (default 250ms; injectable for tests). */
+  downloadPollIntervalMs?: number;
   /** Receives invalidation hints when upstream pushes resource updates or URL/title changes. */
   onTargetChange?: (target?: string) => void;
   /** Optional JSONL audit log path (defaults to ANY_USE_AUDIT_LOG or <tmpdir>/any-use-browser-connect.jsonl; false disables). */
@@ -926,12 +939,19 @@ function extractDomLocator(req: ActRequest): DomTargetLocator | undefined {
       : undefined;
   const near =
     typeof req.near === "string" && req.near.trim() !== "" ? req.near.trim() : undefined;
+  const role =
+    typeof req.role === "string" && req.role.trim() !== "" ? req.role.trim().toLowerCase() : undefined;
+  const nth =
+    typeof req.nth === "number" && Number.isFinite(req.nth) && Number.isInteger(req.nth) && req.nth >= 0
+      ? req.nth
+      : undefined;
   if (
     selector === undefined &&
     matchText === undefined &&
     label === undefined &&
     placeholder === undefined &&
-    near === undefined
+    near === undefined &&
+    role === undefined
   ) {
     return undefined;
   }
@@ -940,7 +960,9 @@ function extractDomLocator(req: ActRequest): DomTargetLocator | undefined {
     ...(matchText !== undefined ? { text: matchText } : {}),
     ...(label !== undefined ? { label } : {}),
     ...(placeholder !== undefined ? { placeholder } : {}),
-    ...(near !== undefined ? { near } : {})
+    ...(near !== undefined ? { near } : {}),
+    ...(role !== undefined ? { role } : {}),
+    ...(nth !== undefined ? { nth } : {})
   };
 }
 
@@ -950,7 +972,9 @@ function describeDomLocator(locator: DomTargetLocator): string {
     locator.text === undefined &&
     locator.label === undefined &&
     locator.placeholder === undefined &&
-    locator.near === undefined
+    locator.near === undefined &&
+    locator.role === undefined &&
+    locator.nth === undefined
   ) {
     return `CSS selector ${JSON.stringify(locator.selector)}`;
   }
@@ -960,6 +984,8 @@ function describeDomLocator(locator: DomTargetLocator): string {
   if (locator.label !== undefined) parts.push(`label=${JSON.stringify(locator.label)}`);
   if (locator.placeholder !== undefined) parts.push(`placeholder=${JSON.stringify(locator.placeholder)}`);
   if (locator.near !== undefined) parts.push(`near=${JSON.stringify(locator.near)}`);
+  if (locator.role !== undefined) parts.push(`role=${JSON.stringify(locator.role)}`);
+  if (locator.nth !== undefined) parts.push(`nth=${locator.nth}`);
   return `locator (${parts.join(", ")})`;
 }
 
@@ -970,12 +996,24 @@ function locatorResultMeta(locator: DomTargetLocator): Record<string, unknown> {
   if (locator.label !== undefined) out.label = locator.label;
   if (locator.placeholder !== undefined) out.placeholder = locator.placeholder;
   if (locator.near !== undefined) out.near = locator.near;
+  if (locator.role !== undefined) out.role = locator.role;
+  if (locator.nth !== undefined) out.nth = locator.nth;
   return out;
 }
 
 function normLabelText(value: string | undefined): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim().toLowerCase() : "";
 }
+
+const AX_TABLE_CONTAINER_ROLES: ReadonlySet<string> = new Set([
+  "row",
+  "gridcell",
+  "cell",
+  "table",
+  "grid",
+  "treegrid",
+  "rowgroup"
+]);
 
 function rectsSubstantiallyOverlap(a: A11yRect, b: A11yRect): boolean {
   const ix1 = Math.max(a.x, b.x);
@@ -984,15 +1022,27 @@ function rectsSubstantiallyOverlap(a: A11yRect, b: A11yRect): boolean {
   const iy2 = Math.min(a.y + a.height, b.y + b.height);
   const interArea = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
   if (interArea <= 0) return false;
-  const minArea = Math.min(a.width * a.height, b.width * b.height);
-  const unionArea = a.width * a.height + b.width * b.height - interArea;
-  return (minArea > 0 && interArea / minArea >= 0.85) || (unionArea > 0 && interArea / unionArea >= 0.75);
+  const areaA = a.width * a.height;
+  const areaB = b.width * b.height;
+  const minArea = Math.min(areaA, areaB);
+  const maxArea = Math.max(areaA, areaB);
+  const unionArea = areaA + areaB - interArea;
+  // Require comparable dimensions for containment overlap so a large container
+  // (e.g. a table row or panel) never swallows a smaller interactive control inside it.
+  return (
+    (minArea > 0 && maxArea / minArea <= 2.5 && interArea / minArea >= 0.85) ||
+    (unionArea > 0 && interArea / unionArea >= 0.75)
+  );
 }
 
 /**
  * Deduplicate synthetic DOM interactive candidates against the CDP AXTree and
  * append surviving non-ARIA SPA controls (`dom:dom-N`) cleanly without bloating
  * or duplicating native AX controls.
+ *
+ * Table/grid container roles (`row`, `gridcell`, `cell`, `table`, `grid`,
+ * `treegrid`, `rowgroup`) never suppress inner clickable `dom:*` action
+ * elements (such as ElementUI fixed-column `<span>下载日志</span>` cells).
  */
 export function mergeDomInteractiveNodes(
   axNodes: A11yNode[],
@@ -1009,7 +1059,8 @@ export function mergeDomInteractiveNodes(
     for (const node of list) {
       const roleKey = node.role.toLowerCase();
       const interactive = isInteractiveNode(node, inGridContext);
-      if (interactive) {
+      const isTableContainer = AX_TABLE_CONTAINER_ROLES.has(roleKey);
+      if (interactive && !isTableContainer) {
         const name = normLabelText(deriveNodeDisplayName(node) ?? node.name);
         if (name !== "") {
           axNameCounts.set(name, (axNameCounts.get(name) ?? 0) + 1);
@@ -1880,6 +1931,9 @@ export class ChromeDevtoolsMcpUpstream {
           ...(raw.editable === true ? { editable: true } : {}),
           ...(raw.hidden === true ? { hidden: true } : {}),
           ...(str(raw.tagName) !== undefined ? { tagName: str(raw.tagName) } : {}),
+          ...(raw.inTableCell === true ? { inTableCell: true } : {}),
+          ...(num(raw.rowIndex) !== undefined ? { rowIndex: num(raw.rowIndex) } : {}),
+          ...(str(raw.rowContext) !== undefined ? { rowContext: str(raw.rowContext) } : {}),
           ...(rx !== undefined && ry !== undefined && rw !== undefined && rh !== undefined
             ? { rect: { x: rx, y: ry, width: rw, height: rh } }
             : {})
@@ -2177,6 +2231,22 @@ export class ChromeDevtoolsMcpUpstream {
           { hint: "Pass a valid CSS selector for --selector." }
         );
       }
+      if (reason === "nth_out_of_range") {
+        const matchCount = num(value.matchCount) ?? 0;
+        const nth = num(value.nth) ?? options.locator?.nth ?? 0;
+        throw new AnyError(
+          "not_found",
+          `Requested match index --nth ${nth} is out of range for ${options.locator !== undefined ? describeDomLocator(options.locator) : "locator"} (${matchCount} visible non-occluded match${matchCount === 1 ? "" : "es"} found).`,
+          {
+            retryable: false,
+            sideEffectDelivered: "no",
+            hint:
+              matchCount > 0
+                ? `Use --nth between 0 and ${matchCount - 1}, or take a fresh snapshot.`
+                : "Verify the locator or take a fresh snapshot."
+          }
+        );
+      }
       if (reason === "not_found") {
         if (options.isDomRef === true) {
           throw new AnyError(
@@ -2343,10 +2413,12 @@ export class ChromeDevtoolsMcpUpstream {
       data: {
         upstream: "chrome-devtools-mcp",
         tool: "evaluate_script",
+        clickMethod: "synthetic_dom_click",
         action,
         fallbackFrom: "click",
         uid,
         ...(clicked.promotedToContainer === true ? { promotedToContainer: true } : {}),
+        ...(str(clicked.tagName) !== undefined ? { tagName: str(clicked.tagName) } : {}),
         ...(num(clicked.x) !== undefined ? { x: num(clicked.x) } : {}),
         ...(num(clicked.y) !== undefined ? { y: num(clicked.y) } : {})
       }
@@ -2381,6 +2453,7 @@ export class ChromeDevtoolsMcpUpstream {
       req.revealDiff !== false &&
       (previousNodes !== undefined || req.revealDiff === true);
     const budget = sharedBudget ?? this.clickActBudget();
+    let locatedInfo: Record<string, unknown> | undefined;
     if (this.clickAtAvailable !== false) {
       const located = await this.runInternalDomHelper(pageId, buildSelectorLocateScript(locator, action), {
         waitForStableDom: false,
@@ -2389,11 +2462,24 @@ export class ChromeDevtoolsMcpUpstream {
         actionLabel: action,
         timeoutMs: Math.min(3_000, Math.max(1, budget.remainingMs()))
       });
+      locatedInfo = located;
       const x = num(located.x);
       const y = num(located.y);
       const inViewport = located.inViewport === true;
+      const hitMeta: Record<string, unknown> = {
+        ...(str(located.tagName) !== undefined ? { tagName: str(located.tagName) } : {}),
+        ...(str(located.text) !== undefined ? { text: str(located.text) } : {}),
+        ...(located.hitTested === true ? { hitTested: true } : {}),
+        ...(located.occluded === true ? { occluded: true } : {}),
+        ...(str(located.hitTagName) !== undefined ? { hitTagName: str(located.hitTagName) } : {}),
+        ...(str(located.hitText) !== undefined ? { hitText: str(located.hitText) } : {}),
+        ...(num(located.matchCount) !== undefined ? { matchCount: num(located.matchCount) } : {}),
+        ...(num(located.matchedIndex) !== undefined ? { matchedIndex: num(located.matchedIndex) } : {})
+      };
       if (inViewport && x !== undefined && y !== undefined && budget.remainingMs() > 0) {
         try {
+          // Real trusted CDP mouse click (Input.dispatchMouseEvent, isTrusted: true,
+          // Blink user activation gesture, zero Page.bringToFront / focus steal).
           const clickResult = await this.tool(
             "click_at",
             {
@@ -2413,7 +2499,15 @@ export class ChromeDevtoolsMcpUpstream {
             ...(req.ref !== undefined ? { ref: req.ref } : {}),
             sideEffectDelivered: "yes",
             message: `chrome-devtools-mcp click_at completed for ${desc}`,
-            data: { upstream: "chrome-devtools-mcp", tool: "click_at", ...meta, x, y }
+            data: {
+              upstream: "chrome-devtools-mcp",
+              tool: "click_at",
+              clickMethod: "cdp_click_at",
+              ...meta,
+              ...hitMeta,
+              x,
+              y
+            }
           };
           if (!skipPostSnapshot) {
             let postNodes = extractCdtSnapshotNodes(clickResult);
@@ -2463,8 +2557,13 @@ export class ChromeDevtoolsMcpUpstream {
       data: {
         upstream: "chrome-devtools-mcp",
         tool: "evaluate_script",
+        clickMethod: "synthetic_dom_click",
         action,
         ...meta,
+        ...(locatedInfo !== undefined && str(locatedInfo.text) !== undefined ? { text: str(locatedInfo.text) } : {}),
+        ...(str(clicked.tagName) !== undefined ? { tagName: str(clicked.tagName) } : {}),
+        ...(locatedInfo !== undefined && num(locatedInfo.matchCount) !== undefined ? { matchCount: num(locatedInfo.matchCount) } : {}),
+        ...(locatedInfo !== undefined && num(locatedInfo.matchedIndex) !== undefined ? { matchedIndex: num(locatedInfo.matchedIndex) } : {}),
         ...(clicked.promotedToContainer === true ? { promotedToContainer: true } : {}),
         ...(num(clicked.x) !== undefined ? { x: num(clicked.x) } : {}),
         ...(num(clicked.y) !== undefined ? { y: num(clicked.y) } : {})
@@ -2697,6 +2796,149 @@ export class ChromeDevtoolsMcpUpstream {
     }
   }
 
+  private async listNetworkRequestsSafe(pageId: number, timeoutMs = 1_500): Promise<NetworkRequestSummary[]> {
+    try {
+      const result = await this.tool(
+        "list_network_requests",
+        { pageId },
+        { timeoutMs }
+      );
+      const text = mcpText(result);
+      return parseNetworkRequestsOutput(text);
+    } catch {
+      return [];
+    }
+  }
+
+  private async enrichDownloadNetworkDiagnostics(
+    pageId: number,
+    baselineReqIds: ReadonlySet<number>
+  ): Promise<{ newRequests: NetworkRequestSummary[]; attachmentRequests: NetworkRequestSummary[] }> {
+    const after = await this.listNetworkRequestsSafe(pageId, 1_500);
+    const newRequests = after.filter((req) => !baselineReqIds.has(req.reqid));
+    const attachmentRequests: NetworkRequestSummary[] = [];
+    const inspectCandidates = newRequests.filter((req) => req.looksLikeDownload).slice(-2);
+    for (const cand of inspectCandidates) {
+      let enriched = cand;
+      try {
+        const detail = await this.tool(
+          "get_network_request",
+          { pageId, reqid: cand.reqid },
+          { timeoutMs: 1_000 }
+        );
+        const disposition = extractContentDispositionHeader(mcpText(detail));
+        if (disposition !== undefined) {
+          enriched = {
+            ...cand,
+            contentDisposition: disposition,
+            looksLikeDownload: cand.looksLikeDownload || /attachment/i.test(disposition)
+          };
+        }
+      } catch {
+        // Best-effort network inspection must never break download reporting.
+      }
+      attachmentRequests.push(enriched);
+    }
+    return { newRequests, attachmentRequests };
+  }
+
+  private async executeClickWithDownloadObservability(
+    pageId: number,
+    req: ActRequest,
+    executeClick: () => Promise<ChromeDevtoolsActResult>
+  ): Promise<ChromeDevtoolsActResult> {
+    if (req.expectDownload !== true) {
+      return executeClick();
+    }
+    const downloadDir = resolveDownloadDir(req.downloadDir);
+    const downloadTimeoutMs = resolveDownloadTimeoutMs(req.downloadTimeoutMs);
+    const baselineDir = snapshotDownloadDir(downloadDir);
+    const baselineRequests = await this.listNetworkRequestsSafe(pageId, 1_500);
+    const baselineReqIds = new Set(baselineRequests.map((item) => item.reqid));
+    const baselineUrl = this.pageInfoById.get(pageId)?.url;
+    const baselinePageCount = this.pageIdByTab.size;
+
+    const clickResult = await executeClick();
+
+    const monitored = await waitForDownloads(baselineDir, {
+      downloadDir,
+      timeoutMs: downloadTimeoutMs,
+      ...(this.opts.downloadPollIntervalMs !== undefined
+        ? { pollIntervalMs: this.opts.downloadPollIntervalMs }
+        : {}),
+      ...(this.opts.now !== undefined ? { now: this.opts.now } : {}),
+      ...(this.opts.sleep !== undefined ? { sleep: this.opts.sleep } : {})
+    });
+
+    const { newRequests, attachmentRequests } = await this.enrichDownloadNetworkDiagnostics(
+      pageId,
+      baselineReqIds
+    );
+
+    if (monitored.downloads.length > 0) {
+      return {
+        ...clickResult,
+        downloads: monitored.downloads,
+        data: {
+          ...(clickResult.data ?? {}),
+          downloads: monitored.downloads,
+          downloadDir,
+          downloadElapsedMs: monitored.elapsedMs,
+          ...(attachmentRequests.length > 0 ? { attachmentRequests } : {})
+        }
+      };
+    }
+
+    let pageNavigated = false;
+    let popupOpened = false;
+    try {
+      const pagesAfter = await this.listPages(1_500);
+      if (baselinePageCount > 0 && pagesAfter.length > baselinePageCount) {
+        popupOpened = true;
+      }
+      const curPage = pagesAfter.find((p) => p.pageId === pageId);
+      if (baselineUrl !== undefined && curPage?.url !== undefined && curPage.url !== baselineUrl) {
+        pageNavigated = true;
+      }
+    } catch {
+      // Best-effort diagnostics only.
+    }
+
+    const clickData = clickResult.data ?? {};
+    const clickMethod = str(clickData.clickMethod) ?? "unknown";
+    const hitElement: Record<string, unknown> = {};
+    for (const field of ["tagName", "text", "hitTagName", "hitText", "x", "y", "occluded", "matchCount", "matchedIndex"]) {
+      if (clickData[field] !== undefined) hitElement[field] = clickData[field];
+    }
+
+    throw new AnyError(
+      "download_not_triggered",
+      `Click completed (${clickMethod}) but no downloaded file appeared in "${downloadDir}" within ${downloadTimeoutMs}ms.`,
+      {
+        retryable: true,
+        sideEffectDelivered: "maybe",
+        hint:
+          clickMethod === "synthetic_dom_click"
+            ? "The click used an untrusted synthetic DOM click (isTrusted=false); Chrome may have blocked window.open/download without a trusted user gesture. Verify --experimentalVision is enabled for click_at or target a native AX ref."
+            : "Verify the clicked element is the visible topmost download button (try snapshot -i or --nth) and check Chrome's download directory or popup/network diagnostics.",
+        details: {
+          clickMethod,
+          downloadDir,
+          downloadTimeoutMs,
+          elapsedMs: monitored.elapsedMs,
+          ...(Object.keys(hitElement).length > 0 ? { hitElement } : {}),
+          pageNavigated,
+          popupOpened,
+          networkActivity: newRequests.length,
+          ...(attachmentRequests.length > 0 ? { attachmentRequests } : {}),
+          ...(newRequests.length > 0
+            ? { recentRequests: newRequests.slice(-5).map((r) => ({ reqid: r.reqid, method: r.method, url: r.url, status: r.status })) }
+            : {})
+        }
+      }
+    );
+  }
+
   async act(
     target: BrowserTarget,
     req: ActRequest,
@@ -2787,72 +3029,107 @@ export class ChromeDevtoolsMcpUpstream {
       case "click":
       case "dblclick": {
         const dblClick = req.kind === "dblclick";
-        const resolved = requireTarget();
         const budget = clickBudget ?? this.clickActBudget();
-        if (resolved.uid === undefined && resolved.locator !== undefined) {
-          return this.clickByLocator(
-            pageId,
-            req,
-            resolved.locator,
-            dblClick,
-            resolved.isDomRef,
-            state?.previousNodes,
-            budget
-          );
-        }
-        const clickUid = resolved.uid as string;
-        const nativeClickBudget = Math.max(
-          1,
-          Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.trunc(budget.totalMs * 0.4), budget.remainingMs())
-        );
-        try {
-          const clickResult = await this.tool(
-            "click",
-            {
-              pageId,
-              uid: clickUid,
-              ...(dblClick ? { dblClick: true } : {}),
-              includeSnapshot: !skipPostSnapshot
-            },
-            { timeoutMs: nativeClickBudget }
-          );
-          this.assertNoToolChallenge(pageId, clickResult);
-          this.observePageResult(pageId, clickResult);
-          const out: ChromeDevtoolsActResult = {
-            kind: req.kind,
-            sideEffectDelivered: "yes",
-            message: "chrome-devtools-mcp click completed",
-            data: { upstream: "chrome-devtools-mcp", tool: "click" },
-            ...(req.ref !== undefined ? { ref: req.ref } : {})
-          };
-          if (!skipPostSnapshot) {
-            let postNodes = extractCdtSnapshotNodes(clickResult);
-            const postDomBudget = Math.min(
-              DEFAULT_DOM_SCAN_TIMEOUT_MS,
-              DEFAULT_POST_CLICK_CAPTURE_BUDGET_MS,
-              budget.remainingMs()
+        return this.executeClickWithDownloadObservability(pageId, req, async () => {
+          if (uid === undefined && locator === undefined && typeof req.x === "number" && typeof req.y === "number") {
+            const clickResult = await this.tool(
+              "click_at",
+              {
+                pageId,
+                x: req.x,
+                y: req.y,
+                ...(dblClick ? { dblClick: true } : {}),
+                includeSnapshot: !skipPostSnapshot
+              },
+              { timeoutMs: Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.max(1, budget.remainingMs())) }
             );
-            if (
-              !dblClick &&
-              req.revealDiff !== false &&
-              (state?.previousNodes !== undefined || req.revealDiff === true) &&
-              postNodes !== undefined &&
-              postNodes.length > 0 &&
-              postDomBudget > 0
-            ) {
-              const domScan = await this.scanDomInteractiveNodes(pageId, postDomBudget);
-              if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
-              if (domScan.items.length > 0) {
-                postNodes = mergeDomInteractiveNodes(postNodes, domScan.items);
+            this.clickAtAvailable = true;
+            this.assertNoToolChallenge(pageId, clickResult);
+            this.observePageResult(pageId, clickResult);
+            const out: ChromeDevtoolsActResult = {
+              kind: req.kind,
+              sideEffectDelivered: "yes",
+              message: `chrome-devtools-mcp click_at completed at (${req.x}, ${req.y})`,
+              data: {
+                upstream: "chrome-devtools-mcp",
+                tool: "click_at",
+                clickMethod: "cdp_click_at",
+                x: req.x,
+                y: req.y
               }
+            };
+            if (!skipPostSnapshot) {
+              const postNodes = extractCdtSnapshotNodes(clickResult);
+              if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
             }
-            if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+            return out;
           }
-          return out;
-        } catch (error) {
-          if (!isClickInteractiveFallbackError(error)) throw error;
-          return this.domClickByUid(pageId, req, clickUid, dblClick, state?.previousNodes, budget.remainingMs);
-        }
+          const resolved = requireTarget();
+          if (resolved.uid === undefined && resolved.locator !== undefined) {
+            return this.clickByLocator(
+              pageId,
+              req,
+              resolved.locator,
+              dblClick,
+              resolved.isDomRef,
+              state?.previousNodes,
+              budget
+            );
+          }
+          const clickUid = resolved.uid as string;
+          const nativeClickBudget = Math.max(
+            1,
+            Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.trunc(budget.totalMs * 0.4), budget.remainingMs())
+          );
+          try {
+            const clickResult = await this.tool(
+              "click",
+              {
+                pageId,
+                uid: clickUid,
+                ...(dblClick ? { dblClick: true } : {}),
+                includeSnapshot: !skipPostSnapshot
+              },
+              { timeoutMs: nativeClickBudget }
+            );
+            this.assertNoToolChallenge(pageId, clickResult);
+            this.observePageResult(pageId, clickResult);
+            const out: ChromeDevtoolsActResult = {
+              kind: req.kind,
+              sideEffectDelivered: "yes",
+              message: "chrome-devtools-mcp click completed",
+              data: { upstream: "chrome-devtools-mcp", tool: "click", clickMethod: "ax_click" },
+              ...(req.ref !== undefined ? { ref: req.ref } : {})
+            };
+            if (!skipPostSnapshot) {
+              let postNodes = extractCdtSnapshotNodes(clickResult);
+              const postDomBudget = Math.min(
+                DEFAULT_DOM_SCAN_TIMEOUT_MS,
+                DEFAULT_POST_CLICK_CAPTURE_BUDGET_MS,
+                budget.remainingMs()
+              );
+              if (
+                !dblClick &&
+                req.revealDiff !== false &&
+                (state?.previousNodes !== undefined || req.revealDiff === true) &&
+                postNodes !== undefined &&
+                postNodes.length > 0 &&
+                postDomBudget > 0
+              ) {
+                const domScan = await this.scanDomInteractiveNodes(pageId, postDomBudget);
+                if (domScan.challenge !== null) this.throwDomChallenge(pageId, domScan.challenge);
+                if (domScan.items.length > 0) {
+                  postNodes = mergeDomInteractiveNodes(postNodes, domScan.items);
+                }
+              }
+              if (postNodes !== undefined && postNodes.length > 0) out.postSnapshotNodes = postNodes;
+            }
+            return out;
+          } catch (error) {
+            if (!isClickInteractiveFallbackError(error)) throw error;
+            return this.domClickByUid(pageId, req, clickUid, dblClick, state?.previousNodes, budget.remainingMs);
+          }
+        });
       }
       case "right-click":
         // chrome-devtools-mcp v1.17.0 `click` only accepts uid/dblClick/

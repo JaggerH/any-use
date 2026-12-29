@@ -76,7 +76,7 @@ describe("bundled upstream engine resolution", () => {
     const mcp = resolveChromeDevtoolsMcpBin({ env: {} });
     expect(mcp.bundled).toBe(true);
     expect(mcp.command).toBe(process.execPath);
-    expect(mcp.args).toEqual(["--autoConnect"]);
+    expect(mcp.args).toEqual(["--autoConnect", "--experimentalVision"]);
     expect(mcp.prefixArgs[0]?.endsWith("chrome-devtools-mcp.js")).toBe(true);
 
     expect(resolveAgentBrowserBin({ agentBrowserBin: "custom-agent-browser" })).toEqual({
@@ -93,7 +93,7 @@ describe("bundled upstream engine resolution", () => {
       resolveChromeDevtoolsMcpBin({ env: { ANY_USE_CHROME_DEVTOOLS_MCP_BIN: "/opt/cdt.js" } })
     ).toMatchObject({
       command: process.execPath,
-      args: ["--autoConnect"],
+      args: ["--autoConnect", "--experimentalVision"],
       bundled: false
     });
 
@@ -105,7 +105,7 @@ describe("bundled upstream engine resolution", () => {
     });
     expect(resolveChromeDevtoolsMcpBin({ exec: customExec, env: {} })).toMatchObject({
       command: "npx",
-      args: ["-y", "chrome-devtools-mcp@latest", "--autoConnect"],
+      args: ["-y", "chrome-devtools-mcp@latest", "--autoConnect", "--experimentalVision"],
       bundled: false
     });
   });

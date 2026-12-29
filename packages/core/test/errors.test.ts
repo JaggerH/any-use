@@ -9,7 +9,7 @@ import {
 } from "@any-use/core";
 
 describe("errors and envelopes", () => {
-  it("exposes the 17 standard error codes", () => {
+  it("exposes the 18 standard error codes", () => {
     expect(ANY_ERROR_CODES).toEqual([
       "invalid_argument",
       "not_found",
@@ -24,6 +24,7 @@ describe("errors and envelopes", () => {
       "challenge_detected",
       "unsupported_capability",
       "wait_timeout",
+      "download_not_triggered",
       "verification_failed",
       "target_offline",
       "session_conflict",

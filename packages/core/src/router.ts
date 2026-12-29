@@ -180,6 +180,8 @@ export interface AnyRouterOptions {
 
 export const MAX_BATCH_STEPS = 20;
 export const MAX_WAIT_DELAY_MS = 10_000;
+export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 15_000;
+export const MAX_DOWNLOAD_TIMEOUT_MS = 60_000;
 
 const BROWSER_TARGETED_ACT_KINDS: ReadonlySet<string> = new Set([
   "click",
@@ -204,13 +206,14 @@ function hasNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-/** Return true when `req` supplies at least one semantic/geometry locator (`matchText`, `label`, `placeholder`, `near`, or `text` on non-value actions). */
+/** Return true when `req` supplies at least one semantic/geometry locator (`matchText`, `label`, `placeholder`, `near`, `role`, or `text` on non-value actions). */
 export function hasSemanticLocator(req: ActRequest): boolean {
   if (
     hasNonEmptyString(req.matchText) ||
     hasNonEmptyString(req.label) ||
     hasNonEmptyString(req.placeholder) ||
-    hasNonEmptyString(req.near)
+    hasNonEmptyString(req.near) ||
+    hasNonEmptyString(req.role)
   ) {
     return true;
   }
@@ -222,14 +225,40 @@ export function hasSemanticLocator(req: ActRequest): boolean {
 
 function validateBrowserActTarget(parsed: ParsedTarget, req: ActRequest): void {
   if (parsed.surface !== "browser") return;
+  if (req.nth !== undefined) {
+    if (typeof req.nth !== "number" || !Number.isFinite(req.nth) || !Number.isInteger(req.nth) || req.nth < 0) {
+      throw new AnyError(
+        "invalid_argument",
+        `act "nth" must be a non-negative integer, got ${String(req.nth)}.`,
+        { hint: "Pass a 0-based match index such as --nth 0 or --nth 1." }
+      );
+    }
+  }
+  if (req.downloadTimeoutMs !== undefined) {
+    if (
+      typeof req.downloadTimeoutMs !== "number" ||
+      !Number.isFinite(req.downloadTimeoutMs) ||
+      !Number.isInteger(req.downloadTimeoutMs) ||
+      req.downloadTimeoutMs < 1 ||
+      req.downloadTimeoutMs > MAX_DOWNLOAD_TIMEOUT_MS
+    ) {
+      throw new AnyError(
+        "invalid_argument",
+        `act "downloadTimeoutMs" must be an integer between 1 and ${MAX_DOWNLOAD_TIMEOUT_MS}, got ${String(req.downloadTimeoutMs)}.`
+      );
+    }
+  }
+  if (req.downloadDir !== undefined && (typeof req.downloadDir !== "string" || req.downloadDir.trim() === "" || req.downloadDir.includes("\0"))) {
+    throw new AnyError("invalid_argument", 'act "downloadDir" must be a non-empty valid directory path.');
+  }
   if (!BROWSER_TARGETED_ACT_KINDS.has(req.kind)) return;
   if (hasNonEmptyString(req.ref) || hasNonEmptyString(req.selector) || hasSemanticLocator(req)) return;
-  if (req.kind === "click" && typeof req.x === "number" && typeof req.y === "number") return;
+  if ((req.kind === "click" || req.kind === "dblclick") && typeof req.x === "number" && typeof req.y === "number") return;
   throw new AnyError(
     "invalid_argument",
-    `act "${req.kind}" requires --ref from the latest snapshot, --selector <css>, or a semantic locator (--label/--placeholder/--near/--text/--match-text).`,
+    `act "${req.kind}" requires --ref from the latest snapshot, --selector <css>, or a semantic locator (--label/--placeholder/--near/--role/--text/--match-text).`,
     {
-      hint: "Run snapshot first and pass an @eN ref, pass --selector '<css>', or pass --label / --placeholder / --near / --text."
+      hint: "Run snapshot first and pass an @eN ref, pass --selector '<css>', or pass --label / --placeholder / --near / --role / --text."
     }
   );
 }

@@ -85,6 +85,8 @@ export interface BrowserDriverOptions {
   timeoutMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** Optional download directory poll interval in ms (default 250ms). */
+  downloadPollIntervalMs?: number;
 }
 
 export const BROWSER_INSTALL_HINT =
@@ -185,17 +187,20 @@ export function resolveChromeDevtoolsMcpBin(
   options: Pick<BrowserDriverOptions, "mcpCommand" | "mcpArgs" | "mcpPrefixArgs" | "cdpUrl" | "exec" | "env"> = {}
 ): ResolvedChromeDevtoolsMcp {
   const connectionArgs = buildChromeDevtoolsConnectionArgs(options.cdpUrl);
+  // Enable chrome-devtools-mcp `click_at(x, y)` (real trusted CDP mouse click,
+  // zero bringToFront / focus steal) unless caller explicitly passes mcpArgs.
+  const defaultFeatureArgs = [...connectionArgs, "--experimentalVision"];
   if (options.mcpCommand !== undefined || options.mcpArgs !== undefined) {
     return {
       command: options.mcpCommand ?? "npx",
-      args: options.mcpArgs ?? ["-y", "chrome-devtools-mcp@latest", ...connectionArgs],
+      args: options.mcpArgs ?? ["-y", "chrome-devtools-mcp@latest", ...defaultFeatureArgs],
       prefixArgs: options.mcpPrefixArgs ?? [],
       bundled: false
     };
   }
   const envBin = envOverride(options.env, CHROME_DEVTOOLS_MCP_BIN_ENV, LEGACY_CHROME_DEVTOOLS_MCP_BIN_ENV, true);
   if (envBin !== undefined) {
-    const spec = commandSpec(envBin, connectionArgs);
+    const spec = commandSpec(envBin, defaultFeatureArgs);
     return { command: spec.command, args: spec.args, prefixArgs: spec.prefixArgs, bundled: false };
   }
   if (options.exec === undefined) {
@@ -205,10 +210,10 @@ export function resolveChromeDevtoolsMcpBin(
       import.meta.url
     );
     if (bundled !== undefined) {
-      return { command: bundled.command, args: connectionArgs, prefixArgs: bundled.prefixArgs, bundled: true };
+      return { command: bundled.command, args: defaultFeatureArgs, prefixArgs: bundled.prefixArgs, bundled: true };
     }
   }
-  return { command: "npx", args: ["-y", "chrome-devtools-mcp@latest", ...connectionArgs], prefixArgs: [], bundled: false };
+  return { command: "npx", args: ["-y", "chrome-devtools-mcp@latest", ...defaultFeatureArgs], prefixArgs: [], bundled: false };
 }
 
 interface StoredBrowserSnapshot {
@@ -345,6 +350,10 @@ export class BrowserDriver implements AnyDriver {
       exec,
       timeoutMs,
       ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+      ...(options.now !== undefined ? { now: options.now } : {}),
+      ...(options.downloadPollIntervalMs !== undefined
+        ? { downloadPollIntervalMs: options.downloadPollIntervalMs }
+        : {}),
       onTargetChange: (target) => this.emitTargetChange(target)
     });
     this.clock = { now: options.now ?? (() => Date.now()), sleep: options.sleep ?? defaultSleep };

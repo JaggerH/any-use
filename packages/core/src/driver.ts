@@ -60,6 +60,14 @@ export interface StagedUploadFile {
   sizeBytes: number;
 }
 
+/** Metadata describing a file observed in the browser download directory after an action. */
+export interface DownloadedFileInfo {
+  filename: string;
+  path: string;
+  sizeBytes: number;
+  state: "completed" | "in_progress";
+}
+
 export interface ActRequest {
   kind: ActKind | string;
   ref?: string;
@@ -73,6 +81,10 @@ export interface ActRequest {
   placeholder?: string;
   /** Proximity anchor text to locate the nearest interactive control or disambiguate multiple matches. */
   near?: string;
+  /** Semantic ARIA role locator (e.g. button, link, menuitem, tab) for browser actions. */
+  role?: string;
+  /** 0-based index selecting among visible, non-occluded locator matches (browser). */
+  nth?: number;
   url?: string;
   key?: string;
   direction?: "up" | "down" | "left" | "right";
@@ -89,6 +101,12 @@ export interface ActRequest {
   stagedFiles?: StagedUploadFile[];
   /** Optional CSS selector for browser actions (click, dblclick, hover, focus, fill, type, select, check, uncheck, upload) when no snapshot ref is available. */
   selector?: string;
+  /** When true on browser click/dblclick, verify that a file lands in downloadDir and fail with download_not_triggered if none appear. */
+  expectDownload?: boolean;
+  /** Target download directory on the execution host (defaults to OS homedir/Downloads). */
+  downloadDir?: string;
+  /** Download verification timeout in ms when expectDownload is true (default 15000, max 60000). */
+  downloadTimeoutMs?: number;
   /** Skip capturing a post-action snapshot (used for fast intermediate batch steps). */
   skipPostSnapshot?: boolean;
   /** Include newly revealed interactive refs diff (`addedRefs` / `*` markers) after browser clicks (default true when post-snapshot is enabled). */
@@ -104,6 +122,8 @@ export interface ActResult {
   readonly delivery?: "background" | "foreground";
   message?: string;
   data?: Record<string, unknown>;
+  /** Downloaded files observed when expectDownload is enabled on browser click actions. */
+  downloads?: DownloadedFileInfo[];
   /** Fresh post-action snapshot captured from the upstream response (avoids a second snapshot round-trip). */
   snapshot?: SnapshotBuildResult;
   /** Newly revealed interactive `@eN` refs compared against the previous snapshot (e.g. custom dropdown options after click). */

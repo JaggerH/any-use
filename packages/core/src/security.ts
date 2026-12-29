@@ -1,4 +1,5 @@
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
+import os from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import type { ActRequest, BatchRequest, StagedUploadFile } from "./driver.js";
 import { AnyError } from "./errors.js";
@@ -16,12 +17,14 @@ const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const MAX_STAGED_FILENAME_LEN = 128;
 const MAX_STAGED_EXT_LEN = 16;
 
-/** Default-safe policy for high-risk browser primitives (`eval` and `upload`). */
+/** Default-safe policy for high-risk browser primitives (`eval`, `upload`, and `downloadDir`). */
 export interface ActSecurityPolicy {
   /** When `false`, in-page JS evaluation (`eval`) is denied. */
   allowEval?: boolean;
   /** Allowed upload directories. An empty array denies every upload. */
   uploadDirs?: string[];
+  /** Optional additional allowed download directories (default Downloads dir is always allowed). */
+  downloadDirs?: string[];
 }
 
 /**
@@ -76,6 +79,25 @@ export function isContainedPath(allowedDir: string, candidatePath: string): bool
   if (rel.startsWith("..")) return false;
   if (isAbsolute(rel)) return false;
   return true;
+}
+
+export function isSameOrContainedPath(allowedDir: string, candidatePath: string): boolean {
+  let allowed = allowedDir;
+  let candidate = candidatePath;
+  if (process.platform === "win32") {
+    allowed = allowed.toLowerCase();
+    candidate = candidate.toLowerCase();
+  }
+  const rel = relative(allowed, candidate);
+  if (rel === "") return true;
+  if (rel.startsWith("..")) return false;
+  if (isAbsolute(rel)) return false;
+  return true;
+}
+
+/** Resolve the OS default Chrome/browser Downloads directory on the current host. */
+export function defaultDownloadDir(): string {
+  return join(os.homedir(), "Downloads");
 }
 
 /**
@@ -350,7 +372,7 @@ export interface AssertActSecurityOptions {
  */
 export function assertActSecurity(
   policy: ActSecurityPolicy | undefined,
-  req: Pick<ActRequest, "kind" | "paths">,
+  req: Pick<ActRequest, "kind" | "paths" | "downloadDir">,
   options?: AssertActSecurityOptions
 ): void {
   if (policy === undefined) return;
@@ -364,6 +386,35 @@ export function assertActSecurity(
         hint: "Start relay/mcp with --allow-eval or set ANY_USE_ALLOW_EVAL=1."
       }
     );
+  }
+  if (
+    typeof req.downloadDir === "string" &&
+    req.downloadDir.trim() !== "" &&
+    options?.remoteTarget !== true
+  ) {
+    if (req.downloadDir.includes("\0")) {
+      throw new AnyError("invalid_argument", "downloadDir must not contain NUL bytes.", {
+        retryable: false,
+        sideEffectDelivered: "no"
+      });
+    }
+    const candidate = canonicalPath(req.downloadDir.trim());
+    const allowedRoots = [
+      canonicalPath(defaultDownloadDir()),
+      ...(policy.downloadDirs ?? []).map((dir) => canonicalPath(dir)),
+      ...(policy.uploadDirs ?? []).map((dir) => canonicalPath(dir))
+    ];
+    if (!allowedRoots.some((allowed) => isSameOrContainedPath(allowed, candidate))) {
+      throw new AnyError(
+        "permission_denied",
+        `Download directory "${req.downloadDir}" is outside the allowed download directories (default ~/Downloads or configured allowed dirs).`,
+        {
+          retryable: false,
+          sideEffectDelivered: "no",
+          hint: "Omit --download-dir to use the host's default Downloads folder, or choose a directory inside ~/Downloads or an allowed --upload-dir."
+        }
+      );
+    }
   }
   if (req.kind === "upload" && policy.uploadDirs !== undefined) {
     if (options?.remoteTarget === true) return;

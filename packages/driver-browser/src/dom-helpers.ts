@@ -17,6 +17,8 @@ export interface DomTargetLocator {
   label?: string;
   placeholder?: string;
   near?: string;
+  role?: string;
+  nth?: number;
 }
 
 export interface DomInteractiveCandidate {
@@ -27,6 +29,9 @@ export interface DomInteractiveCandidate {
   hidden?: boolean;
   rect?: { x: number; y: number; width: number; height: number };
   tagName?: string;
+  inTableCell?: boolean;
+  rowIndex?: number;
+  rowContext?: string;
 }
 
 export interface DomChallengeDetection {
@@ -50,12 +55,18 @@ export type DomActionHint =
 
 function normalizeTargetLocator(target: string | DomTargetLocator): DomTargetLocator {
   if (typeof target === "string") return { selector: target };
+  const nth =
+    typeof target.nth === "number" && Number.isFinite(target.nth) && Number.isInteger(target.nth) && target.nth >= 0
+      ? target.nth
+      : undefined;
   return {
     ...(typeof target.selector === "string" && target.selector.trim() !== "" ? { selector: target.selector.trim() } : {}),
     ...(typeof target.text === "string" && target.text.trim() !== "" ? { text: target.text.trim() } : {}),
     ...(typeof target.label === "string" && target.label.trim() !== "" ? { label: target.label.trim() } : {}),
     ...(typeof target.placeholder === "string" && target.placeholder.trim() !== "" ? { placeholder: target.placeholder.trim() } : {}),
-    ...(typeof target.near === "string" && target.near.trim() !== "" ? { near: target.near.trim() } : {})
+    ...(typeof target.near === "string" && target.near.trim() !== "" ? { near: target.near.trim() } : {}),
+    ...(typeof target.role === "string" && target.role.trim() !== "" ? { role: target.role.trim().toLowerCase() } : {}),
+    ...(nth !== undefined ? { nth } : {})
   };
 }
 
@@ -82,15 +93,79 @@ const RESOLVE_TARGET_SNIPPET = `
       cy: r.top + r.height / 2
     };
   };
-  const isVisibleElement = (el) => {
-    if (!el || el.isConnected === false) return false;
-    if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) return false;
-    const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
-    if (style) {
-      if (style.display === "none" || style.visibility === "hidden") return false;
-      const op = parseFloat(style.opacity || "1");
-      if (!Number.isNaN(op) && op <= 0) return false;
+  const getClassString = (el) => {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (typeof el.getAttribute === "function") {
+      const cls = el.getAttribute("class");
+      return typeof cls === "string" ? cls : "";
     }
+    return "";
+  };
+  const hasTokenClass = (el, token) => {
+    const cls = getClassString(el);
+    if (!cls) return false;
+    const parts = cls.split(/\\s+/);
+    for (let i = 0; i < parts.length; i += 1) {
+      if (parts[i] === token) return true;
+    }
+    return false;
+  };
+  const isInFixedTableOverlay = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 16) {
+      const cls = getClassString(cur);
+      if (
+        cls &&
+        /(?:^|\\s)(?:el-table__fixed|el-table__fixed-right|el-table__fixed-left|ant-table-fixed-right|ant-table-fixed-left|ant-table-cell-fix-right|ant-table-cell-fix-left)(?:\\s|$)/.test(
+          cls
+        )
+      ) {
+        return true;
+      }
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return false;
+  };
+  const isInTableBodyWrapper = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 16) {
+      const cls = getClassString(cur);
+      if (cls && /(?:^|\\s)(?:el-table__body-wrapper|ant-table-body)(?:\\s|$)/.test(cls)) {
+        return true;
+      }
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return false;
+  };
+  const isHiddenBySelfOrAncestor = (el) => {
+    if (!el || el.isConnected === false) return true;
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 24) {
+      if (typeof cur.hasAttribute === "function" && cur.hasAttribute("hidden")) return true;
+      const tag = (cur.tagName || "").toUpperCase();
+      if ((tag === "TD" || tag === "TH") && hasTokenClass(cur, "is-hidden")) return true;
+      const style = typeof window.getComputedStyle === "function" ? window.getComputedStyle(cur) : null;
+      if (style) {
+        if (style.display === "none" || style.visibility === "hidden") return true;
+        const op = parseFloat(style.opacity || "1");
+        if (!Number.isNaN(op) && op <= 0) return true;
+      }
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return false;
+  };
+  const isVisibleElement = (el) => {
+    if (isHiddenBySelfOrAncestor(el)) return false;
     const rect = getBox(el);
     return rect.width > 0 && rect.height > 0;
   };
@@ -158,7 +233,7 @@ const RESOLVE_TARGET_SNIPPET = `
     }
     return { list: results };
   };
-  const findBySelector = (sel) => {
+  const findBySelector = (sel, actionHint) => {
     let list;
     try {
       list = typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll(sel)) : [];
@@ -173,11 +248,17 @@ const RESOLVE_TARGET_SNIPPET = `
       if (deep.invalidSelector) return deep;
       list = deep.list || [];
     }
-    if (!list || list.length === 0) return { el: null };
-    for (let i = 0; i < list.length; i += 1) {
-      if (isVisibleElement(list[i])) return { el: list[i] };
+    if (!list || list.length === 0) return { el: null, matchCount: 0 };
+    if (actionHint === "upload") {
+      const vis = list.filter((el) => isVisibleElement(el));
+      const pool = vis.length > 0 ? vis : list;
+      return { el: pool[0], matchCount: pool.length, matchedIndex: 0 };
     }
-    return { el: list[0] };
+    const hitPool = filterHitTestableCandidates(list);
+    if (hitPool.length > 0) return { el: hitPool[0], matchCount: hitPool.length, matchedIndex: 0 };
+    const vis = list.filter((el) => isVisibleElement(el));
+    if (vis.length > 0) return { el: vis[0], matchCount: vis.length, matchedIndex: 0 };
+    return { el: list[0], matchCount: list.length, matchedIndex: 0 };
   };
   const isContentEditableNode = (node) => {
     if (!node || node.nodeType !== 1) return false;
@@ -235,6 +316,22 @@ const RESOLVE_TARGET_SNIPPET = `
       const parent = getParent(el);
       const pStyle = parent && typeof window.getComputedStyle === "function" ? window.getComputedStyle(parent) : null;
       if (!pStyle || pStyle.cursor !== "pointer") return true;
+      // Leaf action element inside a table cell when the enclosing row/cell also sets cursor:pointer.
+      if (tag !== "TR" && tag !== "TD" && tag !== "TH" && tag !== "TABLE" && tag !== "TBODY") {
+        const kids = getChildren(el);
+        const hasChildWithText = kids.some((k) => normText(k.innerText || k.textContent || "") !== "");
+        if (!hasChildWithText) {
+          let anc = parent;
+          for (let d = 0; d < 8 && anc; d += 1) {
+            const aTag = (anc.tagName || "").toUpperCase();
+            if (aTag === "TD" || aTag === "TH") return true;
+            const aRole = typeof anc.getAttribute === "function" ? String(anc.getAttribute("role") || "").toLowerCase() : "";
+            if (aRole === "cell" || aRole === "gridcell") return true;
+            if (aTag === "TR" || aTag === "BODY" || aTag === "HTML") break;
+            anc = getParent(anc);
+          }
+        }
+      }
     }
     return false;
   };
@@ -348,26 +445,178 @@ const RESOLVE_TARGET_SNIPPET = `
     }
     return getBox(el);
   };
-  const pickClosestToAnchors = (candidates, anchors) => {
-    if (candidates.length === 0) return null;
-    if (!anchors || anchors.length === 0) return candidates[0];
-    let best = candidates[0];
-    let bestScore = Infinity;
-    for (let i = 0; i < candidates.length; i += 1) {
-      const cand = candidates[i];
-      const cb = controlBox(cand);
-      for (let j = 0; j < anchors.length; j += 1) {
-        const ab = getBox(anchors[j]);
-        const d = rectDist(cb, ab);
-        const cd = centerDist(cb, ab);
-        const score = d * 1000 + cd;
-        if (score < bestScore) {
-          bestScore = score;
-          best = cand;
-        }
+  const getElementRole = (el) => {
+    if (!el || el.nodeType !== 1) return "";
+    const explicit = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+    if (explicit !== "") return explicit;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "BUTTON") return "button";
+    if (tag === "A" && typeof el.hasAttribute === "function" && el.hasAttribute("href")) return "link";
+    if (tag === "TEXTAREA") return "textbox";
+    if (tag === "SELECT") return "combobox";
+    if (tag === "OPTION") return "option";
+    if (tag === "TR") return "row";
+    if (tag === "TD") return "cell";
+    if (tag === "TH") return "columnheader";
+    if (tag === "LI") return "listitem";
+    if (tag === "IMG") return "img";
+    if (/^H[1-6]$/.test(tag)) return "heading";
+    if (tag === "INPUT") {
+      const t = String(el.type || "text").toLowerCase();
+      if (t === "checkbox") return "checkbox";
+      if (t === "radio") return "radio";
+      if (t === "submit" || t === "button" || t === "reset" || t === "image") return "button";
+      if (t === "search") return "searchbox";
+      if (t === "number") return "spinbutton";
+      if (t === "range") return "slider";
+      if (t !== "hidden" && t !== "file") return "textbox";
+    }
+    if (isContentEditableNode(el)) return "textbox";
+    if (isInteractiveEl(el)) return "clickable";
+    return "";
+  };
+  const hitMatchesTarget = (hit, el) => {
+    if (!hit || !el) return false;
+    if (hit === el || isDescendantOf(hit, el)) return true;
+    if (isDescendantOf(el, hit)) {
+      const hTag = (hit.tagName || "").toUpperCase();
+      if (hTag === "BODY" || hTag === "HTML") return false;
+      const elBox = getBox(el);
+      const hitBox = getBox(hit);
+      const elArea = elBox.width * elBox.height;
+      const hitArea = hitBox.width * hitBox.height;
+      const elStyle = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+      if (elStyle && elStyle.pointerEvents === "none") return true;
+      if (elArea > 0 && hitArea > 0 && hitArea <= elArea * 2.5 && isInteractiveEl(hit)) return true;
+    }
+    return false;
+  };
+  const probeHitPoint = (el) => {
+    const box = getBox(el);
+    const cx = Math.round(box.cx);
+    const cy = Math.round(box.cy);
+    if (box.width <= 0 || box.height <= 0) {
+      return { hitTestable: false, occluded: true, hitChecked: false, x: cx, y: cy, inView: false, hitEl: null };
+    }
+    const vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 0;
+    const vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+    const inView = box.cx >= 0 && box.cy >= 0 && (vw === 0 || box.cx <= vw) && (vh === 0 || box.cy <= vh);
+    const hasEfp = typeof document.elementFromPoint === "function";
+    const hasEsfp = typeof document.elementsFromPoint === "function";
+    if (!hasEfp && !hasEsfp) {
+      return { hitTestable: true, occluded: false, hitChecked: false, x: cx, y: cy, inView, hitEl: null };
+    }
+    if (!inView) {
+      return { hitTestable: true, occluded: false, hitChecked: false, x: cx, y: cy, inView: false, hitEl: null };
+    }
+    const topAt = (px, py) => {
+      if (hasEfp) {
+        const direct = document.elementFromPoint(px, py);
+        if (direct) return direct;
+      }
+      if (hasEsfp) {
+        const stack = document.elementsFromPoint(px, py);
+        if (Array.isArray(stack) && stack.length > 0) return stack[0] || null;
+      }
+      return null;
+    };
+    const insetX = Math.min(box.width * 0.25, 12);
+    const insetY = Math.min(box.height * 0.25, 8);
+    const points = [
+      [box.cx, box.cy],
+      [box.left + insetX, box.cy],
+      [box.right - insetX, box.cy],
+      [box.cx, box.top + insetY],
+      [box.cx, box.bottom - insetY]
+    ];
+    let centerHit = null;
+    for (let i = 0; i < points.length; i += 1) {
+      const px = points[i][0];
+      const py = points[i][1];
+      if (px < 0 || py < 0 || (vw > 0 && px > vw) || (vh > 0 && py > vh)) continue;
+      const hit = topAt(px, py);
+      if (i === 0) centerHit = hit;
+      if (hitMatchesTarget(hit, el)) {
+        return {
+          hitTestable: true,
+          occluded: false,
+          hitChecked: true,
+          x: Math.round(px),
+          y: Math.round(py),
+          inView: true,
+          hitEl: hit
+        };
       }
     }
-    return best;
+    return {
+      hitTestable: false,
+      occluded: true,
+      hitChecked: true,
+      x: cx,
+      y: cy,
+      inView: true,
+      hitEl: centerHit
+    };
+  };
+  const sameRectApprox = (a, b) =>
+    Math.abs(a.left - b.left) <= 6 &&
+    Math.abs(a.top - b.top) <= 6 &&
+    Math.abs(a.width - b.width) <= 10 &&
+    Math.abs(a.height - b.height) <= 10;
+  const filterHitTestableCandidates = (candidates) => {
+    const visible = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const el = candidates[i];
+      if (!isVisibleElement(el)) continue;
+      const probe = probeHitPoint(el);
+      if (probe.hitChecked && probe.occluded) continue;
+      visible.push({ el, box: getBox(el), inFixed: isInFixedTableOverlay(el), inBody: isInTableBodyWrapper(el) });
+    }
+    if (visible.length <= 1) return visible.map((v) => v.el);
+    // Drop underlying table body clones overlapped by a fixed-column overlay clone (even when off-viewport).
+    const fixedItems = visible.filter((v) => v.inFixed);
+    if (fixedItems.length === 0) return visible.map((v) => v.el);
+    return visible
+      .filter((item) => {
+        if (!item.inBody || item.inFixed) return true;
+        return !fixedItems.some((f) => sameRectApprox(item.box, f.box));
+      })
+      .map((v) => v.el);
+  };
+  const rankByAnchors = (candidates, anchors) => {
+    if (!anchors || anchors.length === 0) return candidates;
+    return candidates
+      .map((cand, idx) => {
+        const cb = controlBox(cand);
+        let bestScore = Infinity;
+        for (let j = 0; j < anchors.length; j += 1) {
+          const ab = getBox(anchors[j]);
+          const d = rectDist(cb, ab);
+          const cd = centerDist(cb, ab);
+          const score = d * 1000 + cd;
+          if (score < bestScore) bestScore = score;
+        }
+        return { cand, idx, score: bestScore };
+      })
+      .sort((a, b) => (a.score !== b.score ? a.score - b.score : a.idx - b.idx))
+      .map((item) => item.cand);
+  };
+  const selectCandidate = (candidates, anchors, nth, actionHint) => {
+    const pool =
+      actionHint === "upload"
+        ? candidates
+        : filterHitTestableCandidates(candidates);
+    if (pool.length === 0) return { el: null, matchCount: 0 };
+    const ordered = rankByAnchors(pool, anchors);
+    const idx = typeof nth === "number" ? nth : 0;
+    if (idx < 0 || idx >= ordered.length) {
+      return { el: null, reason: "nth_out_of_range", matchCount: ordered.length, nth: idx };
+    }
+    return { el: ordered[idx], matchCount: ordered.length, matchedIndex: idx };
+  };
+  const pickClosestToAnchors = (candidates, anchors) => {
+    const ordered = rankByAnchors(candidates, anchors);
+    return ordered.length > 0 ? ordered[0] : null;
   };
   const shareTightContainer = (a, b) => {
     const ancestorsA = new Set();
@@ -406,29 +655,52 @@ const RESOLVE_TARGET_SNIPPET = `
     const hasLabel = typeof locator.label === "string" && locator.label.length > 0;
     const hasPlaceholder = typeof locator.placeholder === "string" && locator.placeholder.length > 0;
     const hasNear = typeof locator.near === "string" && locator.near.length > 0;
+    const hasRole = typeof locator.role === "string" && locator.role.length > 0;
+    const hasNth = typeof locator.nth === "number" && Number.isInteger(locator.nth) && locator.nth >= 0;
+    const nth = hasNth ? locator.nth : undefined;
+    const wantedRole = hasRole ? normLower(locator.role) : "";
+    const filterByRole = (list) => {
+      if (!hasRole) return list;
+      return list.filter((el) => getElementRole(el) === wantedRole);
+    };
 
-    // Fast path: plain CSS selector without any semantic/proximity locator.
-    if (hasSel && !hasText && !hasLabel && !hasPlaceholder && !hasNear) {
-      return findBySelector(locator.selector);
+    // Fast path: plain CSS selector without any semantic/proximity/role/nth locator.
+    if (hasSel && !hasText && !hasLabel && !hasPlaceholder && !hasNear && !hasRole && !hasNth) {
+      return findBySelector(locator.selector, actionHint);
     }
 
     const all = collectAllElements();
     let nearAnchors = null;
     if (hasNear) {
       const foundNear = findDeepestTextMatches(all, locator.near, false);
-      nearAnchors = foundNear.exact.length > 0 ? foundNear.exact : foundNear.partial;
+      const rawNear = foundNear.exact.length > 0 ? foundNear.exact : foundNear.partial;
+      const visibleNear = filterHitTestableCandidates(rawNear);
+      nearAnchors = visibleNear.length > 0 ? visibleNear : rawNear;
       if (nearAnchors.length === 0) return { el: null, detail: "near_not_found" };
     }
 
-    // Mode 1: CSS selector (+ optional near disambiguator)
+    // Mode 1: CSS selector (+ optional role / text / near / nth disambiguator)
     if (hasSel) {
       const deep = queryAllDeep(locator.selector);
       if (deep.invalidSelector) return deep;
-      const list = deep.list || [];
-      if (list.length === 0) return { el: null };
-      const visible = actionHint === "upload" ? list : list.filter((el) => isVisibleElement(el));
-      const pool = visible.length > 0 ? visible : list;
-      return { el: pickClosestToAnchors(pool, nearAnchors) };
+      let list = deep.list || [];
+      if (list.length === 0) return { el: null, matchCount: 0 };
+      if (hasRole) list = filterByRole(list);
+      if (hasText) {
+        const needle = normLower(locator.text);
+        const exact = list.filter((el) => normLower(elementText(el)) === needle);
+        list = exact.length > 0 ? exact : list.filter((el) => normLower(elementText(el)).includes(needle));
+      }
+      if (list.length === 0) return { el: null, matchCount: 0 };
+      if (actionHint === "upload") {
+        const vis = list.filter((el) => isVisibleElement(el));
+        return selectCandidate(vis.length > 0 ? vis : list, nearAnchors, nth, actionHint);
+      }
+      const selected = selectCandidate(list, nearAnchors, nth, actionHint);
+      if (selected.el || selected.reason === "nth_out_of_range") return selected;
+      // Fallback when all matches were hidden/off-screen and no nth was requested
+      if (!hasNth) return { el: list[0], matchCount: list.length, matchedIndex: 0 };
+      return selected;
     }
 
     // Mode 2: Semantic label (<label>, aria-label, aria-labelledby, or visual proximity <= 120px)
@@ -440,6 +712,7 @@ const RESOLVE_TARGET_SNIPPET = `
       const pushDirect = (el, exact) => {
         if (!el || seenDirect.has(el)) return;
         if (actionHint !== "upload" && !isVisibleElement(el)) return;
+        if (hasRole && getElementRole(el) !== wantedRole) return;
         seenDirect.add(el);
         if (exact) exactDirect.push(el);
         else partialDirect.push(el);
@@ -479,7 +752,7 @@ const RESOLVE_TARGET_SNIPPET = `
       }
       const directPool = exactDirect.length > 0 ? exactDirect : partialDirect;
       if (directPool.length > 0) {
-        return { el: pickClosestToAnchors(directPool, nearAnchors) };
+        return selectCandidate(directPool, nearAnchors, nth, actionHint);
       }
 
       // Visual proximity fallback for unlinked Vue/React form labels:
@@ -487,9 +760,9 @@ const RESOLVE_TARGET_SNIPPET = `
       const labelAnchors = (labelMatches.exact.length > 0 ? labelMatches.exact : labelMatches.partial)
         .filter((el) => !isEditableControl(el));
       if (labelAnchors.length > 0) {
-        const controls = collectCandidateControls(all, actionHint);
-        let bestEl = null;
-        let bestScore = Infinity;
+        const controls = filterByRole(collectCandidateControls(all, actionHint));
+        const scored = [];
+        const seenCtrl = new Map();
         for (let i = 0; i < labelAnchors.length; i += 1) {
           const anchor = labelAnchors[i];
           const lb = getBox(anchor);
@@ -526,15 +799,18 @@ const RESOLVE_TARGET_SNIPPET = `
               }
               score += minNear * 0.5;
             }
-            if (score < bestScore) {
-              bestScore = score;
-              bestEl = ctrl;
-            }
+            const prev = seenCtrl.get(ctrl);
+            if (prev === undefined || score < prev) seenCtrl.set(ctrl, score);
           }
         }
-        if (bestEl) return { el: bestEl };
+        for (const [ctrl, score] of seenCtrl.entries()) scored.push({ ctrl, score });
+        scored.sort((a, b) => a.score - b.score);
+        if (scored.length > 0) {
+          const ordered = scored.map((s) => s.ctrl);
+          return selectCandidate(ordered, null, nth, actionHint);
+        }
       }
-      return { el: null };
+      return { el: null, matchCount: 0 };
     }
 
     // Mode 3: Semantic placeholder ([placeholder], [data-placeholder], or custom SPA placeholder text)
@@ -545,6 +821,7 @@ const RESOLVE_TARGET_SNIPPET = `
       for (let i = 0; i < all.length; i += 1) {
         const el = all[i];
         if (!isVisibleElement(el)) continue;
+        if (hasRole && getElementRole(el) !== wantedRole) continue;
         const ph = typeof el.getAttribute === "function"
           ? normLower(el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || "")
           : "";
@@ -554,7 +831,7 @@ const RESOLVE_TARGET_SNIPPET = `
       }
       const attrPool = exactAttr.length > 0 ? exactAttr : partialAttr;
       if (attrPool.length > 0) {
-        return { el: pickClosestToAnchors(attrPool, nearAnchors) };
+        return selectCandidate(attrPool, nearAnchors, nth, actionHint);
       }
       const textFound = findDeepestTextMatches(all, locator.placeholder, false);
       const rawPool = textFound.exact.length > 0 ? textFound.exact : textFound.partial;
@@ -564,47 +841,78 @@ const RESOLVE_TARGET_SNIPPET = `
         for (let i = 0; i < rawPool.length; i += 1) {
           const target = promoteToClickable(rawPool[i]);
           if (target && !seen.has(target)) {
+            if (hasRole && getElementRole(target) !== wantedRole) continue;
             seen.add(target);
             promoted.push(target);
           }
         }
         if (actionHint === "fill" || actionHint === "type") {
           const editables = promoted.filter((el) => isEditableControl(el));
-          if (editables.length > 0) return { el: pickClosestToAnchors(editables, nearAnchors) };
+          if (editables.length > 0) return selectCandidate(editables, nearAnchors, nth, actionHint);
         }
-        return { el: pickClosestToAnchors(promoted, nearAnchors) };
+        return selectCandidate(promoted, nearAnchors, nth, actionHint);
       }
-      return { el: null };
+      return { el: null, matchCount: 0 };
     }
 
-    // Mode 4: Visible text match (exact preferred over substring; prefers clickable/interactive)
+    // Mode 4: Visible text match (exact preferred over substring; prefers clickable/interactive & topmost hit-testable)
     if (hasText) {
       const found = findDeepestTextMatches(all, locator.text, false);
       const rankPool = (list) => {
+        const hitFirst = filterHitTestableCandidates(list);
+        const source = hitFirst.length > 0 ? hitFirst : list;
         const interactive = [];
         const fallback = [];
         const seen = new Set();
-        for (let i = 0; i < list.length; i += 1) {
-          const target = promoteToClickable(list[i]);
-          if (!target || seen.has(target)) continue;
-          seen.add(target);
-          if (isInteractiveEl(target)) interactive.push(target);
-          else fallback.push(target);
+        for (let i = 0; i < source.length; i += 1) {
+          const rawEl = source[i];
+          const target = promoteToClickable(rawEl);
+          // Do not promote a table cell action span up to an entire <tr> row when the span itself is hit-testable.
+          const chosen =
+            target &&
+            target !== rawEl &&
+            ((target.tagName || "").toUpperCase() === "TR" ||
+              (typeof target.getAttribute === "function" && String(target.getAttribute("role") || "").toLowerCase() === "row"))
+              ? rawEl
+              : target;
+          if (!chosen || seen.has(chosen)) continue;
+          if (hasRole && getElementRole(chosen) !== wantedRole && getElementRole(rawEl) !== wantedRole) continue;
+          const finalEl = hasRole && getElementRole(chosen) !== wantedRole ? rawEl : chosen;
+          if (seen.has(finalEl)) continue;
+          seen.add(finalEl);
+          if (isInteractiveEl(finalEl)) interactive.push(finalEl);
+          else fallback.push(finalEl);
         }
         return interactive.length > 0 ? interactive : fallback;
       };
       const exactPool = rankPool(found.exact);
-      if (exactPool.length > 0) return { el: pickClosestToAnchors(exactPool, nearAnchors) };
+      if (exactPool.length > 0) return selectCandidate(exactPool, nearAnchors, nth, actionHint);
       const partialPool = rankPool(found.partial);
-      if (partialPool.length > 0) return { el: pickClosestToAnchors(partialPool, nearAnchors) };
-      return { el: null };
+      if (partialPool.length > 0) return selectCandidate(partialPool, nearAnchors, nth, actionHint);
+      return { el: null, matchCount: 0 };
+    }
+
+    // Mode 4.5: Semantic role locator (--role <role>, optionally combined with --near / --nth)
+    if (hasRole) {
+      const roleMatches = [];
+      for (let i = 0; i < all.length; i += 1) {
+        const el = all[i];
+        const tag = (el.tagName || "").toUpperCase();
+        if (tag === "HTML" || tag === "BODY" || tag === "HEAD" || tag === "SCRIPT" || tag === "STYLE") continue;
+        if (!isVisibleElement(el)) continue;
+        if (getElementRole(el) === wantedRole) roleMatches.push(el);
+      }
+      if (roleMatches.length > 0) {
+        return selectCandidate(roleMatches, nearAnchors, nth, actionHint);
+      }
+      return { el: null, matchCount: 0 };
     }
 
     // Mode 5: Proximity anchor only (--near "<text>")
     if (hasNear && nearAnchors) {
       const controls = collectCandidateControls(all, actionHint);
-      let bestEl = null;
-      let bestScore = Infinity;
+      const scored = [];
+      const seenCtrl = new Map();
       for (let i = 0; i < nearAnchors.length; i += 1) {
         const anchor = nearAnchors[i];
         const ab = getBox(anchor);
@@ -625,22 +933,30 @@ const RESOLVE_TARGET_SNIPPET = `
           if ((actionHint === "check" || actionHint === "uncheck") && isCheckboxLike(ctrl)) score -= 45;
           if ((actionHint === "fill" || actionHint === "type") && !isEditableControl(ctrl)) score += 200;
           if (actionHint === "upload" && isFileInputNode(ctrl)) score -= 80;
-          if (score < bestScore) {
-            bestScore = score;
-            bestEl = ctrl;
-          }
+          const prev = seenCtrl.get(ctrl);
+          if (prev === undefined || score < prev) seenCtrl.set(ctrl, score);
         }
       }
-      if (bestEl) return { el: bestEl };
+      for (const [ctrl, score] of seenCtrl.entries()) scored.push({ ctrl, score });
+      scored.sort((a, b) => a.score - b.score);
+      if (scored.length > 0) {
+        return selectCandidate(scored.map((s) => s.ctrl), null, nth, actionHint);
+      }
       // Fallback: if the anchor itself is inside a clickable container, promote it.
+      const promotedAnchors = [];
+      const seenP = new Set();
       for (let i = 0; i < nearAnchors.length; i += 1) {
         const promoted = promoteToClickable(nearAnchors[i]);
-        if (promoted && isInteractiveEl(promoted)) return { el: promoted };
+        if (promoted && isInteractiveEl(promoted) && !seenP.has(promoted)) {
+          seenP.add(promoted);
+          promotedAnchors.push(promoted);
+        }
       }
-      return { el: null };
+      if (promotedAnchors.length > 0) return selectCandidate(promotedAnchors, null, nth, actionHint);
+      return { el: null, matchCount: 0 };
     }
 
-    return { el: null };
+    return { el: null, matchCount: 0 };
   };
 `;
 
@@ -1042,6 +1358,9 @@ function buildLocatorPreamble(target: string | DomTargetLocator, actionHint: Dom
   const found = resolveTarget(locator, actionHint);
   if (found.invalidSelector) return { ok: false, reason: "invalid_selector", message: found.message };
   if (!found.el) {
+    if (found.reason === "nth_out_of_range") {
+      return { ok: false, reason: "nth_out_of_range", matchCount: found.matchCount || 0, nth: found.nth };
+    }
     const blockedChallenge = detectVisibleChallenge();
     if (blockedChallenge) return { ok: false, reason: "challenge_detected", challenge: blockedChallenge };
     return { ok: false, reason: "not_found" };
@@ -1112,7 +1431,112 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     const attr = typeof el.getAttribute === "function" ? el.getAttribute("contenteditable") : null;
     return attr === "" || attr === "true" || attr === "plaintext-only";
   };
+  const getClassStr = (el) => {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (typeof el.getAttribute === "function") {
+      const c = el.getAttribute("class");
+      return typeof c === "string" ? c : "";
+    }
+    return "";
+  };
+  const hasClassToken = (el, token) => {
+    const cls = getClassStr(el);
+    if (!cls) return false;
+    const parts = cls.split(/\\s+/);
+    for (let i = 0; i < parts.length; i += 1) {
+      if (parts[i] === token) return true;
+    }
+    return false;
+  };
+  const isDescendantOf = (child, ancestor) => {
+    if (!child || !ancestor || child === ancestor) return false;
+    let cur = getParent(child);
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = getParent(cur);
+    }
+    return false;
+  };
+  const isTableRowEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const t = (el.tagName || "").toUpperCase();
+    if (t === "TR") return true;
+    const r = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+    return r === "row";
+  };
+  const isTableCellEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const t = (el.tagName || "").toUpperCase();
+    if (t === "TD" || t === "TH") return true;
+    const r = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+    if (r === "cell" || r === "gridcell") return true;
+    const cls = getClassStr(el);
+    return /(?:^|\\s)(?:el-table__cell|ant-table-cell)(?:\\s|$)/.test(cls);
+  };
+  const isTableContainerEl = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const t = (el.tagName || "").toUpperCase();
+    if (t === "TR" || t === "TD" || t === "TH" || t === "TABLE" || t === "TBODY" || t === "THEAD") return true;
+    const r = typeof el.getAttribute === "function" ? String(el.getAttribute("role") || "").trim().toLowerCase() : "";
+    if (r === "row" || r === "cell" || r === "gridcell" || r === "table" || r === "grid" || r === "rowgroup") return true;
+    return false;
+  };
+  const findEnclosingTableCell = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 12) {
+      if (isTableCellEl(cur)) return cur;
+      if (isTableRowEl(cur) || cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return null;
+  };
+  const findEnclosingTableRow = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 16) {
+      if (isTableRowEl(cur)) return cur;
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return null;
+  };
+  const isInFixedColumnOverlay = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 16) {
+      const cls = getClassStr(cur);
+      if (
+        cls &&
+        /(?:^|\\s)(?:el-table__fixed|el-table__fixed-right|el-table__fixed-left|ant-table-fixed-right|ant-table-fixed-left|ant-table-cell-fix-right|ant-table-cell-fix-left)(?:\\s|$)/.test(
+          cls
+        )
+      ) {
+        return true;
+      }
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return false;
+  };
+  const isInTableBodyMain = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 16) {
+      const cls = getClassStr(cur);
+      if (cls && /(?:^|\\s)(?:el-table__body-wrapper|ant-table-body)(?:\\s|$)/.test(cls)) return true;
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParent(cur);
+      depth += 1;
+    }
+    return false;
+  };
   const isHiddenEl = (el, style, rect) => {
+    if (!el || el.isConnected === false) return true;
     if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) return true;
     if (style) {
       if (style.display === "none" || style.visibility === "hidden") return true;
@@ -1120,7 +1544,121 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       if (!Number.isNaN(op) && op <= 0) return true;
     }
     if (!rect || rect.width <= 0 || rect.height <= 0) return true;
+    let anc = getParent(el);
+    let depth = 0;
+    while (anc && depth < 24) {
+      if (typeof anc.hasAttribute === "function" && anc.hasAttribute("hidden")) return true;
+      const aTag = (anc.tagName || "").toUpperCase();
+      if ((aTag === "TD" || aTag === "TH") && hasClassToken(anc, "is-hidden")) return true;
+      const aStyle = getStyle(anc);
+      if (aStyle) {
+        if (aStyle.display === "none" || aStyle.visibility === "hidden") return true;
+        const aOp = parseFloat(aStyle.opacity || "1");
+        if (!Number.isNaN(aOp) && aOp <= 0) return true;
+      }
+      if (anc === document.body || anc === document.documentElement) break;
+      anc = getParent(anc);
+      depth += 1;
+    }
     return false;
+  };
+  const vw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 0;
+  const vh = window.innerHeight || (document.documentElement ? document.documentElement.clientHeight : 0) || 0;
+  const hasHitTestApi = typeof document.elementFromPoint === "function" || typeof document.elementsFromPoint === "function";
+  const topHitAt = (px, py) => {
+    if (typeof document.elementFromPoint === "function") {
+      const h = document.elementFromPoint(px, py);
+      if (h) return h;
+    }
+    if (typeof document.elementsFromPoint === "function") {
+      const list = document.elementsFromPoint(px, py);
+      if (Array.isArray(list) && list.length > 0) return list[0] || null;
+    }
+    return null;
+  };
+  const isOccludedInViewport = (el, box) => {
+    if (!hasHitTestApi) return false;
+    const cx = box.left + box.width / 2;
+    const cy = box.top + box.height / 2;
+    if (cx < 0 || cy < 0 || (vw > 0 && cx > vw) || (vh > 0 && cy > vh)) return false;
+    const insetX = Math.min(box.width * 0.25, 12);
+    const insetY = Math.min(box.height * 0.25, 8);
+    const pts = [
+      [cx, cy],
+      [box.left + insetX, cy],
+      [box.right - insetX, cy],
+      [cx, box.top + insetY],
+      [cx, box.bottom - insetY]
+    ];
+    for (let i = 0; i < pts.length; i += 1) {
+      const px = pts[i][0];
+      const py = pts[i][1];
+      if (px < 0 || py < 0 || (vw > 0 && px > vw) || (vh > 0 && py > vh)) continue;
+      const hit = topHitAt(px, py);
+      if (!hit) continue;
+      if (hit === el || isDescendantOf(hit, el)) return false;
+      if (isDescendantOf(el, hit)) {
+        const hTag = (hit.tagName || "").toUpperCase();
+        if (hTag !== "BODY" && hTag !== "HTML") {
+          const hr = typeof hit.getBoundingClientRect === "function" ? hit.getBoundingClientRect() : null;
+          const elArea = box.width * box.height;
+          const hitArea = hr ? hr.width * hr.height : 0;
+          const st = getStyle(el);
+          if ((st && st.pointerEvents === "none") || (elArea > 0 && hitArea > 0 && hitArea <= elArea * 2.5)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  const extractRowMeta = (el, ownName) => {
+    const row = findEnclosingTableRow(el);
+    if (!row) return null;
+    const rowParent = getParent(row);
+    let rowIndex = 0;
+    if (rowParent) {
+      const sibs = getChildren(rowParent).filter((c) => isTableRowEl(c));
+      const idx = sibs.indexOf(row);
+      if (idx >= 0) rowIndex = idx;
+    }
+    const cleanSummary = (raw) => {
+      let s = norm(raw);
+      if (!s) return "";
+      const own = norm(ownName);
+      if (own && s.toLowerCase() === own.toLowerCase()) return "";
+      if (own) {
+        const escaped = own.replace(/[.*+?^$()|[\\]\\\\]/g, "\\\\$&");
+        s = norm(s.replace(new RegExp(escaped, "gi"), " "));
+      }
+      return clip(s, 60);
+    };
+    let summary = cleanSummary(row.innerText || row.textContent || "");
+    if (!summary && isInFixedColumnOverlay(row)) {
+      let tableRoot = getParent(row);
+      let depth = 0;
+      while (tableRoot && depth < 12) {
+        const cls = getClassStr(tableRoot);
+        if (/(?:^|\\s)(?:el-table|ant-table|ant-table-wrapper)(?:\\s|$)/.test(cls)) break;
+        if (tableRoot === document.body || tableRoot === document.documentElement) {
+          tableRoot = null;
+          break;
+        }
+        tableRoot = getParent(tableRoot);
+        depth += 1;
+      }
+      if (tableRoot && typeof tableRoot.querySelectorAll === "function") {
+        try {
+          const mainRows = Array.from(
+            tableRoot.querySelectorAll('.el-table__body-wrapper tbody tr, .el-table__body-wrapper tr, .ant-table-body tbody tr, .ant-table-body tr')
+          );
+          if (rowIndex >= 0 && rowIndex < mainRows.length) {
+            summary = cleanSummary(mainRows[rowIndex].innerText || mainRows[rowIndex].textContent || "");
+          }
+        } catch {}
+      }
+    }
+    return { rowIndex, rowContext: summary };
   };
   const readAriaLabelledBy = (el) => {
     const ids = typeof el.getAttribute === "function" ? el.getAttribute("aria-labelledby") : null;
@@ -1242,7 +1780,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
 
   const all = [];
   const stack = [root];
-  const MAX_VISIT = 10000;
+  const MAX_VISIT = 15000;
   while (stack.length > 0 && all.length < MAX_VISIT) {
     const cur = stack.pop();
     if (!cur || cur.nodeType !== 1) continue;
@@ -1271,10 +1809,10 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
   }
 
   const selectedRects = new WeakMap();
-  const items = [];
+  const candidates = [];
   let seq = 0;
 
-  for (let i = 0; i < all.length && items.length < maxNodes; i += 1) {
+  for (let i = 0; i < all.length && candidates.length < maxNodes * 2; i += 1) {
     const el = all[i];
     const tag = (el.tagName || "").toUpperCase();
     if (SKIP_TAGS.has(tag)) continue;
@@ -1285,15 +1823,15 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
 
     if (isFileInput) {
       const hidden = isHiddenEl(el, style, rect);
-      const refId = "dom-" + (++seq);
-      try { el.setAttribute("data-any-ref", refId); } catch {}
       const name = extractName(el, true, hidden);
       const entry = {
-        refId,
+        el,
         role: "file-input",
         name,
         hidden,
-        tagName: tag
+        tagName: tag,
+        inFixed: false,
+        inBodyMain: false
       };
       if (rect && rect.width > 0 && rect.height > 0) {
         entry.rect = {
@@ -1303,7 +1841,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
           height: Math.round(rect.height)
         };
       }
-      items.push(entry);
+      candidates.push(entry);
       continue;
     }
 
@@ -1319,6 +1857,14 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       : "";
     const hasExplicitOnClick = typeof el.hasAttribute === "function" && el.hasAttribute("onclick");
     if (SVG_CHILD_TAGS.has(tag) && !hasExplicitOnClick && explicitRole === "") continue;
+    // Skip table structural wrappers (TABLE/THEAD/TBODY/TFOOT/TR) unless explicitly marked with an interactive role;
+    // CDP AXTree already exposes rows, and table-cell action elements inside cells are emitted individually.
+    if (
+      (tag === "TABLE" || tag === "THEAD" || tag === "TBODY" || tag === "TFOOT" || tag === "TR") &&
+      !(explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole))
+    ) {
+      continue;
+    }
 
     const parent = getParent(el);
     const editableSelf = isContentEditableEl(el);
@@ -1329,7 +1875,38 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     const hasNonInheritedPointer = !!(style && style.cursor === "pointer" && (!parentStyle || parentStyle.cursor !== "pointer"));
     const hasExplicitInteractiveRole = explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole);
 
-    if (!editableRoot && !hasNonInheritedPointer && !hasTabIndex && !hasExplicitOnClick && !hasExplicitInteractiveRole) continue;
+    const enclosingCell = findEnclosingTableCell(el);
+    const inTableCell = enclosingCell !== null && el !== enclosingCell;
+    const inFixed = isInFixedColumnOverlay(el);
+    const inBodyMain = isInTableBodyMain(el);
+
+    // Table-cell leaf action elements (e.g. ElementUI fixed-right <span>下载日志</span> inside a
+    // clickable <tr> or multi-action <div class="cell"> that also inherits cursor:pointer):
+    let hasTableCellPointerAction = false;
+    if (!hasNonInheritedPointer && inTableCell && style && style.cursor === "pointer") {
+      const ownT = readOwnText(el);
+      const kids = getChildren(el);
+      const textBearingKids = kids.filter((k) => readOwnText(k) !== "").length;
+      if (ownT !== "" && ownT.length <= 60 && textBearingKids === 0) {
+        const parentKidsWithText = parent ? getChildren(parent).filter((k) => readOwnText(k) !== "").length : 0;
+        const clsLower = getClassStr(el).toLowerCase();
+        const looksActionClass = /(?:btn|button|link|action|operate|op-|download|delete|edit|view|detail|click)/.test(clsLower);
+        if (parentKidsWithText >= 2 || inFixed || looksActionClass) {
+          hasTableCellPointerAction = true;
+        }
+      }
+    }
+
+    if (
+      !editableRoot &&
+      !hasNonInheritedPointer &&
+      !hasTableCellPointerAction &&
+      !hasTabIndex &&
+      !hasExplicitOnClick &&
+      !hasExplicitInteractiveRole
+    ) {
+      continue;
+    }
 
     const box = {
       left: rect.left,
@@ -1339,24 +1916,31 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       width: rect.width,
       height: rect.height
     };
-    const isDistinctControl = editableRoot || explicitRole !== "";
 
-    // 99% parent-bounds containment deduplication: prune redundant clickable
-    // wrappers nested >=99% inside an already-selected clickable ancestor.
+    // Occlusion / topmost hit-test guard: skip elements occluded by a higher-z-index layer
+    // (such as ElementUI .el-table__body-wrapper covered by .el-table__fixed-right).
+    if (isOccludedInViewport(el, box)) continue;
+
+    const isDistinctControl = editableRoot || explicitRole !== "" || hasTableCellPointerAction;
+
+    // 99% same-size parent-bounds containment deduplication: prune redundant clickable
+    // wrappers nested >=99% inside a similarly-sized already-selected clickable ancestor,
+    // without pruning small action spans inside large table rows/cells.
     if (!isDistinctControl) {
       const cArea = box.width * box.height;
       let redundant = false;
       let anc = parent;
       while (anc) {
         const pBox = selectedRects.get(anc);
-        if (pBox && cArea > 0) {
+        if (pBox && cArea > 0 && !isTableContainerEl(anc)) {
+          const pArea = pBox.width * pBox.height;
           const ix1 = Math.max(box.left, pBox.left);
           const iy1 = Math.max(box.top, pBox.top);
           const ix2 = Math.min(box.right, pBox.right);
           const iy2 = Math.min(box.bottom, pBox.bottom);
           const interW = Math.max(0, ix2 - ix1);
           const interH = Math.max(0, iy2 - iy1);
-          if ((interW * interH) / cArea >= 0.99) {
+          if ((interW * interH) / cArea >= 0.99 && pArea / cArea <= 1.25) {
             redundant = true;
             break;
           }
@@ -1366,8 +1950,6 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
       if (redundant) continue;
     }
 
-    const refId = "dom-" + (++seq);
-    try { el.setAttribute("data-any-ref", refId); } catch {}
     selectedRects.set(el, box);
 
     let role = "clickable";
@@ -1376,18 +1958,77 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number } = {
     else if (typeof el.getAttribute === "function" && el.getAttribute("aria-checked") !== null) role = "checkbox";
 
     const name = extractName(el, false, false);
-    const entry = {
-      refId,
+    const rowMeta = inTableCell || isTableCellEl(el) ? extractRowMeta(el, name) : null;
+    candidates.push({
+      el,
       role,
-      ...(name !== "" ? { name } : {}),
-      ...(editableRoot ? { editable: true } : {}),
+      name,
+      editable: editableRoot,
       rect: {
         x: Math.round(box.left),
         y: Math.round(box.top),
         width: Math.round(box.width),
         height: Math.round(box.height)
       },
-      tagName: tag
+      tagName: tag,
+      inTableCell: inTableCell || isTableCellEl(el),
+      ...(rowMeta !== null ? { rowIndex: rowMeta.rowIndex, rowContext: rowMeta.rowContext } : {}),
+      inFixed,
+      inBodyMain
+    });
+  }
+
+  // Drop off-viewport underlying main-table body clones overlapped by fixed-column overlay clones.
+  const fixedOverlayEntries = candidates.filter((c) => c.inFixed && c.rect);
+  const filtered = candidates.filter((c) => {
+    if (!c.inBodyMain || c.inFixed || !c.rect || fixedOverlayEntries.length === 0) return true;
+    return !fixedOverlayEntries.some(
+      (f) =>
+        f.rect &&
+        Math.abs(f.rect.x - c.rect.x) <= 6 &&
+        Math.abs(f.rect.y - c.rect.y) <= 6 &&
+        Math.abs(f.rect.width - c.rect.width) <= 10 &&
+        Math.abs(f.rect.height - c.rect.height) <= 10
+    );
+  });
+
+  // Count duplicate table-row action labels so identical buttons across rows receive concise row context.
+  const labelCounts = new Map();
+  for (let i = 0; i < filtered.length; i += 1) {
+    const key = norm(filtered[i].name || "").toLowerCase();
+    if (!key) continue;
+    labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+  }
+
+  const items = [];
+  for (let i = 0; i < filtered.length && items.length < maxNodes; i += 1) {
+    const cand = filtered[i];
+    const refId = "dom-" + (++seq);
+    try { cand.el.setAttribute("data-any-ref", refId); } catch {}
+    let finalName = cand.name || "";
+    const normKey = norm(finalName).toLowerCase();
+    if (
+      finalName !== "" &&
+      cand.inTableCell &&
+      typeof cand.rowIndex === "number" &&
+      (labelCounts.get(normKey) || 0) > 1
+    ) {
+      const suffix = cand.rowContext
+        ? " [row " + (cand.rowIndex + 1) + ": " + cand.rowContext + "]"
+        : " [row " + (cand.rowIndex + 1) + "]";
+      finalName = clip(finalName + suffix, 120);
+    }
+    const entry = {
+      refId,
+      role: cand.role,
+      ...(finalName !== "" ? { name: finalName } : {}),
+      ...(cand.editable ? { editable: true } : {}),
+      ...(cand.hidden ? { hidden: true } : {}),
+      ...(cand.rect ? { rect: cand.rect } : {}),
+      tagName: cand.tagName,
+      ...(cand.inTableCell ? { inTableCell: true } : {}),
+      ...(typeof cand.rowIndex === "number" ? { rowIndex: cand.rowIndex } : {}),
+      ...(cand.rowContext ? { rowContext: cand.rowContext } : {})
     };
     items.push(entry);
   }
@@ -1403,13 +2044,24 @@ export function buildSelectorLocateScript(
   return `() => {
 ${buildLocatorPreamble(target, actionHint)}
   ${SCROLL_AND_CENTER_SNIPPET}
-  const box = scrollAndCenter(found.el);
+  let probe = probeHitPoint(found.el);
+  if (!probe.inView || probe.occluded) {
+    scrollAndCenter(found.el);
+    probe = probeHitPoint(found.el);
+  }
+  const hitEl = probe.hitEl;
   return {
     ok: true,
-    x: box.x,
-    y: box.y,
-    inViewport: box.inViewport,
-    tagName: found.el.tagName || ""
+    x: probe.x,
+    y: probe.y,
+    inViewport: probe.inView,
+    hitTested: probe.hitChecked === true,
+    occluded: probe.occluded === true,
+    tagName: found.el.tagName || "",
+    text: elementText(found.el).slice(0, 120),
+    ...(hitEl ? { hitTagName: hitEl.tagName || "", hitText: elementText(hitEl).slice(0, 120) } : {}),
+    ...(typeof found.matchCount === "number" ? { matchCount: found.matchCount } : {}),
+    ...(typeof found.matchedIndex === "number" ? { matchedIndex: found.matchedIndex } : {})
   };
 }`;
 }

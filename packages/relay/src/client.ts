@@ -574,9 +574,18 @@ export class RemoteRelayClient {
       }
     }
     const hasStaged = Array.isArray(effectiveReq.stagedFiles) && effectiveReq.stagedFiles.length > 0;
+    const downloadBudgetMs =
+      effectiveReq.expectDownload === true
+        ? Math.min(60_000, Math.max(1, effectiveReq.downloadTimeoutMs ?? 15_000)) + 20_000
+        : 0;
+    const minTimeoutMs = Math.max(
+      this.timeoutMs,
+      hasStaged ? 60_000 : 0,
+      downloadBudgetMs
+    );
     const call: RemoteCallOptions =
-      hasStaged && effectiveReq.timeoutMs === undefined
-        ? { ...effectiveReq, timeoutMs: Math.max(this.timeoutMs, 60_000) }
+      effectiveReq.timeoutMs === undefined && minTimeoutMs > this.timeoutMs
+        ? { ...effectiveReq, timeoutMs: minTimeoutMs }
         : effectiveReq;
     const envelope = await this.requestEnvelope<ActResult>(host, "/v1/act", { ...effectiveReq, target }, call);
     return prefixActResultTargets(host, envelope);
@@ -609,13 +618,21 @@ export class RemoteRelayClient {
           Array.isArray((step.request as ActRequest).stagedFiles) &&
           ((step.request as ActRequest).stagedFiles?.length ?? 0) > 0
       );
-    const defaultBatchTimeout = batchTimeoutMs(stepCount);
+    const extraDownloadTimeoutMs = Array.isArray(effectiveReq.steps)
+      ? effectiveReq.steps.reduce((acc, step) => {
+          if (step.op !== "act" || step.request === undefined) return acc;
+          const actReq = step.request as ActRequest;
+          if (actReq.expectDownload !== true) return acc;
+          return acc + Math.min(60_000, Math.max(1, actReq.downloadTimeoutMs ?? 15_000));
+        }, 0)
+      : 0;
+    const defaultBatchTimeout = Math.min(180_000, batchTimeoutMs(stepCount) + extraDownloadTimeoutMs);
     const call: RemoteCallOptions = {
       ...effectiveReq,
       timeoutMs:
         effectiveReq.timeoutMs ??
         (this.options.timeoutMs !== undefined
-          ? this.options.timeoutMs
+          ? Math.max(this.options.timeoutMs, extraDownloadTimeoutMs > 0 ? defaultBatchTimeout : 0)
           : hasStaged
             ? Math.max(defaultBatchTimeout, 60_000)
             : defaultBatchTimeout)

@@ -180,15 +180,40 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
           .string()
           .optional()
           .describe("Proximity anchor text to locate the nearest interactive control or disambiguate multiple matches"),
+        role: z
+          .string()
+          .optional()
+          .describe("Semantic ARIA role locator (e.g. button, link, menuitem, clickable) for browser actions"),
+        nth: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("0-based index selecting among visible, non-occluded locator matches (browser)"),
         url: z.string().optional().describe("URL for navigate/goto/open"),
         key: z.string().optional().describe("Key name for press (Enter, Tab, Escape, ...)"),
         direction: z.enum(["up", "down", "left", "right"]).optional().describe("Scroll direction"),
         amount: z.number().optional().describe("Scroll amount in pixels"),
-        x: z.number().finite().nonnegative().optional().describe("Window-relative logical x coordinate for click/right-click/scroll without a ref (requires foreground)"),
-        y: z.number().finite().nonnegative().optional().describe("Window-relative logical y coordinate for click/right-click/scroll without a ref (requires foreground)"),
+        x: z.number().finite().nonnegative().optional().describe("Window-relative logical x coordinate for click/right-click/scroll without a ref (requires foreground on desktop)"),
+        y: z.number().finite().nonnegative().optional().describe("Window-relative logical y coordinate for click/right-click/scroll without a ref (requires foreground on desktop)"),
         expression: z.string().optional().describe("JavaScript expression/script for eval"),
         paths: z.array(z.string()).optional().describe("File paths on the browser host for upload"),
         selector: z.string().optional().describe("Optional CSS selector for browser actions (click, dblclick, hover, focus, fill, type, select, check, uncheck, upload) when no snapshot ref is available"),
+        expectDownload: z
+          .boolean()
+          .optional()
+          .describe("When true on browser click/dblclick, monitor downloadDir for newly downloaded files and fail with download_not_triggered if none land"),
+        downloadDir: z
+          .string()
+          .optional()
+          .describe("Target download directory on the execution host (defaults to ~/Downloads on the execution host)"),
+        downloadTimeoutMs: z
+          .number()
+          .int()
+          .min(1)
+          .max(60_000)
+          .optional()
+          .describe("Download wait timeout in ms when expectDownload is true (default 15000, max 60000)"),
         foreground: z.boolean().optional().describe("Bring the target to the foreground when supported"),
         sessionId: z.string().optional().describe("Session lease id when the target is currently leased")
       }
@@ -202,6 +227,8 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         label: args.label,
         placeholder: args.placeholder,
         near: args.near,
+        role: args.role,
+        nth: args.nth,
         url: args.url,
         key: args.key,
         direction: args.direction,
@@ -211,6 +238,9 @@ export function createAnyMcpServer(router: AnyRouter, options: CreateAnyMcpServe
         expression: args.expression,
         paths: args.paths,
         selector: args.selector,
+        expectDownload: args.expectDownload,
+        downloadDir: args.downloadDir,
+        downloadTimeoutMs: args.downloadTimeoutMs,
         foreground: args.foreground,
         sessionId: args.sessionId
       };

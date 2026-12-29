@@ -416,12 +416,14 @@ Commands:
       Print the accessibility tree with @eN refs; --root limits to one subtree; --max-depth prunes deep subtrees; incremental treeDiff on repeat calls.
 
   act <target> <kind> [--ref @e1] [--x <n>] [--y <n>] [--text <text>] [--value <text>] [--match-text <text>]
-      [--label <label>] [--placeholder <text>] [--near <text>] [--url <url>] [--key <key>]
+      [--label <label>] [--placeholder <text>] [--near <text>] [--role <role>] [--nth <n>] [--url <url>] [--key <key>]
       [--direction up|down|left|right] [--amount <px>] [--expression <js>] [--file <path>]...
-      [--selector <css>] [--allow-eval] [--upload-dir <dir>]... [--foreground] [--json] [--mock]
+      [--selector <css>] [--expect-download] [--download-dir <dir>] [--download-timeout <ms>]
+      [--allow-eval] [--upload-dir <dir>]... [--foreground] [--json] [--mock]
       Atomic action: click, dblclick, right-click, type, fill, select, check, uncheck, press, key, scroll,
       navigate, goto, open, focus, hover, tab-open, tab-close, eval, upload.
-      Semantic locators (browser): --label, --placeholder, --near, --match-text (and --text on click/dblclick/hover/focus/check/uncheck/upload; on fill/type/select --text is input value, or pass --text <locator> --value <input>).
+      Semantic locators (browser): --label, --placeholder, --near, --role, --nth (0-based visible non-occluded match), --match-text (and --text on click/dblclick/hover/focus/check/uncheck/upload; on fill/type/select --text is input value, or pass --text <locator> --value <input>).
+      Download verification (browser click): --expect-download monitors --download-dir (default ~/Downloads on execution host) for --download-timeout ms (default 15000, max 60000) and fails with download_not_triggered if 0 files land.
 
   batch <target> (--steps '<json>' | --steps-file <path|->) [--post-snapshot final|none|each]
       [--session <id>] [--foreground] [--continue-on-error]
@@ -682,6 +684,8 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     { name: "label", type: "string" },
     { name: "placeholder", type: "string" },
     { name: "near", type: "string" },
+    { name: "role", type: "string" },
+    { name: "nth", type: "string" },
     { name: "url", type: "string" },
     { name: "key", type: "string" },
     { name: "direction", type: "string" },
@@ -691,6 +695,9 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     { name: "expression", type: "string" },
     { name: "file", type: "string" },
     { name: "selector", type: "string" },
+    { name: "expect-download", type: "boolean" },
+    { name: "download-dir", type: "string" },
+    { name: "download-timeout", type: "string" },
     { name: "allow-eval", type: "boolean" },
     { name: "upload-dir", type: "string" },
     { name: "foreground", type: "boolean" }
@@ -712,6 +719,24 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
   if (amountRaw !== undefined) {
     try {
       amount = parseInteger(amountRaw, "--amount");
+    } catch (error) {
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
+    }
+  }
+  let nth: number | undefined;
+  const nthRaw = getString(parsed, "nth");
+  if (nthRaw !== undefined) {
+    try {
+      nth = parseInteger(nthRaw, "--nth");
+    } catch (error) {
+      return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
+    }
+  }
+  let downloadTimeoutMs: number | undefined;
+  const downloadTimeoutRaw = getString(parsed, "download-timeout");
+  if (downloadTimeoutRaw !== undefined) {
+    try {
+      downloadTimeoutMs = parseInteger(downloadTimeoutRaw, "--download-timeout");
     } catch (error) {
       return finishError(io, errorEnvelope(new AnyError("invalid_argument", (error as Error).message).toPayload(), target), json);
     }
@@ -745,6 +770,9 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
     const label = getString(parsed, "label");
     const placeholder = getString(parsed, "placeholder");
     const near = getString(parsed, "near");
+    const role = getString(parsed, "role");
+    const expectDownload = getBool(parsed, "expect-download");
+    const downloadDir = getString(parsed, "download-dir");
     const isValueCarryingKind = kind === "fill" || kind === "type" || kind === "select";
     let text = rawText;
     let matchText = rawMatchText;
@@ -762,6 +790,8 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
       ...(label !== undefined ? { label } : {}),
       ...(placeholder !== undefined ? { placeholder } : {}),
       ...(near !== undefined ? { near } : {}),
+      ...(role !== undefined ? { role } : {}),
+      ...(nth !== undefined ? { nth } : {}),
       url: getString(parsed, "url"),
       key: getString(parsed, "key"),
       ...(direction !== undefined ? { direction: direction as "up" | "down" | "left" | "right" } : {}),
@@ -771,16 +801,30 @@ async function handleAct(io: CliIO, argv: string[]): Promise<number> {
       ...(expression !== undefined ? { expression } : {}),
       ...(files.length > 0 ? { paths: files } : {}),
       ...(selector !== undefined ? { selector } : {}),
+      ...(expectDownload ? { expectDownload: true } : {}),
+      ...(downloadDir !== undefined ? { downloadDir } : {}),
+      ...(downloadTimeoutMs !== undefined ? { downloadTimeoutMs } : {}),
       ...(parsed.flags.has("foreground") ? { foreground: getBool(parsed, "foreground") } : {}),
       sessionId: getString(parsed, "session")
     });
     return finishEnvelope(io, envelope, json, () => {
       if (envelope.ok && envelope.data) {
-        const data = envelope.data as { kind: string; ref?: string; message?: string; sideEffectDelivered: string; snapshot?: { refs?: Record<string, unknown>; text?: string } };
+        const data = envelope.data as {
+          kind: string;
+          ref?: string;
+          message?: string;
+          sideEffectDelivered: string;
+          downloads?: Array<{ filename: string; sizeBytes: number; state: string }>;
+          snapshot?: { refs?: Record<string, unknown>; text?: string };
+        };
         const refsUpdated = data.snapshot !== undefined && Object.keys(data.snapshot.refs ?? {}).length > 0;
+        const dlSummary =
+          Array.isArray(data.downloads) && data.downloads.length > 0
+            ? ` (downloaded: ${data.downloads.map((d) => `${d.filename} [${d.sizeBytes}B, ${d.state}]`).join(", ")})`
+            : "";
         emit(
           io,
-          `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})${refsUpdated ? " (refs updated)" : ""}`
+          `ok ${data.kind}${data.ref !== undefined ? ` ${data.ref}` : ""}: ${data.message ?? "done"} (sideEffectDelivered=${data.sideEffectDelivered})${dlSummary}${refsUpdated ? " (refs updated)" : ""}`
         );
       }
     });
