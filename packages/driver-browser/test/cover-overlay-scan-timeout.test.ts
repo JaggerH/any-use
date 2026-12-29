@@ -4,6 +4,7 @@ import {
   BrowserDriver,
   buildDomInteractiveScanScript,
   buildSelectorLocateScript,
+  buildSelectorPointerActionScript,
   type DomInteractiveCandidate,
   type McpToolCaller,
   type McpToolResult
@@ -64,6 +65,8 @@ interface MockEl {
   ownText: string;
   zIndex: number;
   scrollCalls: number;
+  clickCalls: number;
+  dispatchedEvents: string[];
   readonly textContent: string;
   readonly innerText: string;
   nextElementSibling: MockEl | null;
@@ -74,9 +77,12 @@ interface MockEl {
   hasAttribute(name: string): boolean;
   getBoundingClientRect(): MockRect;
   scrollIntoView(): void;
+  click(): void;
+  dispatchEvent(ev: { type?: string }): boolean;
   getRootNode(): unknown;
   closest(sel: string): MockEl | null;
   querySelectorAll(sel: string): MockEl[];
+  [extra: string]: unknown;
 }
 
 function makeRect(left: number, top: number, width: number, height: number): MockRect {
@@ -119,6 +125,7 @@ function createMediaMockDom(options: {
       pointerEvents?: string;
       backgroundImage?: string;
       zIndex?: number;
+      extraProps?: Record<string, unknown>;
     } = {}
   ): MockEl {
     const attrs = new Map<string, string>(Object.entries(opts.attrs ?? {}));
@@ -152,6 +159,8 @@ function createMediaMockDom(options: {
       ownText: opts.text ?? "",
       zIndex: opts.zIndex ?? 0,
       scrollCalls: 0,
+      clickCalls: 0,
+      dispatchedEvents: [],
       get textContent(): string {
         return [this.ownText, ...this.children.map((c) => c.textContent)]
           .filter((s) => s.length > 0)
@@ -198,6 +207,13 @@ function createMediaMockDom(options: {
           this.rect = makeRect(this.rect.left, 240, this.rect.width, this.rect.height);
         }
       },
+      click(): void {
+        this.clickCalls += 1;
+      },
+      dispatchEvent(ev: { type?: string }): boolean {
+        if (ev && typeof ev.type === "string") this.dispatchedEvents.push(ev.type);
+        return true;
+      },
       getRootNode(): unknown {
         return fakeDocument;
       },
@@ -219,7 +235,8 @@ function createMediaMockDom(options: {
         };
         walk(this.children);
         return out;
-      }
+      },
+      ...(opts.extraProps ?? {})
     };
     if (opts.parent) opts.parent.children.push(el);
     allElements.push(el);
@@ -666,6 +683,345 @@ describe("Generic clickable media/cover thumbnail overlay discovery in snapshot 
     expect(names).toContain("修改封面 · 00:15");
     expect(names).toContain("保存封面");
     expect(names).not.toContain("Background cover");
+  });
+
+  it("discovers display:none (0x0) hover-overlay trigger inside a non-pointer background-image cover card and clicks it cleanly via synthetic_dom_click", async () => {
+    const dom = createMediaMockDom({ viewportWidth: 1680, viewportHeight: 900 });
+
+    // Mirrors real SPA video cover editor:
+    // - Non-pointer background-image cover card containing a hidden preloader <img>
+    //   and a display:none (0x0 rect) cursor:pointer hover trigger <div><span>编辑封面</span></div>
+    // - Sibling AI recommendation card with a native <button>
+    const section = dom.makeEl("div", { parent: dom.body, className: "cover-section", rect: makeRect(403, 270, 720, 320) });
+    dom.makeEl("div", { parent: section, className: "section-title", text: "设置封面", rect: makeRect(403, 270, 80, 22) });
+    const descRow = dom.makeEl("div", { parent: section, rect: makeRect(403, 298, 520, 22) });
+    dom.makeEl("span", { parent: descRow, text: "默认截取第一帧作为封面。优质的封面会吸引更多人浏览笔记", rect: makeRect(403, 298, 380, 22) });
+    dom.makeEl("span", { parent: descRow, text: "优质封面示例", cursor: "pointer", rect: makeRect(789, 298, 84, 22) });
+
+    const row = dom.makeEl("div", { parent: section, className: "cover-row", rect: makeRect(403, 336, 720, 192) });
+    const coverCard = dom.makeEl("div", {
+      parent: row,
+      className: "cover-box",
+      cursor: "auto",
+      backgroundImage: 'url("blob:https://creator.example.com/frame-0")',
+      rect: makeRect(403, 336, 138, 192)
+    });
+    // Hidden preloader <img> inside the cover card must NOT be emitted
+    dom.makeEl("img", {
+      parent: coverCard,
+      display: "none",
+      rect: makeRect(0, 0, 0, 0)
+    });
+    // Hover-only trigger hidden via display:none (0x0 bounding rect before hover)
+    const editTrigger = dom.makeEl("div", {
+      parent: coverCard,
+      className: "operator-bar",
+      display: "none",
+      cursor: "pointer",
+      rect: makeRect(0, 0, 0, 0)
+    });
+    dom.makeEl("span", {
+      parent: editTrigger,
+      text: "编辑封面",
+      cursor: "pointer",
+      rect: makeRect(0, 0, 0, 0)
+    });
+
+    const aiCard = dom.makeEl("div", { parent: row, className: "ai-card", rect: makeRect(560, 336, 520, 192) });
+    dom.makeEl("h3", { parent: aiCard, text: "智能推荐封面", rect: makeRect(580, 356, 140, 24) });
+    dom.makeEl("button", { parent: aiCard, text: "一键生成", rect: makeRect(580, 440, 100, 36) });
+
+    const scanRes = dom.run<{ ok: boolean; items: DomInteractiveCandidate[] }>(
+      buildDomInteractiveScanScript({ maxNodes: 200 })
+    );
+    expect(scanRes.ok).toBe(true);
+
+    const editItem = scanRes.items.find((it) => it.name === "编辑封面");
+    expect(editItem).toBeDefined();
+    expect(editItem).toMatchObject({
+      role: "clickable",
+      name: "编辑封面",
+      tagName: "DIV",
+      rect: { x: 403, y: 336, width: 138, height: 192 }
+    });
+    // Stamped directly on the clickable display:none trigger, not the non-clickable card or duplicate inner span
+    expect(editTrigger.getAttribute("data-any-ref")).toBe(editItem?.refId);
+    expect(coverCard.getAttribute("data-any-ref")).toBeNull();
+    expect(scanRes.items.filter((it) => it.name === "编辑封面")).toHaveLength(1);
+    expect(scanRes.items.some((it) => it.tagName === "IMG")).toBe(false);
+
+    // End-to-end BrowserDriver.snapshot -i and click --ref on the display:none trigger:
+    // locate reports inViewport:false + hiddenByStyle:true -> clickByLocator skips click_at
+    // and executes synthetic_dom_click, hovering the visible cover card and firing el.click().
+    let clickAtCalls = 0;
+    const caller: McpToolCaller = async (name, args = {}) => {
+      if (name === "list_pages") {
+        return textResult("23: Creator Studio (https://creator.example.com/publish/update) [selected]", {
+          pages: [{ id: 23, title: "Creator Studio", url: "https://creator.example.com/publish/update", selected: true }]
+        });
+      }
+      if (name === "select_page") return textResult("{}");
+      if (name === "take_snapshot") {
+        return textResult(
+          'uid=1_0 RootWebArea "Creator Studio"\n' +
+          '  uid=1_1 StaticText "设置封面"\n' +
+          '  uid=1_2 button "一键生成"\n' +
+          '  uid=1_3 button "发布"'
+        );
+      }
+      if (name === "click_at") {
+        clickAtCalls += 1;
+        return textResult('uid=1_0 RootWebArea "Creator Studio"');
+      }
+      if (name === "evaluate_script") {
+        const fn = String(args.function ?? "");
+        const result = dom.run<unknown>(fn);
+        return jsonScriptResult(result);
+      }
+      return textResult("{}");
+    };
+
+    const driver = new BrowserDriver({ browser: "chrome", mcpToolCaller: caller });
+    const target = parseTarget("browser:chrome:23");
+    const snap = await driver.snapshot(target, { interactive: true, fullTree: true });
+    const editRefEntry = Object.entries(snap.refs).find(([, info]) => info.name === "编辑封面");
+    expect(editRefEntry).toBeDefined();
+
+    const actRes = await driver.act(target, {
+      kind: "click",
+      ref: editRefEntry?.[0],
+      skipPostSnapshot: true
+    });
+    expect(actRes.sideEffectDelivered).toBe("yes");
+    expect(actRes.data?.clickMethod).toBe("synthetic_dom_click");
+    expect(clickAtCalls).toBe(0);
+    expect(editTrigger.clickCalls).toBe(1);
+    expect(actRes.data?.x).toBe(472);
+    expect(actRes.data?.y).toBe(432);
+    await driver.close();
+  });
+
+  it("discovers visibility:hidden and opacity:0 pointer-events:none sibling overlays over <img> and uses synthetic_dom_click when occluded by style", async () => {
+    const dom = createMediaMockDom({ viewportWidth: 1280, viewportHeight: 800 });
+
+    // Pattern A: visibility:hidden sibling overlay over <img>
+    const cardA = dom.makeEl("div", { parent: dom.body, className: "thumb-card-a", rect: makeRect(40, 80, 150, 200) });
+    dom.makeEl("img", { parent: cardA, rect: makeRect(40, 80, 150, 200) });
+    const visHiddenBtn = dom.makeEl("div", {
+      parent: cardA,
+      visibility: "hidden",
+      cursor: "pointer",
+      text: "更换封面",
+      rect: makeRect(55, 220, 120, 36)
+    });
+
+    // Pattern B: opacity:0 + pointer-events:none sibling overlay over <img>
+    const cardB = dom.makeEl("div", { parent: dom.body, className: "thumb-card-b", rect: makeRect(240, 80, 150, 200) });
+    dom.makeEl("img", { parent: cardB, rect: makeRect(240, 80, 150, 200) });
+    const peNoneBtn = dom.makeEl("div", {
+      parent: cardB,
+      opacity: "0",
+      pointerEvents: "none",
+      cursor: "pointer",
+      text: "Change cover",
+      rect: makeRect(255, 220, 120, 36)
+    });
+
+    // Pattern C: display:none overlay on a card occluded by an open modal MUST remain suppressed
+    const cardC = dom.makeEl("div", {
+      parent: dom.body,
+      className: "thumb-card-c",
+      backgroundImage: 'url("https://cdn.example.com/c.jpg")',
+      rect: makeRect(520, 120, 150, 200),
+      zIndex: 1
+    });
+    dom.makeEl("div", {
+      parent: cardC,
+      display: "none",
+      cursor: "pointer",
+      text: "Hidden behind modal",
+      rect: makeRect(0, 0, 0, 0),
+      zIndex: 1
+    });
+    dom.makeEl("div", {
+      parent: dom.body,
+      className: "dialog-shell",
+      rect: makeRect(480, 60, 400, 360),
+      zIndex: 50
+    });
+
+    const scanRes = dom.run<{ ok: boolean; items: DomInteractiveCandidate[] }>(
+      buildDomInteractiveScanScript({ maxNodes: 200 })
+    );
+    expect(scanRes.ok).toBe(true);
+    const names = scanRes.items.map((it) => it.name);
+    expect(names).toContain("更换封面");
+    expect(names).toContain("Change cover");
+    expect(names).not.toContain("Hidden behind modal");
+
+    // Locate reports hiddenByStyle:true + occluded:true (hit went through to sibling <img>)
+    const locA = dom.run<{ ok: boolean; inViewport: boolean; occluded: boolean; hiddenByStyle?: boolean }>(
+      buildSelectorLocateScript({ selector: `[data-any-ref="${visHiddenBtn.getAttribute("data-any-ref")}"]` }, "click")
+    );
+    expect(locA.ok).toBe(true);
+    expect(locA.inViewport).toBe(true);
+    expect(locA.occluded).toBe(true);
+    expect(locA.hiddenByStyle).toBe(true);
+
+    const locB = dom.run<{ ok: boolean; inViewport: boolean; occluded: boolean; hiddenByStyle?: boolean }>(
+      buildSelectorLocateScript({ selector: `[data-any-ref="${peNoneBtn.getAttribute("data-any-ref")}"]` }, "click")
+    );
+    expect(locB.ok).toBe(true);
+    expect(locB.inViewport).toBe(true);
+    expect(locB.occluded).toBe(true);
+    expect(locB.hiddenByStyle).toBe(true);
+
+    // BrowserDriver click uses synthetic_dom_click instead of click_at onto the non-clickable <img>
+    let clickAtCalls = 0;
+    const caller: McpToolCaller = async (name, args = {}) => {
+      if (name === "list_pages") {
+        return textResult("24: Media Editor (https://creator.example.com/edit) [selected]", {
+          pages: [{ id: 24, title: "Media Editor", url: "https://creator.example.com/edit", selected: true }]
+        });
+      }
+      if (name === "select_page") return textResult("{}");
+      if (name === "click_at") {
+        clickAtCalls += 1;
+        return textResult('uid=1_0 RootWebArea "Media Editor"');
+      }
+      if (name === "evaluate_script") {
+        return jsonScriptResult(dom.run<unknown>(String(args.function ?? "")));
+      }
+      return textResult("{}");
+    };
+    const driver = new BrowserDriver({ browser: "chrome", mcpToolCaller: caller });
+    const res = await driver.act(parseTarget("browser:chrome:24"), {
+      kind: "click",
+      selector: `[data-any-ref="${peNoneBtn.getAttribute("data-any-ref")}"]`,
+      skipPostSnapshot: true
+    });
+    expect(res.data?.clickMethod).toBe("synthetic_dom_click");
+    expect(clickAtCalls).toBe(0);
+    expect(peNoneBtn.clickCalls).toBe(1);
+    await driver.close();
+  });
+
+  it("discovers Vue 3 (_vei.onClick) and React (__reactProps$.onClick) display:none hover triggers even when cursor:pointer is :hover-only, while rejecting static hidden badges, dropdown menus, and inactive-tab media cards", () => {
+    const dom = createMediaMockDom({ viewportWidth: 1280, viewportHeight: 800 });
+
+    // 1. Vue 3 :hover-only cursor:pointer (cursor is 'auto' before hover) + _vei.onClick
+    const vueCard = dom.makeEl("div", {
+      parent: dom.body,
+      backgroundImage: 'url("blob:https://creator.example.com/vue")',
+      rect: makeRect(40, 60, 144, 192)
+    });
+    const vueTrigger = dom.makeEl("div", {
+      parent: vueCard,
+      display: "none",
+      cursor: "auto",
+      text: "Vue编辑封面",
+      rect: makeRect(0, 0, 0, 0),
+      extraProps: { _vei: { onClick: () => {} } }
+    });
+
+    // 2. React :hover-only cursor:pointer + __reactProps$xyz.onClick
+    const reactCard = dom.makeEl("div", {
+      parent: dom.body,
+      rect: makeRect(220, 60, 144, 192)
+    });
+    dom.makeEl("img", { parent: reactCard, rect: makeRect(220, 60, 144, 192) });
+    const reactTrigger = dom.makeEl("div", {
+      parent: reactCard,
+      display: "none",
+      cursor: "auto",
+      text: "React edit cover",
+      rect: makeRect(0, 0, 0, 0),
+      extraProps: { __reactProps$abc123: { onClick: () => {} } }
+    });
+
+    // 3. Icon-only display:none hover trigger inside a media card falls back to section heading
+    const headingSection = dom.makeEl("div", { parent: dom.body, rect: makeRect(400, 40, 200, 240) });
+    dom.makeEl("h4", { parent: headingSection, text: "设置封面", rect: makeRect(400, 40, 100, 22) });
+    const iconCard = dom.makeEl("div", {
+      parent: headingSection,
+      backgroundImage: 'url("blob:https://creator.example.com/icon")',
+      rect: makeRect(400, 72, 144, 192)
+    });
+    const iconTrigger = dom.makeEl("div", {
+      parent: iconCard,
+      display: "none",
+      cursor: "pointer",
+      rect: makeRect(0, 0, 0, 0)
+    });
+    dom.makeEl("svg", { parent: iconTrigger, rect: makeRect(0, 0, 0, 0) });
+
+    // 4. NON-REGRESSION: Decorative static card with display:none status badge (no interactive signal)
+    const staticCard = dom.makeEl("div", { parent: dom.body, rect: makeRect(40, 320, 180, 200) });
+    dom.makeEl("img", { parent: staticCard, rect: makeRect(40, 320, 180, 200) });
+    dom.makeEl("div", {
+      parent: staticCard,
+      display: "none",
+      cursor: "auto",
+      text: "已售罄",
+      rect: makeRect(0, 0, 0, 0)
+    });
+
+    // 5. NON-REGRESSION: Hidden dropdown menu inside a header with a small avatar <img>
+    const header = dom.makeEl("div", { parent: dom.body, className: "top-header", rect: makeRect(0, 0, 1280, 56) });
+    dom.makeEl("img", { parent: header, className: "avatar", rect: makeRect(1200, 12, 32, 32) });
+    const dropdown = dom.makeEl("div", {
+      parent: header,
+      className: "dropdown-menu",
+      attrs: { role: "menu" },
+      display: "none",
+      rect: makeRect(0, 0, 0, 0)
+    });
+    dom.makeEl("div", {
+      parent: dropdown,
+      cursor: "pointer",
+      text: "退出登录",
+      rect: makeRect(0, 0, 0, 0)
+    });
+
+    // 6. NON-REGRESSION: Media card inside a display:none inactive tab panel
+    const hiddenTab = dom.makeEl("div", {
+      parent: dom.body,
+      className: "tab-pane",
+      display: "none",
+      rect: makeRect(0, 0, 0, 0)
+    });
+    const hiddenTabCard = dom.makeEl("div", {
+      parent: hiddenTab,
+      backgroundImage: 'url("https://cdn.example.com/tab.jpg")',
+      rect: makeRect(600, 320, 144, 192)
+    });
+    dom.makeEl("div", {
+      parent: hiddenTabCard,
+      display: "none",
+      cursor: "pointer",
+      text: "Inactive tab cover",
+      rect: makeRect(0, 0, 0, 0)
+    });
+
+    const scanRes = dom.run<{ ok: boolean; items: DomInteractiveCandidate[] }>(
+      buildDomInteractiveScanScript({ maxNodes: 200 })
+    );
+    expect(scanRes.ok).toBe(true);
+
+    const names = scanRes.items.map((it) => it.name);
+    expect(names).toEqual(["Vue编辑封面", "React edit cover", "设置封面"]);
+    expect(vueTrigger.getAttribute("data-any-ref")).toBe(scanRes.items[0]?.refId);
+    expect(reactTrigger.getAttribute("data-any-ref")).toBe(scanRes.items[1]?.refId);
+    expect(iconTrigger.getAttribute("data-any-ref")).toBe(scanRes.items[2]?.refId);
+
+    // Clicking the display:none trigger scrolls/hovers its visible media wrapper and fires el.click()
+    const clickRes = dom.run<{ ok: boolean; x: number; y: number }>(
+      buildSelectorPointerActionScript({ selector: `[data-any-ref="${vueTrigger.getAttribute("data-any-ref")}"]` }, "click")
+    );
+    expect(clickRes.ok).toBe(true);
+    expect(clickRes.x).toBe(112);
+    expect(clickRes.y).toBe(156);
+    expect(vueTrigger.clickCalls).toBe(1);
   });
 });
 

@@ -2487,7 +2487,8 @@ export class ChromeDevtoolsMcpUpstream {
         ...(num(located.matchCount) !== undefined ? { matchCount: num(located.matchCount) } : {}),
         ...(num(located.matchedIndex) !== undefined ? { matchedIndex: num(located.matchedIndex) } : {})
       };
-      if (inViewport && x !== undefined && y !== undefined && budget.remainingMs() > 0) {
+      const hiddenUnclickable = located.hiddenByStyle === true && located.occluded === true;
+      if (inViewport && !hiddenUnclickable && x !== undefined && y !== undefined && budget.remainingMs() > 0) {
         try {
           // Real trusted CDP mouse click (Input.dispatchMouseEvent, isTrusted: true,
           // Blink user activation gesture, zero Page.bringToFront / focus steal).

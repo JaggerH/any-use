@@ -1875,14 +1875,14 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
       visited += 1;
       const ct = (cur.tagName || "").toUpperCase();
       if (SKIP_TAGS.has(ct) || SVG_CHILD_TAGS.has(ct)) continue;
+      const cst = getStyle(cur);
+      if (cst && (cst.display === "none" || cst.visibility === "hidden")) continue;
       if (ct === "INPUT" || ct === "TEXTAREA" || ct === "SELECT") {
         const inpType = ct === "INPUT" ? String(cur.type || "").toLowerCase() : "";
         if (inpType !== "file" && inpType !== "hidden") nestedControls += 1;
       } else if (ct === "BUTTON") {
         nestedControls += 1;
       }
-      const cst = getStyle(cur);
-      if (cst && (cst.display === "none" || cst.visibility === "hidden")) continue;
       const cr = typeof cur.getBoundingClientRect === "function" ? cur.getBoundingClientRect() : null;
       const cVisible = cr && cr.width >= 24 && cr.height >= 24;
       if (cVisible && (isMediaEl(cur) || (hasBackgroundImage(cst) && cr.width >= 40 && cr.height >= 40))) {
@@ -1901,25 +1901,95 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
     }
     if (!mediaEl) return null;
     if (nestedControls >= 2) return null;
-    if (cArea > 400000 && mediaArea / cArea < 0.35) return null;
-    if (mediaArea / cArea < 0.15 && (box.width > 480 || box.height > 480)) return null;
-    return { mediaEl, mediaCount, altText };
+    const mediaRatio = mediaArea / cArea;
+    if (cArea > 400000 && mediaRatio < 0.35) return null;
+    if (mediaRatio < 0.15 && (box.width > 480 || box.height > 480)) return null;
+    return { mediaEl, mediaCount, altText, mediaRatio };
   };
-  const findVisibleMediaWrapperForOpacityOverlay = (el, style, rect) => {
+  const NON_OVERLAY_HIDDEN_ROLES = new Set([
+    "menu", "menubar", "listbox", "dialog", "alertdialog", "tooltip", "tabpanel"
+  ]);
+  const NON_OVERLAY_HIDDEN_CLASS_RE =
+    /(?:^|[\\s_-])(dropdown|popover|popper|tooltip|modal|dialog|drawer|menu-list|select-dropdown|cascader)(?:$|[\\s_-])/i;
+  const isNodeHiddenOrCollapsed = (node, st, r) => {
+    if (!node || node.isConnected === false) return true;
+    if (typeof node.hasAttribute === "function" && node.hasAttribute("hidden")) return true;
+    const t = (node.tagName || "").toUpperCase();
+    if ((t === "TD" || t === "TH") && hasClassToken(node, "is-hidden")) return true;
+    if (st) {
+      if (st.display === "none" || st.visibility === "hidden") return true;
+      const op = parseFloat(st.opacity || "1");
+      if (!Number.isNaN(op) && op <= 0) return true;
+    }
+    if (!r || r.width <= 0 || r.height <= 0) return true;
+    return false;
+  };
+  const isDisallowedHiddenOverlayNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    const r = typeof node.getAttribute === "function"
+      ? String(node.getAttribute("role") || "").trim().toLowerCase()
+      : "";
+    if (r !== "" && NON_OVERLAY_HIDDEN_ROLES.has(r)) return true;
+    const cls = getClassStr(node);
+    return cls !== "" && NON_OVERLAY_HIDDEN_CLASS_RE.test(cls);
+  };
+  const hasJsClickHandler = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (typeof el.onclick === "function") return true;
+    try {
+      const vei = el._vei;
+      if (vei && typeof vei === "object") {
+        if (typeof vei.onClick === "function" || typeof vei.onClickCapture === "function") return true;
+      }
+      const keys = Object.keys(el);
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        if (k.startsWith("__reactProps$")) {
+          const props = el[k];
+          if (
+            props &&
+            typeof props === "object" &&
+            (typeof props.onClick === "function" || typeof props.onClickCapture === "function")
+          ) {
+            return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  };
+  const findVisibleMediaWrapperForHoverOverlay = (el, style, rect) => {
     if (!el || el.isConnected === false) return null;
     if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) return null;
-    if (!rect || rect.width < 16 || rect.height < 16) return null;
-    if (style && (style.display === "none" || style.visibility === "hidden")) return null;
-    let sawZeroOpacity = false;
-    let highestZeroDepth = -1;
-    if (style) {
-      const op = parseFloat(style.opacity || "1");
-      if (!Number.isNaN(op) && op <= 0) {
-        sawZeroOpacity = true;
-        highestZeroDepth = 0;
-      }
+    const elTag = (el.tagName || "").toUpperCase();
+    if (
+      SKIP_TAGS.has(elTag) ||
+      SVG_CHILD_TAGS.has(elTag) ||
+      elTag === "INPUT" ||
+      elTag === "SELECT" ||
+      elTag === "TEXTAREA" ||
+      elTag === "OPTION" ||
+      elTag === "IMG" ||
+      elTag === "VIDEO" ||
+      elTag === "CANVAS"
+    ) {
+      return null;
+    }
+    if (isDisallowedHiddenOverlayNode(el)) return null;
+    const hasPositiveRect = !!(rect && rect.width > 0 && rect.height > 0);
+    // Reject tiny non-zero spacers / 1x1 tracking pixels; allow 0x0 elements because
+    // display:none hover overlays always report a 0x0 bounding rect until :hover / v-show.
+    if (hasPositiveRect && (rect.width < 16 || rect.height < 16)) return null;
+
+    let sawHidden = false;
+    let highestHiddenDepth = -1;
+    if (isNodeHiddenOrCollapsed(el, style, rect)) {
+      sawHidden = true;
+      highestHiddenDepth = 0;
     }
     let visAnc = null;
+    let visBox = null;
+    let visMedia = null;
     let cur = getParent(el);
     let depth = 1;
     while (cur && depth <= 24) {
@@ -1927,45 +1997,53 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
       const cTag = (cur.tagName || "").toUpperCase();
       if ((cTag === "TD" || cTag === "TH") && hasClassToken(cur, "is-hidden")) return null;
       const cStyle = getStyle(cur);
-      if (cStyle) {
-        if (cStyle.display === "none" || cStyle.visibility === "hidden") return null;
-        const cOp = parseFloat(cStyle.opacity || "1");
-        if (!Number.isNaN(cOp) && cOp <= 0) {
-          sawZeroOpacity = true;
-          highestZeroDepth = depth;
-          visAnc = null;
-        } else if (sawZeroOpacity && visAnc === null && highestZeroDepth <= 3 && depth <= 4) {
-          if (cur !== document.body && cur !== document.documentElement) {
-            visAnc = cur;
-          }
+      const cRect = typeof cur.getBoundingClientRect === "function" ? cur.getBoundingClientRect() : null;
+      const curHidden = isNodeHiddenOrCollapsed(cur, cStyle, cRect);
+      if (curHidden) {
+        if (visAnc !== null) {
+          // An ancestor above the media wrapper is hidden (e.g. closed modal or inactive tab).
+          return null;
         }
-      } else if (sawZeroOpacity && visAnc === null && highestZeroDepth <= 3 && depth <= 4) {
-        if (cur !== document.body && cur !== document.documentElement) {
-          visAnc = cur;
+        if (isDisallowedHiddenOverlayNode(cur)) return null;
+        sawHidden = true;
+        highestHiddenDepth = depth;
+        if (highestHiddenDepth > 3) return null;
+      } else if (sawHidden && visAnc === null && highestHiddenDepth <= 3 && depth <= 4) {
+        if (cur !== document.body && cur !== document.documentElement && cRect && cRect.width >= 24 && cRect.height >= 24) {
+          const candBox = {
+            left: cRect.left,
+            top: cRect.top,
+            right: typeof cRect.right === "number" ? cRect.right : cRect.left + cRect.width,
+            bottom: typeof cRect.bottom === "number" ? cRect.bottom : cRect.top + cRect.height,
+            width: cRect.width,
+            height: cRect.height
+          };
+          const candMedia = findContainedMedia(cur, candBox);
+          if (candMedia !== null) {
+            visAnc = cur;
+            visBox = candBox;
+            visMedia = candMedia;
+          }
         }
       }
       if (cur === document.body || cur === document.documentElement) break;
       cur = getParent(cur);
       depth += 1;
     }
-    if (!sawZeroOpacity || highestZeroDepth > 3 || !visAnc) return null;
-    const vr = typeof visAnc.getBoundingClientRect === "function" ? visAnc.getBoundingClientRect() : null;
-    if (!vr || vr.width < 24 || vr.height < 24) return null;
-    const visBox = {
-      left: vr.left,
-      top: vr.top,
-      right: typeof vr.right === "number" ? vr.right : vr.left + vr.width,
-      bottom: typeof vr.bottom === "number" ? vr.bottom : vr.top + vr.height,
-      width: vr.width,
-      height: vr.height
-    };
-    if (findContainedMedia(visAnc, visBox) === null) return null;
-    const elRight = typeof rect.right === "number" ? rect.right : rect.left + rect.width;
-    const elBottom = typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height;
-    const iw = Math.max(0, Math.min(elRight, visBox.right) - Math.max(rect.left, visBox.left));
-    const ih = Math.max(0, Math.min(elBottom, visBox.bottom) - Math.max(rect.top, visBox.top));
-    if (iw * ih <= 0) return null;
-    return visAnc;
+    if (!sawHidden || highestHiddenDepth > 3 || !visAnc || !visBox || !visMedia) return null;
+    if (hasPositiveRect) {
+      const elRight = typeof rect.right === "number" ? rect.right : rect.left + rect.width;
+      const elBottom = typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height;
+      const iw = Math.max(0, Math.min(elRight, visBox.right) - Math.max(rect.left, visBox.left));
+      const ih = Math.max(0, Math.min(elBottom, visBox.bottom) - Math.max(rect.top, visBox.top));
+      if (iw * ih <= 0) return null;
+    } else {
+      // For display:none / 0x0 hover overlays, require a compact media-dominant card so
+      // hidden menus inside headers or page-wide wrappers with small avatars never match.
+      if (visBox.width < 48 || visBox.height < 48 || visBox.width > 900 || visBox.height > 900) return null;
+      if (typeof visMedia.mediaRatio === "number" && visMedia.mediaRatio < 0.25) return null;
+    }
+    return { wrapper: visAnc, wrapperBox: visBox, mediaInfo: visMedia, hasOwnBox: hasPositiveRect };
   };
   const isClippedByScrollParent = (el, box) => {
     if (!el || !box || box.width <= 0 || box.height <= 0) return false;
@@ -2429,7 +2507,7 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
     }
     return "";
   };
-  const extractName = (el, isFile, hidden, mediaInfo, box) => {
+  const extractName = (el, isFile, hidden, mediaInfo, box, headingAnchor) => {
     const aria = typeof el.getAttribute === "function" ? norm(el.getAttribute("aria-label") || "") : "";
     const labelled = norm(readAriaLabelledBy(el));
     const placeholder = typeof el.getAttribute === "function"
@@ -2459,10 +2537,10 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
       base = mediaInfo.altText;
     }
     if (!base && !isFile && mediaInfo) {
-      base = readPrecedingSectionHeading(el, box);
+      base = readPrecedingSectionHeading(headingAnchor || el, box);
     }
     if (!base) {
-      base = readNearbyLabel(el, isFile, !!mediaInfo);
+      base = readNearbyLabel(headingAnchor || el, isFile, !!mediaInfo);
     }
     if (!base && isFile && typeof el.getAttribute === "function") {
       base = norm(el.getAttribute("name") || el.getAttribute("accept") || "");
@@ -2584,16 +2662,17 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
       continue;
     }
 
-    let opacityOverlayWrapper = null;
+    let hoverOverlay = null;
     if (isHiddenEl(el, style, rect)) {
-      opacityOverlayWrapper = findVisibleMediaWrapperForOpacityOverlay(el, style, rect);
-      if (opacityOverlayWrapper === null) continue;
+      hoverOverlay = findVisibleMediaWrapperForHoverOverlay(el, style, rect);
+      if (hoverOverlay === null) continue;
     }
 
     // Skip standard visible native controls that CDP AXTree already exposes cleanly
-    // (keep opacity:0 hover-overlay native buttons/links over media cards since AXTree
-    // often hides them until :hover; mergeDomInteractiveNodes deduplicates if present).
-    if (opacityOverlayWrapper === null) {
+    // (keep hidden hover-overlay native buttons/links over media cards since AXTree
+    // omits display:none / visibility:hidden / opacity:0 triggers until :hover;
+    // mergeDomInteractiveNodes deduplicates if present).
+    if (hoverOverlay === null) {
       if (NATIVE_INTERACTIVE_TAGS.has(tag)) continue;
       if (tag === "INPUT") continue;
       if (tag === "A" && typeof el.hasAttribute === "function" && el.hasAttribute("href")) continue;
@@ -2683,9 +2762,10 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
       }
     }
 
-    const isOpacityHoverNativeTrigger =
-      opacityOverlayWrapper !== null &&
+    const isHoverOverlayNativeTrigger =
+      hoverOverlay !== null &&
       (tag === "BUTTON" || (tag === "A" && typeof el.hasAttribute === "function" && el.hasAttribute("href")));
+    const isHoverOverlayJsHandler = hoverOverlay !== null && hasJsClickHandler(el);
 
     if (
       !editableRoot &&
@@ -2694,14 +2774,15 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
       !hasTabIndex &&
       !hasExplicitOnClick &&
       !hasExplicitInteractiveRole &&
-      !isOpacityHoverNativeTrigger
+      !isHoverOverlayNativeTrigger &&
+      !isHoverOverlayJsHandler
     ) {
       continue;
     }
 
     // If an enclosing clickable media wrapper (or outer overlay) was already selected,
-    // do not emit duplicate inner opacity:0 hover-overlay elements.
-    if (opacityOverlayWrapper !== null) {
+    // do not emit duplicate inner hidden hover-overlay elements.
+    if (hoverOverlay !== null) {
       let alreadyCoveredByAncestor = false;
       let ancCheck = parent;
       while (ancCheck) {
@@ -2709,51 +2790,45 @@ export function buildDomInteractiveScanScript(options: { maxNodes?: number; quer
           alreadyCoveredByAncestor = true;
           break;
         }
-        if (ancCheck === opacityOverlayWrapper) break;
+        if (ancCheck === hoverOverlay.wrapper) break;
         ancCheck = getParent(ancCheck);
       }
       if (alreadyCoveredByAncestor) continue;
     }
 
-    const box = {
-      left: rect.left,
-      top: rect.top,
-      right: typeof rect.right === "number" ? rect.right : rect.left + rect.width,
-      bottom: typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height,
-      width: rect.width,
-      height: rect.height
-    };
+    const box = hoverOverlay !== null && !hoverOverlay.hasOwnBox
+      ? hoverOverlay.wrapperBox
+      : {
+          left: rect.left,
+          top: rect.top,
+          right: typeof rect.right === "number" ? rect.right : rect.left + rect.width,
+          bottom: typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height,
+          width: rect.width,
+          height: rect.height
+        };
+    const visibilityAnchor = hoverOverlay !== null ? hoverOverlay.wrapper : el;
+    const visibilityBox = hoverOverlay !== null ? hoverOverlay.wrapperBox : box;
 
     // Skip elements clipped completely outside a scrollable ancestor (e.g. horizontally scrolled
     // .el-table__body-wrapper cells hidden beneath .el-table__fixed-right).
-    if (isClippedByScrollParent(el, box)) continue;
+    if (isClippedByScrollParent(visibilityAnchor, visibilityBox)) continue;
 
     // Occlusion / topmost hit-test guard: skip elements occluded by a higher-z-index layer
-    // (such as ElementUI .el-table__body-wrapper covered by .el-table__fixed-right).
-    if (isOccludedInViewport(el, box)) continue;
+    // (such as ElementUI .el-table__body-wrapper covered by .el-table__fixed-right, or media
+    // cards behind an open modal). For hidden hover overlays (display:none / visibility:hidden /
+    // opacity:0 with pointer-events:none), test occlusion against the visible media wrapper.
+    if (isOccludedInViewport(visibilityAnchor, visibilityBox)) continue;
 
     let role = "clickable";
     if (editableRoot) role = "textbox";
     else if (explicitRole !== "" && KNOWN_INTERACTIVE_ROLES.has(explicitRole)) role = explicitRole;
-    else if (isOpacityHoverNativeTrigger) role = tag === "BUTTON" ? "button" : "link";
+    else if (isHoverOverlayNativeTrigger) role = tag === "BUTTON" ? "button" : "link";
     else if (typeof el.getAttribute === "function" && el.getAttribute("aria-checked") !== null) role = "checkbox";
 
-    const mediaInfo = opacityOverlayWrapper !== null
-      ? findContainedMedia(opacityOverlayWrapper, typeof opacityOverlayWrapper.getBoundingClientRect === "function"
-          ? (() => {
-              const wr = opacityOverlayWrapper.getBoundingClientRect();
-              return {
-                left: wr.left,
-                top: wr.top,
-                right: typeof wr.right === "number" ? wr.right : wr.left + wr.width,
-                bottom: typeof wr.bottom === "number" ? wr.bottom : wr.top + wr.height,
-                width: wr.width,
-                height: wr.height
-              };
-            })()
-          : box)
+    const mediaInfo = hoverOverlay !== null
+      ? hoverOverlay.mediaInfo
       : findContainedMedia(el, box);
-    const name = extractName(el, false, false, mediaInfo, box);
+    const name = extractName(el, false, false, mediaInfo, visibilityBox, visibilityAnchor);
     const normNameLower = norm(name).toLowerCase();
 
     // Prevent emitting duplicate inner text span when its enclosing action wrapper in the
@@ -2958,6 +3033,7 @@ ${buildLocatorPreamble(target, actionHint)}
     }
   }
   const hitEl = probe.hitEl;
+  const hiddenByStyle = isHiddenBySelfOrAncestor(targetEl);
   return {
     ok: true,
     x: probe.x,
@@ -2965,6 +3041,7 @@ ${buildLocatorPreamble(target, actionHint)}
     inViewport: probe.inView,
     hitTested: probe.hitChecked === true,
     occluded: probe.occluded === true,
+    ...(hiddenByStyle ? { hiddenByStyle: true } : {}),
     tagName: targetEl.tagName || "",
     text: elementText(targetEl).slice(0, 120),
     ...(hitEl ? { hitTagName: hitEl.tagName || "", hitText: elementText(hitEl).slice(0, 120) } : {}),
@@ -3022,18 +3099,35 @@ export function buildSelectorPointerActionScript(
       ? resolveInteractiveClickTarget(found.el)
       : { el: found.el, promotedToContainer: false };
   const el = resolvedTarget.el;
-  const box = scrollNearest(el);
+  let box = scrollNearest(el);
+  let hoverAncestor = null;
+  if (box.width <= 0 || box.height <= 0) {
+    let anc = el.parentElement;
+    for (let depth = 0; depth < 4 && anc; depth += 1) {
+      const aTag = (anc.tagName || "").toUpperCase();
+      if (aTag === "BODY" || aTag === "HTML") break;
+      const ar = typeof anc.getBoundingClientRect === "function" ? anc.getBoundingClientRect() : null;
+      if (ar && ar.width > 0 && ar.height > 0) {
+        hoverAncestor = anc;
+        box = scrollNearest(anc);
+        break;
+      }
+      anc = anc.parentElement;
+    }
+  }
   const commonInit = { bubbles: true, cancelable: true, composed: true, clientX: box.x, clientY: box.y };
-  const dispatchPointer = (type, bubbles = true) => {
+  const dispatchPointerOn = (node, type, bubbles = true) => {
     if (typeof PointerEvent === "function") {
-      try { el.dispatchEvent(new PointerEvent(type, { ...commonInit, bubbles, pointerType: "mouse", isPrimary: true })); } catch {}
+      try { node.dispatchEvent(new PointerEvent(type, { ...commonInit, bubbles, pointerType: "mouse", isPrimary: true })); } catch {}
     }
   };
-  const dispatchMouse = (type, detail = 1, bubbles = true) => {
+  const dispatchMouseOn = (node, type, detail = 1, bubbles = true) => {
     if (typeof MouseEvent === "function") {
-      try { el.dispatchEvent(new MouseEvent(type, { ...commonInit, bubbles, button: 0, buttons: type.includes("down") ? 1 : 0, detail })); } catch {}
+      try { node.dispatchEvent(new MouseEvent(type, { ...commonInit, bubbles, button: 0, buttons: type.includes("down") ? 1 : 0, detail })); } catch {}
     }
   };
+  const dispatchPointer = (type, bubbles = true) => dispatchPointerOn(el, type, bubbles);
+  const dispatchMouse = (type, detail = 1, bubbles = true) => dispatchMouseOn(el, type, detail, bubbles);
   if (action === "focus") {
     if (typeof el.focus === "function") {
       try { el.focus({ preventScroll: true }); } catch { el.focus(); }
@@ -3041,6 +3135,12 @@ export function buildSelectorPointerActionScript(
     return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
   }
   if (action === "hover") {
+    if (hoverAncestor) {
+      dispatchPointerOn(hoverAncestor, "pointerover", true);
+      dispatchPointerOn(hoverAncestor, "pointerenter", false);
+      dispatchMouseOn(hoverAncestor, "mouseover", 0, true);
+      dispatchMouseOn(hoverAncestor, "mouseenter", 0, false);
+    }
     dispatchPointer("pointerover", true);
     dispatchPointer("pointerenter", false);
     dispatchMouse("mouseover", 0, true);
@@ -3049,6 +3149,16 @@ export function buildSelectorPointerActionScript(
     return { ok: true, action, x: box.x, y: box.y, tagName: el.tagName || "", challenge: detectVisibleChallenge() };
   }
   const performClick = (detail) => {
+    // For display:none hover-overlay triggers inside a visible media wrapper, hover the
+    // visible ancestor first so frameworks listening to mouseenter/mouseover can react
+    // before the overlay click fires.
+    if (hoverAncestor) {
+      dispatchPointerOn(hoverAncestor, "pointerover", true);
+      dispatchPointerOn(hoverAncestor, "pointerenter", false);
+      dispatchMouseOn(hoverAncestor, "mouseover", 0, true);
+      dispatchMouseOn(hoverAncestor, "mouseenter", 0, false);
+      dispatchMouseOn(hoverAncestor, "mousemove", 0, true);
+    }
     // Dispatch hover/enter sequence before pointerdown/click so cascader/menu items
     // supporting either expandTrigger="hover" or expandTrigger="click" both respond.
     dispatchPointer("pointerover", true);
