@@ -348,20 +348,20 @@ describe("any-use CLI", () => {
     expect(humanWait.stdout()).toContain("wait satisfied in");
 
     const remote = createContext();
-    expect(await remote.run(["snapshot", "remote:cortana/browser:chrome:123", "--mock", "--json"])).toBe(0);
+    expect(await remote.run(["snapshot", "remote:relayA/browser:chrome:123", "--mock", "--json"])).toBe(0);
     const remoteEnv = parseJson(remote.stdout());
     expect(remoteEnv.ok).toBe(true);
     if (remoteEnv.ok) {
-      expect(remoteEnv.target).toBe("remote:cortana/browser:chrome:123");
+      expect(remoteEnv.target).toBe("remote:relayA/browser:chrome:123");
       expect(remoteEnv.snapshot?.text).toContain("Mock Shop");
     }
 
     const remoteAct = createContext();
-    expect(await remoteAct.run(["snapshot", "remote:cortana/browser:chrome:123", "--mock", "--json"])).toBe(0);
+    expect(await remoteAct.run(["snapshot", "remote:relayA/browser:chrome:123", "--mock", "--json"])).toBe(0);
     const remoteSnap = parseJson(remoteAct.stdout());
     if (!remoteSnap.ok) throw new Error("expected ok");
     expect(await remoteAct.run([
-      "act", "remote:cortana/browser:chrome:123", "click",
+      "act", "remote:relayA/browser:chrome:123", "click",
       "--ref", refFor(remoteSnap.snapshot, "Accept cookies"), "--mock", "--json"
     ])).toBe(0);
   });
@@ -676,10 +676,10 @@ describe("any-use CLI", () => {
     });
 
     const env = {
-      ANY_USE_RELAYS: JSON.stringify({ cortana: { url: "http://cortana:8766", token: "tok" } })
+      ANY_USE_RELAYS: JSON.stringify({ relayA: { url: "http://relayA:8766", token: "tok" } })
     };
     expect(resolveRelayConfig(env, ["peer=http://127.0.0.1:9000,token=abc"])).toEqual({
-      cortana: { url: "http://cortana:8766", token: "tok" },
+      relayA: { url: "http://relayA:8766", token: "tok" },
       peer: { url: "http://127.0.0.1:9000", token: "abc" }
     });
     expect(() => resolveRelayConfig({ ANY_USE_RELAYS: "{bad" })).toThrow();
@@ -769,11 +769,11 @@ describe("any-use CLI", () => {
           ios: fake("ios", caps({ upstream: "@mobilenext/mobile-mcp" }))
         },
         nodeVersion: "18.19.0",
-        assembly: { relays: { cortana: { url: "http://cortana.invalid:8766" } } },
+        assembly: { relays: { relayA: { url: "http://relayA.invalid:8766" } } },
         fetch: async (input) => {
           urls.push(String(input));
           return new Response(
-            JSON.stringify({ ok: true, host: "cortana", surfaces: ["browser", "desktop"], version: "0.1.0" }),
+            JSON.stringify({ ok: true, host: "relayA", surfaces: ["browser", "desktop"], version: "0.1.0" }),
             { status: 200, headers: { "content-type": "application/json" } }
           );
         }
@@ -799,10 +799,10 @@ describe("any-use CLI", () => {
     });
     expect(injected.data?.surfaces.android).toMatchObject({ status: "Ready", engine: "@mobilenext/mobile-mcp" });
     expect(injected.data?.surfaces.ios).toMatchObject({ status: "Ready", engine: "@mobilenext/mobile-mcp" });
-    expect(urls).toEqual(["http://cortana.invalid:8766/health"]);
-    expect(injected.data?.relays.cortana).toMatchObject({
-      host: "cortana",
-      url: "http://cortana.invalid:8766",
+    expect(urls).toEqual(["http://relayA.invalid:8766/health"]);
+    expect(injected.data?.relays.relayA).toMatchObject({
+      host: "relayA",
+      url: "http://relayA.invalid:8766",
       ok: true,
       status: "Healthy",
       version: "0.1.0",
@@ -812,7 +812,7 @@ describe("any-use CLI", () => {
     expect(table).toContain("any-use doctor 0.1.0");
     expect(table).toContain("Node v18.19.0 (>=20 required): Unsupported");
     expect(table).toMatch(/browser\s+Ready\s+chrome-devtools-mcp/);
-    expect(table).toContain("cortana  Healthy  http://cortana.invalid:8766");
+    expect(table).toContain("relayA  Healthy  http://relayA.invalid:8766");
     const missingTable = formatDoctorReport({
       version: "0.1.0",
       node: { version: "22.0.0", required: ">=20", ok: true },

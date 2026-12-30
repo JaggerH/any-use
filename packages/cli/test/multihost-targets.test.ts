@@ -116,30 +116,30 @@ describe("relays.json auto-load and multi-host targets", () => {
     const relay = await startMockRelay("s3cret");
     const ctx = createCliContext();
     writeRelaysFile(ctx.io.homeDir, {
-      cortana: { url: relay.url, token: "s3cret" }
+      relayA: { url: relay.url, token: "s3cret" }
     });
 
-    expect(await ctx.run(["targets", "--host", "cortana", "--mock", "--json"])).toBe(0);
+    expect(await ctx.run(["targets", "--host", "relayA", "--mock", "--json"])).toBe(0);
     const envelope = parseJson<{ targets: Array<{ target: string; surface: string }> }>(ctx.stdout());
     expect(envelope.ok).toBe(true);
     if (!envelope.ok) return;
     const targets = envelope.data?.targets.map((info) => info.target) ?? [];
-    expect(targets).toContain("remote:cortana/browser:chrome:1");
-    expect(targets).toContain("remote:cortana/desktop:window/101");
-    expect(targets.every((target) => target.startsWith("remote:cortana/"))).toBe(true);
+    expect(targets).toContain("remote:relayA/browser:chrome:1");
+    expect(targets).toContain("remote:relayA/desktop:window/101");
+    expect(targets.every((target) => target.startsWith("remote:relayA/"))).toBe(true);
   });
 
   it("prefixes remote:<host>/ on remote tab-open data.target", async () => {
     const relay = await startMockRelay("s3cret");
     const ctx = createCliContext();
     writeRelaysFile(ctx.io.homeDir, {
-      cortana: { url: relay.url, token: "s3cret" }
+      relayA: { url: relay.url, token: "s3cret" }
     });
 
     expect(
       await ctx.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "tab-open",
         "--url",
         "https://example.com/remote-tab",
@@ -154,7 +154,7 @@ describe("relays.json auto-load and multi-host targets", () => {
     if (!envelope.ok) return;
     expect(envelope.data?.data).toMatchObject({
       tabId: "3",
-      target: "remote:cortana/browser:chrome:3",
+      target: "remote:relayA/browser:chrome:3",
       url: "https://example.com/remote-tab"
     });
   });
@@ -165,10 +165,10 @@ describe("relays.json auto-load and multi-host targets", () => {
       env: { ANY_USE_RELAYS: JSON.stringify({ envhost: { url: relay.url, token: "s3cret" } }) }
     });
     writeRelaysFile(ctx.io.homeDir, {
-      cortana: { url: relay.url, token: "s3cret" }
+      relayA: { url: relay.url, token: "s3cret" }
     });
 
-    expect(await ctx.run(["targets", "--host", "cortana", "--mock", "--json"])).toBe(1);
+    expect(await ctx.run(["targets", "--host", "relayA", "--mock", "--json"])).toBe(1);
     const failed = parseJson(ctx.stdout());
     expect(failed.ok).toBe(false);
     if (!failed.ok) expect(failed.error.code).toBe("invalid_argument");
@@ -185,7 +185,7 @@ describe("relays.json auto-load and multi-host targets", () => {
     const relay = await startMockRelay("s3cret");
     const ctx = createCliContext();
     writeRelaysFile(ctx.io.homeDir, {
-      cortana: { url: relay.url, token: "s3cret" },
+      relayA: { url: relay.url, token: "s3cret" },
       offline: { url: "http://127.0.0.1:1", token: "nope" }
     });
 
@@ -198,7 +198,7 @@ describe("relays.json auto-load and multi-host targets", () => {
     if (!envelope.ok) return;
     const targets = envelope.data?.targets.map((info) => info.target) ?? [];
     expect(targets).toContain("browser:chrome:1");
-    expect(targets).toContain("remote:cortana/browser:chrome:1");
+    expect(targets).toContain("remote:relayA/browser:chrome:1");
     expect(targets.some((target) => target.startsWith("remote:offline/"))).toBe(false);
     expect(envelope.data?.unavailable?.["remote:offline"]).toMatchObject({
       code: "target_offline"
@@ -209,15 +209,15 @@ describe("relays.json auto-load and multi-host targets", () => {
     const relay = await startMockRelay("s3cret");
     const ctx = createCliContext();
     writeRelaysFile(ctx.io.homeDir, {
-      cortana: { url: relay.url, token: "s3cret" }
+      relayA: { url: relay.url, token: "s3cret" }
     });
     const router = new AnyRouter();
     registerDefaultDrivers(router, { env: {}, homeDir: ctx.io.homeDir });
     try {
-      const envelope = await router.targets({ host: "cortana", includeCapabilities: true });
+      const envelope = await router.targets({ host: "relayA", includeCapabilities: true });
       expect(envelope.ok).toBe(true);
       if (!envelope.ok) return;
-      expect(envelope.data?.targets.map((info) => info.target)).toContain("remote:cortana/browser:chrome:1");
+      expect(envelope.data?.targets.map((info) => info.target)).toContain("remote:relayA/browser:chrome:1");
     } finally {
       await router.close();
     }

@@ -389,7 +389,7 @@ describe("AnyRouter challengeWebhookUrl fire-and-forget notifier", () => {
     const router = new AnyRouter({
       now: () => now,
       challengeWebhookUrl: "https://hooks.example.com/challenge",
-      challengeWebhookHost: "cortana",
+      challengeWebhookHost: "relayA",
       challengeWebhookFetch: mockFetch
     });
     router.registerDriver(driver);
@@ -404,7 +404,7 @@ describe("AnyRouter challengeWebhookUrl fire-and-forget notifier", () => {
     expect(calls[0]?.body).toEqual({
       event: "challenge_detected",
       target: "browser:chrome:3",
-      host: "cortana",
+      host: "relayA",
       provider: "cloudflare_turnstile",
       signal: ".cf-turnstile",
       url: "https://target.example.com/checkout",

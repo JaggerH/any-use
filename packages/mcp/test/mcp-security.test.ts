@@ -182,7 +182,7 @@ describe("MCP default-safe eval/upload security", () => {
     });
     closers.push(() => relay.close());
 
-    const relayClient = new RemoteRelayClient({ hosts: { cortana: { baseUrl: relay.url } } });
+    const relayClient = new RemoteRelayClient({ hosts: { relayA: { baseUrl: relay.url } } });
     const proxy = new RemoteDriverProxy(relayClient);
     closers.push(async () => proxy.close());
 
@@ -249,7 +249,7 @@ describe("MCP default-safe eval/upload security", () => {
       await client.callTool({
         name: "any_act",
         arguments: {
-          target: "remote:cortana/browser:chrome:1",
+          target: "remote:relayA/browser:chrome:1",
           kind: "eval",
           expression: "document.title"
         }
@@ -263,7 +263,7 @@ describe("MCP default-safe eval/upload security", () => {
       await client.callTool({
         name: "any_act",
         arguments: {
-          target: "remote:cortana/browser:chrome:1",
+          target: "remote:relayA/browser:chrome:1",
           kind: "upload",
           selector: "#file-input",
           paths: [allowedRemoteFile]
@@ -279,7 +279,7 @@ describe("MCP default-safe eval/upload security", () => {
       await client.callTool({
         name: "any_act",
         arguments: {
-          target: "remote:cortana/browser:chrome:1",
+          target: "remote:relayA/browser:chrome:1",
           kind: "upload",
           selector: "#file-input",
           paths: [outsideRemoteFile]
@@ -295,10 +295,10 @@ describe("MCP default-safe eval/upload security", () => {
       await client.callTool({
         name: "any_act",
         arguments: {
-          target: "remote:cortana/browser:chrome:1",
+          target: "remote:relayA/browser:chrome:1",
           kind: "upload",
           selector: "#file-input",
-          paths: ["C:\\Users\\Jagger\\unlisted\\cover.png"]
+          paths: ["C:\\Users\\alice\\unlisted\\cover.png"]
         }
       })
     );

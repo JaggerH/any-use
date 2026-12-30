@@ -12,6 +12,8 @@ import type {
 export interface CloudflareChallengeAutomation extends ChallengeAutomation {
   clickAt(x: number, y: number): Promise<boolean>;
   waitForTurnstileToken(timeoutMs?: number): Promise<boolean>;
+  /** Optional accessibility-snapshot fallback for iframes in closed shadow DOM. */
+  clickTurnstileSnapshot?(timeoutMs?: number): Promise<boolean>;
 }
 
 export interface CloudflareChallengeSolverOptions {
@@ -22,6 +24,8 @@ export interface CloudflareChallengeSolverOptions {
   clickWaitMs?: number;
   /** Final wait after the click budget is exhausted. */
   verifyTimeoutMs?: number;
+  /** Time budget for finding/clicking an iframe hidden in a closed shadow root. */
+  snapshotClickWaitMs?: number;
   id?: string;
 }
 
@@ -106,6 +110,7 @@ export class CloudflareChallengeSolver implements ChallengeSolver {
   private initialWaitMs: number;
   private clickWaitMs: number;
   private verifyTimeoutMs: number;
+  private snapshotClickWaitMs: number;
 
   constructor(options: CloudflareChallengeSolverOptions) {
     this.id = options.id ?? "cloudflare";
@@ -113,11 +118,17 @@ export class CloudflareChallengeSolver implements ChallengeSolver {
     this.initialWaitMs = options.initialWaitMs ?? 900;
     this.clickWaitMs = options.clickWaitMs ?? 2_400;
     this.verifyTimeoutMs = options.verifyTimeoutMs ?? 8_000;
+    this.snapshotClickWaitMs = options.snapshotClickWaitMs ?? 12_000;
   }
 
   supports(context: ChallengeSolverContext): boolean {
     const provider = context.details.provider;
-    return provider === "cloudflare_turnstile";
+    if (provider === "cloudflare_turnstile") return true;
+    if (provider === "text_challenge") {
+      const clues = `${context.details.signal ?? ""} ${context.details.title ?? ""} ${context.details.url ?? ""}`;
+      return /验证您是真人|verify you are human|cloudflare|turnstile|请稍候|just a moment/i.test(clues);
+    }
+    return false;
   }
 
   private success(reason: string, data?: unknown): ChallengeSolverResult {
@@ -158,6 +169,23 @@ export class CloudflareChallengeSolver implements ChallengeSolver {
       if (refreshed !== null) points = collectClickPoints(refreshed);
     }
     if (points.length === 0) {
+      if (typeof this.automation.clickTurnstileSnapshot === "function") {
+        const clicked = await this.automation.clickTurnstileSnapshot(this.snapshotClickWaitMs).catch(() => false);
+        if (clicked) {
+          const attempts = [{ source: "snapshot-iframe", clicked: true }];
+          if (await this.automation.waitForTurnstileToken(this.verifyTimeoutMs)) {
+            return this.success("turnstile_token_ready", { attempts });
+          }
+          if (await this.automation.waitForClear(this.verifyTimeoutMs)) {
+            return this.success("challenge_cleared_after_click", { attempts });
+          }
+          return this.fail("cloudflare_interaction_incomplete", {
+            kind: context.details.provider,
+            signal: context.details.signal,
+            attempts
+          });
+        }
+      }
       if (await this.automation.waitForClear(this.verifyTimeoutMs)) {
         return this.success("challenge_cleared_without_click");
       }

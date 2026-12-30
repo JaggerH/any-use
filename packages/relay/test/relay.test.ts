@@ -139,12 +139,12 @@ describe("createRelayServer configuration and keep-alive", () => {
 
 describe("relay HTTP endpoints, auth and health", () => {
   it("serves unauthenticated /health with only non-sensitive metadata", async () => {
-    const running = await startLocal({ token: TOKEN, hostName: "cortana" });
+    const running = await startLocal({ token: TOKEN, hostName: "relayA" });
     const health = await fetchJson(`${running.url}/health`);
     expect(health.status).toBe(200);
     expect(health.body).toEqual({
       ok: true,
-      host: "cortana",
+      host: "relayA",
       surfaces: ["browser", "desktop"],
       version: "0.1.0"
     });
@@ -260,23 +260,23 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
       token: TOKEN,
       host: "127.0.0.1",
       port: 0,
-      hostName: "cortana-node",
+      hostName: "relayA-node",
       env: EMPTY_ENV
     });
     closers.push(() => running.close());
 
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
-    const remoteTarget = "remote:cortana/browser:chrome:1";
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
+    const remoteTarget = "remote:relayA/browser:chrome:1";
 
     // 0. health
-    const health = await client.health("cortana");
-    expect(health.host).toBe("cortana-node");
+    const health = await client.health("relayA");
+    expect(health.host).toBe("relayA-node");
     expect(health.surfaces).toContain("browser");
 
     // 1. targets
     const targetsEnvelope = expectOk(
-      await proxy.targets({ host: "cortana", surface: "browser", includeCapabilities: true })
+      await proxy.targets({ host: "relayA", surface: "browser", includeCapabilities: true })
     );
     expect(targetsEnvelope.data?.targets.map((target) => target.target)).toContain("browser:chrome:1");
     expect(targetsEnvelope.data?.capabilities?.browser?.snapshot).toBe(true);
@@ -380,7 +380,7 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
       expect(conflict.error.hint).toBeTruthy();
     }
 
-    const listed = expectOk(await proxy.session({ op: "list", host: "cortana" }));
+    const listed = expectOk(await proxy.session({ op: "list", host: "relayA" }));
     expect(listed.data?.leases?.some((lease) => lease.sessionId === "s_e2e")).toBe(true);
 
     const released = expectOk(await proxy.session({ op: "release", target: remoteTarget }));
@@ -397,9 +397,9 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     });
     closers.push(() => running.close());
 
-    const client = new RemoteRelayClient({ hosts: { cortana: running.url }, token: TOKEN });
+    const client = new RemoteRelayClient({ hosts: { relayA: running.url }, token: TOKEN });
     const proxy = new RemoteDriverProxy(client);
-    const snap = expectOk(await proxy.snapshot("remote:cortana/browser:chrome:1", { fullTree: true }));
+    const snap = expectOk(await proxy.snapshot("remote:relayA/browser:chrome:1", { fullTree: true }));
     expect(snap.target).toBe("browser:chrome:1");
 
     const nonRemote = await proxy.snapshot("browser:chrome:1");
@@ -424,8 +424,8 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     });
     closers.push(() => running.close());
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
-    const remoteTarget = "remote:cortana/browser:chrome:1";
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
+    const remoteTarget = "remote:relayA/browser:chrome:1";
 
     const directStale = await router.act("browser:chrome:1", { kind: "click", ref: "@e999" });
     const remoteStale = await proxy.act(remoteTarget, { kind: "click", ref: "@e999" });
@@ -460,7 +460,7 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
 
     // Auth failure via a wrong-token client preserves the server's 401 envelope fields.
     const wrongClient = new RemoteRelayClient({ baseUrl: running.url, token: "wrong-token" });
-    const wrongProxy = new RemoteDriverProxy(wrongClient, { host: "cortana" });
+    const wrongProxy = new RemoteDriverProxy(wrongClient, { host: "relayA" });
     const denied = await wrongProxy.snapshot(remoteTarget);
     expect(denied.ok).toBe(false);
     if (!denied.ok) {
@@ -481,8 +481,8 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     });
     closers.push(() => running.close());
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
-    const remoteTarget = "remote:cortana/desktop:app/Notes";
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
+    const remoteTarget = "remote:relayA/desktop:app/Notes";
 
     const acquired = expectOk(
       await proxy.session({
@@ -559,9 +559,9 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     });
     closers.push(() => running.close());
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
 
-    const remote = await proxy.act("remote:cortana/desktop:app/Notes", { kind: "click", ref: "@e1" });
+    const remote = await proxy.act("remote:relayA/desktop:app/Notes", { kind: "click", ref: "@e1" });
     expect(remote.ok).toBe(false);
     if (!remote.ok) {
       expect(remote.error).toEqual({
@@ -615,8 +615,8 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
   it("relays snapshot rootRef and act x/y coordinates unchanged", async () => {
     const running = await startLocal({ token: TOKEN });
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
-    const target = "remote:cortana/desktop:app/Notes";
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
+    const target = "remote:relayA/desktop:app/Notes";
 
     const snap = expectOk(await proxy.snapshot(target, { fullTree: true }));
     const saveRef = refFor(snap.snapshot, "Save");
@@ -681,15 +681,15 @@ describe("RemoteRelayClient + RemoteDriverProxy end-to-end", () => {
     });
     closers.push(() => running.close());
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
 
-    const bg = await proxy.screenshot("remote:cortana/browser:chrome:1", { format: "png" });
+    const bg = await proxy.screenshot("remote:relayA/browser:chrome:1", { format: "png" });
     expect(bg.ok).toBe(false);
     if (!bg.ok) expect(bg.error.code).toBe("background_unavailable");
     expect(received.at(-1)).toEqual({ foreground: undefined, annotate: undefined, format: "png" });
 
     const fg = expectOk(
-      await proxy.screenshot("remote:cortana/browser:chrome:1", { format: "png", foreground: true, annotate: true })
+      await proxy.screenshot("remote:relayA/browser:chrome:1", { format: "png", foreground: true, annotate: true })
     );
     expect(fg.data?.format).toBe("png");
     expect(received.at(-1)).toEqual({ foreground: true, annotate: true, format: "png" });

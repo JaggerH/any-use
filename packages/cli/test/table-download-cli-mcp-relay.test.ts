@@ -144,7 +144,7 @@ describe("CLI, MCP, and Relay end-to-end threading for --nth, --role, and --expe
 
     const okRes = await run([
       "act",
-      "remote:cortana/browser:chrome:1",
+      "remote:relayA/browser:chrome:1",
       "click",
       "--text",
       "下载日志",
@@ -158,7 +158,7 @@ describe("CLI, MCP, and Relay end-to-end threading for --nth, --role, and --expe
       "--download-timeout",
       "12000",
       "--relay",
-      `cortana=${relay.url},token=dl-secret`,
+      `relayA=${relay.url},token=dl-secret`,
       "--json"
     ]);
     expect(okRes.code).toBe(0);
@@ -182,7 +182,7 @@ describe("CLI, MCP, and Relay end-to-end threading for --nth, --role, and --expe
   });
 
   it("forwards nth, role, expectDownload over Relay, rejects unauthorized downloadDir, and preserves download_not_triggered", async () => {
-    const allowedDir = makeTmpDir("any-use-relay-allow-");
+    const allowedDir = makeTmpDir("any-use-relayAllow-");
     const forbiddenDir = makeTmpDir("any-use-relay-forbid-");
     const seen: ActRequest[] = [];
 
@@ -217,12 +217,12 @@ describe("CLI, MCP, and Relay end-to-end threading for --nth, --role, and --expe
     cleanups.push(() => relay.close());
 
     const client = new RemoteRelayClient({
-      hosts: { cortana: { baseUrl: relay.url, token: "tok" } }
+      hosts: { relayA: { baseUrl: relay.url, token: "tok" } }
     });
     cleanups.push(() => client.close());
 
     // 1. Unauthorized downloadDir rejected by Relay fail-closed with permission_denied
-    const denied = await client.act("cortana", "browser:chrome:1", {
+    const denied = await client.act("relayA", "browser:chrome:1", {
       kind: "click",
       text: "下载日志",
       expectDownload: true,
@@ -232,7 +232,7 @@ describe("CLI, MCP, and Relay end-to-end threading for --nth, --role, and --expe
     if (!denied.ok) expect(denied.error.code).toBe("permission_denied");
 
     // 2. download_not_triggered preserved faithfully across Relay HTTP envelope
-    const notTriggered = await client.act("cortana", "browser:chrome:1", {
+    const notTriggered = await client.act("relayA", "browser:chrome:1", {
       kind: "click",
       text: "下载日志",
       nth: 9,

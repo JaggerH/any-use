@@ -66,8 +66,8 @@ describe("Chrome remote-debugging approval", () => {
         "  - button \"拒绝\" [ref=@e2]"
       ].join("\n"),
       entries: [
-        { ref: "@e1", role: "button", name: "允许" },
-        { ref: "@e2", role: "button", name: "拒绝" }
+        { ref: "@e1", role: "按钮", name: "允许" },
+        { ref: "@e2", role: "按钮", name: "拒绝" }
       ]
     });
     const result = await approveChromeRemoteDebuggingOnce(driver);

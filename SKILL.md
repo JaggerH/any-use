@@ -27,7 +27,7 @@ targets  →  snapshot  →  act  →  wait  →  snapshot
 | Desktop | `desktop:app/Notes`, `desktop:window/101` |
 | Android | `android:<serial>` |
 | iOS | `ios:sim/<udid>`, `ios:device/<udid>` |
-| Remote relay | `remote:<host>/<innerTarget>` (e.g. `remote:cortana/browser:chrome:123`) |
+| Remote relay | `remote:<host>/<innerTarget>` (e.g. `remote:relayA/browser:chrome:123`) |
 
 ## Bundled official upstream engines (all four surfaces)
 
@@ -133,4 +133,65 @@ any-use snapshot browser:chrome:1 --mock --json
 - **Relay server**: `any-use relay serve --host 127.0.0.1 --port 8766 --token $ANY_USE_RELAY_TOKEN [--challenge-webhook https://...]` (use `--allow-insecure-localhost` only for tokenless loopback tests); health check `GET http://127.0.0.1:8766/health`. Set `ANY_USE_CHALLENGE_WEBHOOK` (or `--challenge-webhook <url>` on `relay serve` / `mcp`) to fire a non-blocking JSON POST (3s timeout, 30s per-target+url dedupe) whenever `challenge_detected` triggers.
 - **Challenge resolution**: set `ANY_USE_CHALLENGE_POLICY=auto` to enable the solver chain. Use `ANY_USE_DDDDOCR_URL=http://127.0.0.1:8767` with `python -m ddddocr api --host 127.0.0.1 --port 8767 --show-ad false`, or set `ANY_USE_DDDDOCR_AUTOSTART=1` to spawn the sidecar on demand. Add `ANY_USE_CHALLENGE_ARTIFACT_DIR=<dir>` for JSON evidence bundles and `ANY_USE_CHALLENGE_MAX_ATTEMPTS=2` to bound retries.
 - **Chrome remote-debugging approval**: Chrome 144+ `--autoConnect` shows a native "Allow remote debugging?" dialog. Set `ANY_USE_CHROME_AUTO_ALLOW_REMOTE_DEBUG=1` to let any-use's desktop driver detect that dialog and click Allow; the desktop driver needs OS accessibility permission. Alternatively start a dedicated Chrome with `--remote-debugging-port=9222 --user-data-dir=<dedicated profile>` and connect with `ANY_USE_CDP_URL`.
-- **Relay client routing**: `--relay cortana=http://cortana:8766,token=<secret>` (repeatable) or `ANY_USE_RELAYS='{"cortana":{"url":"http://cortana:8766","token":"<secret>"}}'`; then use `remote:cortana/browser:chrome:1`.
+- **Relay client routing**: `--relay relayA=http://relayA:8766,token=<secret>` (repeatable) or `ANY_USE_RELAYS='{"relayA":{"url":"http://relayA:8766","token":"<secret>"}}'`; then use `remote:relayA/browser:chrome:1`.
+
+## Challenge + remote-debugging troubleshooting playbook
+
+These are the diagnostic rules that actually resolved a looping Cloudflare /
+NopeCHA challenge and a Chrome remote-debugging approval dialog. Use them only
+in the opt-in `ANY_USE_CHALLENGE_POLICY=auto` / auto-approve setups described
+above; default `escalate` remains terminal.
+
+### Cloudflare / Turnstile
+
+- **Do not trust one snapshot taken during navigation.** A challenge pass may
+  briefly produce an empty DOM or an interstitial "stuck looping" alert before
+  the real page appears. Confirm final `title`, `url`, and page body before
+  claiming success.
+- A Chinese Cloudflare interstitial may be reported as `text_challenge`
+  (`title: 请稍候…`, text `正在进行安全验证` / `验证您是真人`) rather than
+  `cloudflare_turnstile`. The solver must accept both when the
+  clues point to Cloudflare/Turnstile.
+- **Closed shadow root:** `document.querySelectorAll("iframe")` cannot see the
+  Turnstile iframe. Use the accessibility snapshot (`take_snapshot`) to find
+  `Iframe "Widget containing a Cloudflare security challenge"` and, when
+  present, the inner checkbox (`checkbox "请验证您是真人"` / `"Verify you are
+  human"` / `"verify you are human"`).
+- **Click the checkbox, not the iframe center.** Clicking the iframe center can
+  start a verification cycle that reloads the challenge. Prefer the checkbox
+  uid; otherwise derive the widget box from the visible ancestor of the hidden
+  `input[name="cf-turnstile-response"]` and click its left/checkbox area
+  (about 30 px in, vertically centered).
+- For a hidden `cf-turnstile-response` input, detect the challenge even when
+  the title is only `请稍候…`; verify the page has really cleared by checking
+  the final URL/title, not only `waitForClear`.
+- Turn on `ANY_USE_CHALLENGE_CAPTURE=1` and
+  `ANY_USE_CHALLENGE_ARTIFACT_DIR=<dir>` to retain the evidence bundle and
+  `challengeResolution.attempts` for comparison.
+- If the challenge clears on a real Chrome profile but loops in headless/Xvfb,
+  treat that as an environment difference; retest on the real browser before
+  changing the solver logic.
+
+### Chrome remote-debugging approval
+
+- The "Allow remote debugging?" dialog is native browser UI, outside CDP and
+  page JavaScript; the browser driver cannot see or click it before it gets a
+  connection. Use the **desktop** driver on the machine that displays Chrome.
+- Set `ANY_USE_CHROME_AUTO_ALLOW_REMOTE_DEBUG=1` in the process that owns the
+  Chrome window (relay/CLI), not only in a client shell. The watcher is
+  event-driven: it starts on MCP connect/reconnect for a bounded window and
+  does not poll forever.
+- Desktop accessibility roles and labels are localized: match `button|按钮` and
+  `允许|Allow` (not just English `button`). The desktop snapshot of a browser
+  window may itself contain challenge-like page text, so the permission-dialog
+  scan uses the internal `skipChallengeCheck` opt-out; normal snapshots never
+  do.
+- Creating a new MCP process can show the prompt again. Keep a persistent
+  `relay serve` / MCP connection when possible. `ANY_USE_CDP_URL=ws://...` can
+  still hit approval mode; the desktop watcher covers that too.
+- Page IDs can change between separate one-shot MCP processes. Prefer a
+  persistent relay or re-list `targets` immediately before acting; never assume
+  a pageId captured in another process is still valid.
+- If you cannot use the desktop approval path, start a dedicated Chrome with
+  `--remote-debugging-port=9222 --user-data-dir=<dedicated-profile>` (Chrome
+  rejects the default data directory) and connect with `ANY_USE_CDP_URL`.

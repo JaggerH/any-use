@@ -115,7 +115,7 @@ any-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-e
 - Action kinds: `click`, `right-click`, `type` (append), `fill` (replace), `press`/`key`, `scroll`, `navigate`/`goto`/`open`, `focus`, `hover`, `tab-open` (`--url`), `tab-close`, `eval` (`--expression <js>`), `upload` (`--ref`/`--selector` + repeatable `--file <path>`).
 - Add `--session <id>` to target commands when a lease is held by your session.
 - Target commands accept `--cdp-url <url>` (or `ANY_USE_CDP_URL`) and `ANY_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser` for the browser driver (default prefers the persistent `chrome-devtools-mcp` stdio MCP; `agent-browser` is the fallback / explicit override).
-- Remote targets `remote:<host>/<innerTarget>` are routed with repeatable `--relay <host>=<url>[,token=<secret>]` or `ANY_USE_RELAYS` (JSON host map, e.g. `{"cortana":{"url":"http://cortana:8766","token":"..."}}`).
+- Remote targets `remote:<host>/<innerTarget>` are routed with repeatable `--relay <host>=<url>[,token=<secret>]` or `ANY_USE_RELAYS` (JSON host map, e.g. `{"relayA":{"url":"http://relayA:8766","token":"..."}}`).
 - Human verification still returns `challenge_detected` by default; set `ANY_USE_CHALLENGE_POLICY=auto` to enable the pluggable solver chain. The browser driver ships a ddddocr plugin (text captchas and slider gaps) via `ANY_USE_DDDDOCR_URL` pointing at `python -m ddddocr api`, or `ANY_USE_DDDDOCR_AUTOSTART=1` to start the sidecar on demand. Use `ANY_USE_CHALLENGE_ARTIFACT_DIR` for JSON evidence bundles and `ANY_USE_CHALLENGE_MAX_ATTEMPTS` to bound attempts. When a side-effectful action is not replayed after resolution, the driver returns `challenge_resolved`.
 
 ### Target URIs
@@ -126,7 +126,7 @@ any-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-e
 | Desktop | `desktop:app/<name>`, `desktop:window/<id>` |
 | Android | `android:<serial>` |
 | iOS | `ios:sim/<udid>`, `ios:device/<udid>` |
-| Remote | `remote:<host>/<innerTarget>` e.g. `remote:cortana/browser:chrome:123` |
+| Remote | `remote:<host>/<innerTarget>` e.g. `remote:relayA/browser:chrome:123` |
 
 ### `any-use doctor`
 
@@ -145,11 +145,11 @@ any-use relay serve --host 127.0.0.1 --port 8766 --token secret --mock
 any-use relay serve --host 127.0.0.1 --port 8766 --allow-insecure-localhost --mock
 ```
 
-Starts `@any-use/relay` (120s keep-alive, Bearer auth via `--token` or `ANY_USE_RELAY_TOKEN`, `POST /v1/{targets,snapshot,act,wait,screenshot,session}` and public `GET /health`, graceful `SIGINT`/`SIGTERM`). Clients then route with `--relay cortana=http://<host>:8766,token=...` or `ANY_USE_RELAYS`:
+Starts `@any-use/relay` (120s keep-alive, Bearer auth via `--token` or `ANY_USE_RELAY_TOKEN`, `POST /v1/{targets,snapshot,act,wait,screenshot,session}` and public `GET /health`, graceful `SIGINT`/`SIGTERM`). Clients then route with `--relay relayA=http://<host>:8766,token=...` or `ANY_USE_RELAYS`:
 
 ```bash
-node packages/cli/dist/bin.js snapshot remote:cortana/browser:chrome:1 --json
-node packages/cli/dist/bin.js act remote:cortana/desktop:app/Notes right-click --ref @e1 --json
+node packages/cli/dist/bin.js snapshot remote:relayA/browser:chrome:1 --json
+node packages/cli/dist/bin.js act remote:relayA/desktop:app/Notes right-click --ref @e1 --json
 ```
 
 `--allow-insecure-localhost` permits tokenless binds only on `127.0.0.1`/`::1` for local testing.

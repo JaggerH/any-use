@@ -25,14 +25,14 @@ describe("target URIs", () => {
   });
 
   it("parses remote-prefixed targets", () => {
-    const parsed = parseTarget("remote:cortana/browser:chrome:123");
+    const parsed = parseTarget("remote:relayA/browser:chrome:123");
     expect(parsed).toMatchObject({
       surface: "browser",
       browser: "chrome",
       tabId: "123",
-      remote: "cortana"
+      remote: "relayA"
     });
-    expect(formatTarget(parsed)).toBe("remote:cortana/browser:chrome:123");
+    expect(formatTarget(parsed)).toBe("remote:relayA/browser:chrome:123");
 
     const desktop = parseTarget("remote:edge-box-1.host/desktop:app/Notes");
     expect(desktop).toMatchObject({ surface: "desktop", kind: "app", id: "Notes", remote: "edge-box-1.host" });

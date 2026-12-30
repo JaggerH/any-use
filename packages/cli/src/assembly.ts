@@ -109,7 +109,7 @@ function normalizeRelayUrl(raw: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw invalidRelay(`Invalid relay URL "${raw}"`, "Use an http:// or https:// base URL, e.g. http://cortana:8766");
+    throw invalidRelay(`Invalid relay URL "${raw}"`, "Use an http:// or https:// base URL, e.g. http://relayA:8766");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw invalidRelay(`Invalid relay URL protocol "${parsed.protocol}"`, "Use an http:// or https:// base URL.");
@@ -121,7 +121,7 @@ export function parseRelayFlag(raw: string): { host: string; endpoint: RelayEndp
   const trimmed = raw.trim();
   const eq = trimmed.indexOf("=");
   if (eq <= 0) {
-    throw invalidRelay(`Invalid --relay value "${raw}"`, "Use --relay <host>=<url>[,token=<secret>] e.g. --relay cortana=http://cortana:8766,token=...");
+    throw invalidRelay(`Invalid --relay value "${raw}"`, "Use --relay <host>=<url>[,token=<secret>] e.g. --relay relayA=http://relayA:8766,token=...");
   }
   const host = trimmed.slice(0, eq).trim();
   if (!HOST_TOKEN.test(host)) {
@@ -159,13 +159,13 @@ export function parseRelayEnv(raw: string | undefined): RelayConfig {
   } catch (error) {
     throw invalidRelay(
       `ANY_USE_RELAYS is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-      'Set ANY_USE_RELAYS to a JSON map such as {"cortana":{"url":"http://cortana:8766","token":"..."}}'
+      'Set ANY_USE_RELAYS to a JSON map such as {"relayA":{"url":"http://relayA:8766","token":"..."}}'
     );
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw invalidRelay(
       "ANY_USE_RELAYS must be a JSON object mapping host names to relay endpoints.",
-      'Example: {"cortana":{"url":"http://cortana:8766","token":"..."}}'
+      'Example: {"relayA":{"url":"http://relayA:8766","token":"..."}}'
     );
   }
   for (const [host, value] of Object.entries(parsed as Record<string, unknown>)) {

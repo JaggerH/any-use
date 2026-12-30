@@ -616,12 +616,12 @@ describe("AnyRouter + MockDriver", () => {
 
   it("handles remote-prefixed targets through the mock driver", async () => {
     const router = createMockRouter();
-    const env = unwrap(await router.snapshot("remote:cortana/browser:chrome:123"));
-    expect(env.target).toBe("remote:cortana/browser:chrome:123");
+    const env = unwrap(await router.snapshot("remote:relayA/browser:chrome:123"));
+    expect(env.target).toBe("remote:relayA/browser:chrome:123");
     expect(env.snapshot?.text).toContain('- WebArea "Mock Shop — Checkout"');
     const ref = Object.entries(env.snapshot?.refs ?? {}).find(([, info]) => info.name === "Accept cookies")?.[0];
-    await unwrap(await router.act("remote:cortana/browser:chrome:123", { kind: "click", ref: ref as string }));
-    const after = unwrap(await router.snapshot("remote:cortana/browser:chrome:123"));
+    await unwrap(await router.act("remote:relayA/browser:chrome:123", { kind: "click", ref: ref as string }));
+    const after = unwrap(await router.snapshot("remote:relayA/browser:chrome:123"));
     expect(after.snapshot?.text).toMatch(/^- .*dialog "Cookie banner"/m);
   });
 

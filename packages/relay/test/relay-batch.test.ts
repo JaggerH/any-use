@@ -11,7 +11,7 @@ import {
   type RunningRelayServer
 } from "../src/index.js";
 
-const TOKEN = "relay-batch-token";
+const TOKEN = "relayBatch-token";
 const EMPTY_ENV: NodeJS.ProcessEnv = { ANY_USE_RELAY_TOKEN: "" };
 const closers: Array<() => Promise<void> | void> = [];
 
@@ -123,7 +123,7 @@ describe("relay POST /v1/batch", () => {
       token: TOKEN,
       host: "127.0.0.1",
       port: 0,
-      hostName: "cortana-batch",
+      hostName: "relayA-batch",
       env: EMPTY_ENV
     });
     closers.push(() => running.close());
@@ -137,8 +137,8 @@ describe("relay POST /v1/batch", () => {
         return fetch(input, init);
       }
     });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
-    const envelope = await proxy.batch("remote:cortana/browser:chrome:1", {
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
+    const envelope = await proxy.batch("remote:relayA/browser:chrome:1", {
       steps: [
         { op: "snapshot", request: { fullTree: true } },
         { op: "act", request: { kind: "tab-open", url: "https://example.com/batch-tab" } },
@@ -153,7 +153,7 @@ describe("relay POST /v1/batch", () => {
     expect(urls[0]?.endsWith("/v1/batch")).toBe(true);
     expect(urls.some((url) => url.includes("/v1/act"))).toBe(false);
     const opened = data.results[1]?.data as { data?: { target?: string } };
-    expect(opened.data?.target).toMatch(/^remote:cortana\/browser:chrome:/);
+    expect(opened.data?.target).toMatch(/^remote:relayA\/browser:chrome:/);
   });
 
   it("denies eval/upload in batches by default and allows configured policies", async () => {
@@ -170,7 +170,7 @@ describe("relay POST /v1/batch", () => {
     expect(deniedUpload.ok).toBe(false);
     if (!deniedUpload.ok) expect(deniedUpload.error.code).toBe("permission_denied");
 
-    const root = mkdtempSync(join(os.tmpdir(), "omni-relay-batch-security-"));
+    const root = mkdtempSync(join(os.tmpdir(), "omni-relayBatch-security-"));
     closers.push(() => rmSync(root, { recursive: true, force: true }));
     const allowed = join(root, "allowed");
     const outside = join(root, "outside");

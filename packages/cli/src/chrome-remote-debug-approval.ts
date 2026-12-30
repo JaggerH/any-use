@@ -46,7 +46,7 @@ export async function approveChromeRemoteDebuggingOnce(
   );
   let candidates = windows.filter((target) => PROMPT_RE.test(target.title ?? ""));
   if (candidates.length === 0 && options.inspectActiveChrome !== false) {
-    candidates = windows.filter((target) => target.active === true && isChromeWindow(target));
+    candidates = windows.filter((target) => isChromeWindow(target));
   }
   for (const target of candidates.slice(0, 4)) {
     let parsed: ParsedTarget;
@@ -57,7 +57,7 @@ export async function approveChromeRemoteDebuggingOnce(
     }
     let snapshot;
     try {
-      snapshot = await desktop.snapshot(parsed, { interactive: true });
+      snapshot = await desktop.snapshot(parsed, { interactive: true, skipChallengeCheck: true });
     } catch {
       continue;
     }
@@ -67,7 +67,7 @@ export async function approveChromeRemoteDebuggingOnce(
       (entry) =>
         typeof entry.ref === "string" &&
         entry.disabled !== true &&
-        /button/i.test(entry.role) &&
+        /button|按钮/i.test(entry.role) &&
         typeof entry.name === "string" &&
         ALLOW_BUTTON_RE.test(entry.name.trim())
     );

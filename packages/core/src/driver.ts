@@ -199,6 +199,12 @@ export interface SnapshotRequestOptions extends SnapshotOptions {
   rootRef?: string;
   /** Active session lease id (forwarded by the router) for upstream snapshot namespaces. */
   sessionId?: string;
+  /**
+   * Internal opt-out for challenge detection. Used only when scanning a native
+   * browser permission dialog whose underlying page may contain challenge-like
+   * text; never set this for normal page snapshots.
+   */
+  skipChallengeCheck?: boolean;
   /** Force bypassing the in-memory snapshot cache for this call. */
   noCache?: boolean;
 }

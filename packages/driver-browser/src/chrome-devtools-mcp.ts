@@ -564,7 +564,7 @@ export interface ChromeDevtoolsMcpOptions {
   auditStderr?: ((line: string) => void) | false;
   /** Optional structured audit event observer (browser_mcp_spawn / browser_mcp_exit). */
   onAuditEvent?: (event: BrowserMcpProcessAuditEvent) => void;
-  /** Called right before spawning a new --autoConnect MCP connection (initial or reconnect). */
+  /** Called right before spawning a new MCP connection (initial or reconnect). */
   onConnectStart?: (reason: string) => void;
   /** Optional fallback caller label when no async audit context is active. */
   callerIdentity?: string;
@@ -1315,12 +1315,10 @@ export class ChromeDevtoolsMcpUpstream {
     const spawnCount = ++this.spawnCount;
     const reason = this.nextSpawnReason;
     const triggerCtx = this.auditContextSnapshot();
-    if (this.opts.args.includes("--autoConnect")) {
-      try {
-        this.opts.onConnectStart?.(reason);
-      } catch {
-        // Approval watcher setup must never prevent the MCP connection attempt.
-      }
+    try {
+      this.opts.onConnectStart?.(reason);
+    } catch {
+      // Approval watcher setup must never prevent the MCP connection attempt.
     }
     let createdRef: OwnedChromeDevtoolsMcpCaller | undefined;
     const factory = this.opts.callerFactory ?? (() => createChromeDevtoolsMcpCaller({
@@ -1601,6 +1599,66 @@ export class ChromeDevtoolsMcpUpstream {
       }
       throw error;
     }
+  }
+
+  /**
+   * Finds a Cloudflare Turnstile iframe in the accessibility snapshot even
+   * when it lives inside a closed shadow root, then clicks it through
+   * chrome-devtools-mcp's uid-based click tool. This is the fallback for the
+   * full-page Cloudflare challenge flow (e.g. nopecha.com), where DOM probes
+   * cannot see the widget.
+   */
+  async clickCloudflareChallengeFrame(target: BrowserTarget, timeoutMs = 10_000): Promise<boolean> {
+    return this.withDriverAuditContext("challenge_click_frame", this.targetLabel(target), async () => {
+      const pageId = await this.pageIdFor(target);
+      await this.selectPage(target, pageId);
+      const startedAt = Date.now();
+      const deadline = Date.now() + Math.max(1, timeoutMs);
+      for (;;) {
+        let result: McpToolResult | undefined = undefined;
+        try {
+          result = await this.tool("take_snapshot", { pageId, verbose: true }, { timeoutMs: 8_000 });
+        } catch {
+          result = undefined;
+        }
+        if (result !== undefined) {
+          const text = mcpText(result);
+          let iframeUid: string | undefined;;
+          for (const line of text.split(/\r?\n/)) {
+            const uid = /(?:^|\s)uid=([^\s]+)/.exec(line)?.[1];
+            if (!uid) continue;
+            if (
+              /\bcheckbox\b/i.test(line) &&
+              /请验证您是真人|验证您是真人|verify you are human|verify you're human|i'm not a robot|not a robot|不是机器人/i.test(line)
+            ) {
+              try {
+                await this.tool("click", { pageId, uid, includeSnapshot: false }, { timeoutMs: 8_000 });
+                return true;
+              } catch {
+                return false;
+              }
+            }
+            if (
+              iframeUid === undefined &&
+              /\bIframe\b/.test(line) &&
+              /cloudflare|security challenge|turnstile/i.test(line)
+            ) {
+              iframeUid = uid;
+            }
+          }
+          if (iframeUid !== undefined && Date.now() - startedAt >= 3_000) {
+            try {
+              await this.tool("click", { pageId, uid: iframeUid, includeSnapshot: false }, { timeoutMs: 8_000 });
+              return true;
+            } catch {
+              return false;
+            }
+          }
+        }
+        if (Date.now() >= deadline) return false;
+        await this.settleBrief(600);
+      }
+    });
   }
 
   private throwDomChallenge(pageId: number, challenge: DomChallengeDetection): never {

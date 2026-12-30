@@ -172,6 +172,16 @@ attempts remain in the separate `challenge-<timestamp>-<hash>.json` file.
   `cf-chl`);
 - sends trusted coordinate clicks (`click_at` through the CDP upstream) to the
   checkbox area and center of the widget;
+- falls back to `ChromeDevtoolsMcpUpstream.clickCloudflareChallengeFrame()` for
+  Cloudflare iframes hidden in a closed shadow root (e.g. nopecha.com): it
+  first looks for the inner checkbox (`checkbox "请验证您是真人"` /
+  `"verify you are human"`) and clicks its uid through the MCP `click` tool;
+  if no checkbox is exposed it waits briefly and falls back to the
+  `Iframe "Widget containing a Cloudflare security challenge"` uid;
+- when the iframe is in a closed shadow root and no frame DOM is reachable, the
+  DOM probe also derives the widget box from the hidden
+  `input[name="cf-turnstile-response"]` and its visible ancestor, so the normal
+  trusted coordinate click can hit the checkbox area;
 - clicks matching verify/confirm buttons as a fallback;
 - waits for either a Turnstile token or disappearance of the challenge page.
 
@@ -186,7 +196,11 @@ Live lab results on 2026-12-30 (headless Chrome, fresh profile):
 - `https://2captcha.com/demo/cloudflare-turnstile`: solved with one trusted
   widget click (`turnstile_token_ready`);
 - `https://demo.turnstile.workers.dev/`: snapshot completed on first pass;
-- `https://nopecha.com/demo/cloudflare`: detected, captured evidence, and
-  attempted, but the headless browser stayed on `Performing security
-  verification` with no clickable selector; this needs a real browser profile
-  or longer automatic clearance.
+- `https://nopecha.com/demo/cloudflare`: on a real Chrome profile it
+  detected the Chinese challenge (`请稍候…` / `正在进行安全验证`), derived the
+  Turnstile widget box from the hidden response input, clicked the checkbox
+  area at `(422, 313)`, and cleared the challenge
+  (`challenge_cleared_after_click`). A headless/Xvfb-only run still looped; the
+  successful run was on the real Chrome profile. Clicking the iframe center
+  alone was not sufficient: it must hit the Turnstile checkbox (or use the
+  accessibility checkbox uid).

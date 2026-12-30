@@ -99,7 +99,7 @@ async function invokeServerWithRemoteAddress(
 
 describe("Relay X-Any-Use-Caller propagation and browser request audit logging", () => {
   it("propagates X-Any-Use-Caller from RemoteRelayClient and writes structured relay_browser_request + browser_mcp_spawn JSONL without leaking tokens", async () => {
-    const dir = makeTempDir("any-use-relay-audit-");
+    const dir = makeTempDir("any-use-relayAudit-");
     const auditLogPath = join(dir, "browser-connect.jsonl");
     const stderrLines: string[] = [];
     const secretToken = "relay-super-secret-token-999";
@@ -148,7 +148,7 @@ describe("Relay X-Any-Use-Caller propagation and browser request audit logging",
     const client = new RemoteRelayClient({
       baseUrl: running.url,
       token: secretToken,
-      caller: "agent-alpha@javis (pid=4242)"
+      caller: "agent-alpha@relayB (pid=4242)"
     });
     cleanups.push(() => client.close());
 
@@ -177,14 +177,14 @@ describe("Relay X-Any-Use-Caller propagation and browser request audit logging",
       reason: "initial",
       triggerOp: "targets",
       triggerTarget: "browser:*",
-      caller: "agent-alpha@javis (pid=4242)"
+      caller: "agent-alpha@relayB (pid=4242)"
     });
 
     expect(reqEvents).toHaveLength(3);
     expect(reqEvents[0]).toMatchObject({
       event: "relay_browser_request",
       port: running.port,
-      caller: "agent-alpha@javis (pid=4242)",
+      caller: "agent-alpha@relayB (pid=4242)",
       op: "targets",
       target: "browser:*",
       ok: true,
@@ -193,7 +193,7 @@ describe("Relay X-Any-Use-Caller propagation and browser request audit logging",
     expect(reqEvents[1]).toMatchObject({
       event: "relay_browser_request",
       port: running.port,
-      caller: "agent-alpha@javis (pid=4242)",
+      caller: "agent-alpha@relayB (pid=4242)",
       op: "snapshot",
       target: "browser:chrome:1",
       ok: true,
@@ -202,7 +202,7 @@ describe("Relay X-Any-Use-Caller propagation and browser request audit logging",
     expect(reqEvents[2]).toMatchObject({
       event: "relay_browser_request",
       port: running.port,
-      caller: "agent-alpha@javis (pid=4242)",
+      caller: "agent-alpha@relayB (pid=4242)",
       op: "act",
       target: "browser:chrome:1",
       ok: false,
@@ -236,7 +236,7 @@ describe("Relay X-Any-Use-Caller propagation and browser request audit logging",
 
     const envClient = new RemoteRelayClient({
       baseUrl: running.url,
-      env: { ANY_USE_CALLER: "cron-bot@cortana" }
+      env: { ANY_USE_CALLER: "cron-bot@relayA" }
     });
     cleanups.push(() => envClient.close());
     await envClient.targets("localhost", { surface: "browser" });
@@ -248,7 +248,7 @@ describe("Relay X-Any-Use-Caller propagation and browser request audit logging",
     cleanups.push(() => defaultClient.close());
     await defaultClient.targets("localhost", { surface: "browser" });
 
-    expect(observedHeaders[0]).toBe("cron-bot@cortana");
+    expect(observedHeaders[0]).toBe("cron-bot@relayA");
     expect(observedHeaders[1]).toMatch(/^client@.+ \(pid=\d+\)$/);
   });
 });

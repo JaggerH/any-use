@@ -9,7 +9,7 @@ describe("any_targets host forwarding", () => {
     const router = new AnyRouter();
     const calls: Array<{ host: string; options: unknown }> = [];
     router.setRemoteTargetsProvider({
-      hosts: () => ["cortana"],
+      hosts: () => ["relayA"],
       targets: async (host, options) => {
         calls.push({ host, options });
         return {
@@ -30,7 +30,7 @@ describe("any_targets host forwarding", () => {
 
       const result = await client.callTool({
         name: "any_targets",
-        arguments: { host: "cortana", surface: "desktop", includeCapabilities: true }
+        arguments: { host: "relayA", surface: "desktop", includeCapabilities: true }
       });
       const content = (result as { content: Array<{ text?: string }> }).content;
       const envelope = JSON.parse(content[0]?.text ?? "") as AnyEnvelope<{
@@ -38,10 +38,10 @@ describe("any_targets host forwarding", () => {
       }>;
       expect(envelope.ok).toBe(true);
       if (envelope.ok) {
-        expect(envelope.data?.targets[0]?.target).toBe("remote:cortana/desktop:window/w-263568");
+        expect(envelope.data?.targets[0]?.target).toBe("remote:relayA/desktop:window/w-263568");
       }
       expect(calls).toEqual([
-        { host: "cortana", options: { surface: "desktop", includeCapabilities: true } }
+        { host: "relayA", options: { surface: "desktop", includeCapabilities: true } }
       ]);
     } finally {
       await client.close();

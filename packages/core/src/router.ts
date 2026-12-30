@@ -52,7 +52,7 @@ export interface TargetsOptions {
   surface?: Surface;
   includeCapabilities?: boolean;
   /**
-   * Configured relay host name to query (e.g. `cortana`), or `all` to aggregate
+   * Configured relay host name to query (e.g. `relayA`), or `all` to aggregate
    * local targets plus every configured relay host. Omit for local-only targets.
    */
   host?: string;

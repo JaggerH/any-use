@@ -199,7 +199,7 @@ describe("router act security policy", () => {
   });
 
   it("delegates remote:* upload whitelist enforcement to the remote relay while still denying local upload and remote eval", async () => {
-    const remoteWindowsPath = "C:\\Users\\Jagger\\lili-itchio-upload\\itchio-cover-630x500.png";
+    const remoteWindowsPath = "C:\\Users\\alice\\uploads\\itchio-cover-630x500.png";
     const forwardedActs: Array<{ target: string; req: unknown }> = [];
     const forwardedBatches: Array<{ target: string; req: unknown }> = [];
 
@@ -217,7 +217,7 @@ describe("router act security policy", () => {
       })
     );
     router.setRemoteTargetsProvider({
-      hosts: () => ["cortana"],
+      hosts: () => ["relayA"],
       targets: async () => ({ ok: true, data: { targets: [] } }),
       batch: async (target, req) => {
         forwardedBatches.push({ target, req });
@@ -256,14 +256,14 @@ describe("router act security policy", () => {
     if (!localBatchUpload.ok) expect(localBatchUpload.error.code).toBe("permission_denied");
 
     // Remote eval is STILL denied fail-closed when local allowEval is false.
-    const remoteEval = await router.act("remote:cortana/browser:chrome:15", {
+    const remoteEval = await router.act("remote:relayA/browser:chrome:15", {
       kind: "eval",
       expression: "document.title"
     });
     expect(remoteEval.ok).toBe(false);
     if (!remoteEval.ok) expect(remoteEval.error.code).toBe("permission_denied");
 
-    const remoteBatchEval = await router.batch("remote:cortana/browser:chrome:15", {
+    const remoteBatchEval = await router.batch("remote:relayA/browser:chrome:15", {
       steps: [
         { op: "act", request: { kind: "upload", ref: "@e5", paths: [remoteWindowsPath] } },
         { op: "act", request: { kind: "eval", expression: "document.title" } }
@@ -276,7 +276,7 @@ describe("router act security policy", () => {
 
     // Remote upload via router.act() forwards to the remote driver even with local uploadDirs: [].
     const remoteUpload = unwrap(
-      await router.act("remote:cortana/browser:chrome:15", {
+      await router.act("remote:relayA/browser:chrome:15", {
         kind: "upload",
         ref: "@e5",
         paths: [remoteWindowsPath]
@@ -287,12 +287,12 @@ describe("router act security policy", () => {
 
     // Remote upload via router.batch() forwards to the remote relay batch endpoint even with local uploadDirs: [].
     const remoteBatchUpload = unwrap(
-      await router.batch("remote:cortana/browser:chrome:15", {
+      await router.batch("remote:relayA/browser:chrome:15", {
         steps: [{ op: "act", request: { kind: "upload", ref: "@e5", paths: [remoteWindowsPath] } }]
       })
     );
     expect(remoteBatchUpload.data?.completed).toBe(1);
     expect(forwardedBatches).toHaveLength(1);
-    expect(forwardedBatches[0]?.target).toBe("remote:cortana/browser:chrome:15");
+    expect(forwardedBatches[0]?.target).toBe("remote:relayA/browser:chrome:15");
   });
 });

@@ -243,7 +243,7 @@ describe("any-use batch CLI", () => {
     mkdirSync(relayDir, { recursive: true });
     writeFileSync(
       join(relayDir, "relays.json"),
-      JSON.stringify({ cortana: { url: running.url, token: "batch-relay-token" } }),
+      JSON.stringify({ relayA: { url: running.url, token: "batch-relay-token" } }),
       "utf8"
     );
 
@@ -255,7 +255,7 @@ describe("any-use batch CLI", () => {
     expect(
       await ctx.run([
         "batch",
-        "remote:cortana/desktop:app/Notes",
+        "remote:relayA/desktop:app/Notes",
         "--steps",
         JSON.stringify(steps),
         "--json"

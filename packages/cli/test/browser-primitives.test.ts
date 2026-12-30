@@ -283,17 +283,17 @@ describe("CLI act browser primitives (--expression, --file, --selector)", () => 
       }
     });
     const client = new RemoteRelayClient({
-      hosts: { cortana: { baseUrl: running.url, token: "phase-a-remote-token" } }
+      hosts: { relayA: { baseUrl: running.url, token: "phase-a-remote-token" } }
     });
     const proxy = new RemoteDriverProxy(client);
     const router = new AnyRouter();
-    attachRelayTargetsProvider(router, { env: {} }, { cortana: { url: running.url, token: "phase-a-remote-token" } }, proxy);
+    attachRelayTargetsProvider(router, { env: {} }, { relayA: { url: running.url, token: "phase-a-remote-token" } }, proxy);
     router.registerDriver(new RemoteAwareDriver(localBrowser, proxy));
     cleanups.push(() => {
       void router.close();
     });
 
-    const remote = "remote:cortana/browser:chrome:1";
+    const remote = "remote:relayA/browser:chrome:1";
     const snap = await router.snapshot(remote, { fullTree: true });
     expect(snap.ok).toBe(true);
     const act = await router.act(remote, { kind: "click", text: "Accept cookies" });

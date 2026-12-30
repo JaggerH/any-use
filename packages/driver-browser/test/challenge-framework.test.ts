@@ -461,6 +461,15 @@ describe("challenge framework: Cloudflare solver", () => {
     expect(clicked).toEqual([["130", "133"]]);
   });
 
+  it("also supports localized Cloudflare text challenges", () => {
+    const solver = new CloudflareChallengeSolver({ automation: {} as never });
+    const context = challengeContext();
+    context.details.provider = "text_challenge";
+    context.details.signal = "text:验证您是真人";
+    context.details.title = "请稍候…";
+    expect(solver.supports(context)).toBe(true);
+  });
+
   it("returns solved immediately when an invisible challenge already produced a token", async () => {
     let clicks = 0;
     const automation = {
@@ -488,6 +497,39 @@ describe("challenge framework: Cloudflare solver", () => {
     const result = await solver.solve(challengeContext());
     expect(result).toMatchObject({ solved: true, reason: "turnstile_token_ready" });
     expect(clicks).toBe(0);
+  });
+
+  it("uses the snapshot uid of a closed-shadow Turnstile iframe when DOM probing sees no frame", async () => {
+    let snapshotClicks = 0;
+    let tokenReady = false;
+    const automation = {
+      inspect: async () =>
+        inspection({
+          challenge: { provider: "cloudflare_turnstile", signal: "title:Just a moment..." },
+          images: [],
+          inputs: [],
+          buttons: [],
+          widgets: [],
+          frames: []
+        }),
+      fillText: async () => true,
+      submit: async () => true,
+      drag: async () => true,
+      waitForClear: async () => false,
+      challengeState: async () => ({ present: true, challenge: {} }),
+      clickAt: async () => true,
+      waitForTurnstileToken: async () => tokenReady,
+      clickTurnstileSnapshot: async () => {
+        snapshotClicks += 1;
+        tokenReady = true;
+        return true;
+      }
+    };
+    const solver = new CloudflareChallengeSolver({ automation });
+    const result = await solver.solve(challengeContext());
+    expect(result).toMatchObject({ solved: true, reason: "turnstile_token_ready" });
+    expect(result.data).toMatchObject({ attempts: [{ source: "snapshot-iframe", clicked: true }] });
+    expect(snapshotClicks).toBe(1);
   });
 });
 

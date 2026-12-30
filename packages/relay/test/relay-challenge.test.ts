@@ -49,15 +49,15 @@ describe("Relay challenge_detected details passthrough & challengeWebhookUrl", (
       host: "127.0.0.1",
       port: 0,
       allowInsecureLocalhost: true,
-      hostName: "cortana",
+      hostName: "relayA",
       challengeWebhookUrl: "https://hooks.example.com/relay-challenge",
       challengeWebhookFetch: webhookFetch
     });
     servers.push(running);
 
-    const client = new RemoteRelayClient({ hosts: { cortana: running.url } });
+    const client = new RemoteRelayClient({ hosts: { relayA: running.url } });
     try {
-      const envelope = await client.snapshot("cortana", "browser:chrome:11", { noCache: true });
+      const envelope = await client.snapshot("relayA", "browser:chrome:11", { noCache: true });
       expect(envelope.ok).toBe(false);
       if (envelope.ok) return;
       expect(envelope.error.code).toBe("challenge_detected");
@@ -79,7 +79,7 @@ describe("Relay challenge_detected details passthrough & challengeWebhookUrl", (
       expect(webhookCalls).toHaveLength(1);
       expect(webhookCalls[0]).toMatchObject({
         event: "challenge_detected",
-        host: "cortana",
+        host: "relayA",
         target: "browser:chrome:11",
         provider: "cloudflare_turnstile",
         url: "https://remote.example.com/portal",

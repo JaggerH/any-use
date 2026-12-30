@@ -22,10 +22,10 @@ afterEach(() => {
 
 describe("Phase A2: Remote target bypasses local driver.capabilities() / detect()", () => {
   it("recognizes remote targets from raw strings and ParsedTarget", () => {
-    expect(isRemoteTarget("remote:cortana/browser:chrome:1")).toBe(true);
-    expect(isRemoteTarget("  remote:cortana/desktop:app/Notes ")).toBe(true);
+    expect(isRemoteTarget("remote:relayA/browser:chrome:1")).toBe(true);
+    expect(isRemoteTarget("  remote:relayA/desktop:app/Notes ")).toBe(true);
     expect(isRemoteTarget("browser:chrome:1")).toBe(false);
-    expect(isRemoteTarget(parseTarget("remote:cortana/browser:chrome:1"))).toBe(true);
+    expect(isRemoteTarget(parseTarget("remote:relayA/browser:chrome:1"))).toBe(true);
     expect(isRemoteTarget(parseTarget("browser:chrome:1"))).toBe(false);
   });
 
@@ -81,7 +81,7 @@ describe("Phase A2: Remote target bypasses local driver.capabilities() / detect(
     const router = new AnyRouter();
     router.registerDriver(driver);
 
-    const remote = "remote:cortana/browser:chrome:1";
+    const remote = "remote:relayA/browser:chrome:1";
     const snapRes = await router.snapshot(remote, { noCache: true });
     expect(snapRes.ok).toBe(true);
     const actRes = await router.act(remote, { kind: "click", text: "提交" });

@@ -5,7 +5,7 @@ export type Surface = "browser" | "desktop" | "android" | "ios";
 export const SURFACES: readonly Surface[] = ["browser", "desktop", "android", "ios"] as const;
 
 interface TargetBase {
-  /** Optional remote host prefix, e.g. `remote:cortana/browser:chrome:123`. */
+  /** Optional remote host prefix, e.g. `remote:relayA/browser:chrome:123`. */
   remote?: string;
 }
 

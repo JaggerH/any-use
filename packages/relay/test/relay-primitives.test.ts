@@ -40,8 +40,8 @@ describe("relay forwarding of browser primitives", () => {
     });
     closers.push(() => running.close());
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
-    const remoteTarget = "remote:cortana/browser:chrome:1";
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
+    const remoteTarget = "remote:relayA/browser:chrome:1";
 
     const opened = unwrap(
       await proxy.act(remoteTarget, { kind: "tab-open", url: "https://example.com/relay" })
@@ -51,7 +51,7 @@ describe("relay forwarding of browser primitives", () => {
       upstream: "mock",
       tool: "tab-open",
       tabId: "3",
-      target: "remote:cortana/browser:chrome:3",
+      target: "remote:relayA/browser:chrome:3",
       url: "https://example.com/relay"
     });
 
@@ -91,18 +91,18 @@ describe("relay forwarding of browser primitives", () => {
     });
 
     const closed = unwrap(
-      await proxy.act("remote:cortana/browser:chrome:3", { kind: "tab-close" })
+      await proxy.act("remote:relayA/browser:chrome:3", { kind: "tab-close" })
     );
     expect(closed.data?.data).toMatchObject({
       tool: "tab-close",
       closed: true,
       tabId: "3",
-      target: "remote:cortana/browser:chrome:3"
+      target: "remote:relayA/browser:chrome:3"
     });
 
     // Direct client call also forwards the raw fields.
     const direct = unwrap(
-      await client.act("cortana", "browser:chrome:1", {
+      await client.act("relayA", "browser:chrome:1", {
         kind: "upload",
         selector: "#direct",
         paths: [join(tmpdir(), "direct.pdf")]
@@ -152,7 +152,7 @@ describe("relay forwarding of browser primitives", () => {
     const hangingServer = http.createServer((req, res) => {
       if (req.url === "/health") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, host: "cortana", surfaces: ["browser"], version: "0.1.0" }));
+        res.end(JSON.stringify({ ok: true, host: "relayA", surfaces: ["browser"], version: "0.1.0" }));
         return;
       }
       // Intentionally leave /v1/screenshot open without replying.
@@ -173,11 +173,11 @@ describe("relay forwarding of browser primitives", () => {
     closers.push(async () => client.close());
 
     // Host IS healthy.
-    const health = await client.health("cortana");
+    const health = await client.health("relayA");
     expect(health.ok).toBe(true);
 
     // Timed-out /v1/screenshot over keep-alive pool reports wait_timeout (NOT target_offline).
-    await expect(client.screenshot("cortana", "browser:chrome:1")).rejects.toMatchObject({
+    await expect(client.screenshot("relayA", "browser:chrome:1")).rejects.toMatchObject({
       code: "wait_timeout",
       retryable: true,
       sideEffectDelivered: "no"
@@ -196,7 +196,7 @@ describe("relay forwarding of browser primitives", () => {
           });
         })
     });
-    await expect(fetchClient.screenshot("cortana", "browser:chrome:1")).rejects.toMatchObject({
+    await expect(fetchClient.screenshot("relayA", "browser:chrome:1")).rejects.toMatchObject({
       code: "wait_timeout",
       retryable: true,
       sideEffectDelivered: "no"

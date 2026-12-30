@@ -118,7 +118,7 @@ Goal: control native apps/windows on macOS/Windows/Linux and route remote target
    - Foreground/background matrix tests with fake window manager.
    - Relay protocol tests: in-process relay pair, auth failures (`permission_denied`), offline (`target_offline`), lease conflicts across hosts, large screenshot chunking.
    - Platform-gated integration tests on macOS/Windows/Linux runners (labels/skip guards).
-4. **CLI/MCP/HTTP**: no schema changes; add examples in docs (`desktop:app/Notes`, `remote:cortana/desktop:window/101`).
+4. **CLI/MCP/HTTP**: no schema changes; add examples in docs (`desktop:app/Notes`, `remote:relayA/desktop:window/101`).
 
 ### Exit criteria
 

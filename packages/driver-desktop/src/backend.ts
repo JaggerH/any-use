@@ -1443,7 +1443,7 @@ export class ExternalDesktopCliBackend implements DesktopBackend {
     if (payload === undefined) throw new AnyError("internal_error", `${this.kind} get-app-state ${target.id} returned no JSON`);
     const indexMap = new Map<string, number>();
     const nodes = normalizeA11yNodes(payload, (key, index) => indexMap.set(key, index));
-    assertNoDesktopChallengeNodes(target, nodes);
+    if (opts.skipChallengeCheck !== true) assertNoDesktopChallengeNodes(target, nodes);
     this.indexByTarget.set(`${target.kind}/${target.id}`, indexMap);
     return nodes;
   }
@@ -2591,7 +2591,7 @@ export class AgentDesktopCliBackend implements DesktopBackend {
           ? data
           : undefined;
       const nodes = tree === undefined ? [] : agentDesktopNodes(tree);
-      assertNoDesktopChallengeNodes(target, nodes);
+      if (opts.skipChallengeCheck !== true) assertNoDesktopChallengeNodes(target, nodes);
       return nodes;
     };
     try {
@@ -3723,7 +3723,13 @@ export class OpenComputerUseMcpBackend implements DesktopBackend {
       this.stateArgs(app, this.windowIdArg(target), true, false)
     );
     const text = ocuResultText(result);
-    assertNoDesktopChallengeText(target, text);
+    if (opts.skipChallengeCheck !== true) {
+      assertNoDesktopChallengeText(target, text);
+      const parsed = parseOcuSnapshotText(text);
+      assertNoDesktopChallengeNodes(target, parsed.nodes);
+      this.secondaryActionsByTarget.set(this.targetKey(target), parsed.actionsByIndex);
+      return parsed.nodes;
+    }
     const parsed = parseOcuSnapshotText(text);
     assertNoDesktopChallengeNodes(target, parsed.nodes);
     this.secondaryActionsByTarget.set(this.targetKey(target), parsed.actionsByIndex);

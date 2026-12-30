@@ -42,7 +42,7 @@ export interface RemoteRelayClientOptions {
   /** Base URL used for every host unless `hosts[host]` overrides it. */
   baseUrl?: string;
   token?: string;
-  /** Per-host endpoints, e.g. `{ cortana: "http://cortana.local:8766" }`. */
+  /** Per-host endpoints, e.g. `{ relayA: "http://relayA.local:8766" }`. */
   hosts?: Record<string, string | RemoteRelayEndpoint>;
   defaultPort?: number;
   protocol?: "http" | "https";
@@ -748,7 +748,7 @@ function splitRemoteTarget(target: string | ParsedTarget): RemoteTargetParts {
   const remoteTarget = formatTarget(parsed);
   if (parsed.remote === undefined) {
     throw new AnyError("invalid_argument", `Target "${remoteTarget}" is not remote; expected remote:<host>/<innerTarget>.`, {
-      hint: `Prefix the target with remote:<host>/, e.g. remote:cortana/${remoteTarget}.`
+      hint: `Prefix the target with remote:<host>/, e.g. remote:relayA/${remoteTarget}.`
     });
   }
   const host = parsed.remote;

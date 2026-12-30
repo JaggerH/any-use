@@ -494,7 +494,7 @@ Environment:
   ANY_USE_DDDDOCR_AUTOSTART=1             Auto-start python -m ddddocr api when URL is unset
   ANY_USE_DDDDOCR_CHARSET=0123456789      Optional ddddocr character range hint
   ANY_USE_CHROME_AUTO_ALLOW_REMOTE_DEBUG=1  Use desktop UI automation to click Chrome's remote-debugging Allow dialog
-  ANY_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
+  ANY_USE_RELAYS={"relayA":{"url":"http://relayA:8766","token":"..."}}
   (~/.config/any-use/relays.json is auto-loaded when ANY_USE_RELAYS is unset; falls back to ~/.config/omni-use/relays.json; legacy OMNI_USE_* env vars remain supported)
 
 Examples:

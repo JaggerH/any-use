@@ -106,14 +106,14 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
     cleanups.push(() => running.close());
 
     const client = new RemoteRelayClient({
-      hosts: { cortana: running.url },
+      hosts: { relayA: running.url },
       uploadDirs: [clientDir]
     });
     cleanups.push(() => client.close());
     const proxy = new RemoteDriverProxy(client);
 
     // 1. Single /v1/act upload
-    const actRes = await proxy.act("remote:cortana/browser:chrome:25", {
+    const actRes = await proxy.act("remote:relayA/browser:chrome:25", {
       kind: "upload",
       ref: "@e122",
       paths: [jpegPath]
@@ -133,7 +133,7 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
     expect(Buffer.compare(readFileSync(stagedJpegPath), jpegBytes)).toBe(0);
 
     // 2. /v1/batch upload with multiple files
-    const batchRes = await proxy.batch("remote:cortana/browser:chrome:25", {
+    const batchRes = await proxy.batch("remote:relayA/browser:chrome:25", {
       postSnapshot: "none",
       steps: [
         {
@@ -189,12 +189,12 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
 
     // Empty client uploadDirs -> permission_denied locally
     const noDirClient = new RemoteRelayClient({
-      hosts: { cortana: "http://127.0.0.1:9" },
+      hosts: { relayA: "http://127.0.0.1:9" },
       stageLocalUploads: true,
       uploadDirs: [],
       fetch: spyFetch
     });
-    const deniedEmpty = await noDirClient.act("cortana", "browser:chrome:1", {
+    const deniedEmpty = await noDirClient.act("relayA", "browser:chrome:1", {
       kind: "upload",
       ref: "@e1",
       paths: [insideFile]
@@ -204,12 +204,12 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
 
     // Client with allowed dir -> rejects outsideFile, traversal, symlinkEscape, and directory
     const scopedClient = new RemoteRelayClient({
-      hosts: { cortana: "http://127.0.0.1:9" },
+      hosts: { relayA: "http://127.0.0.1:9" },
       uploadDirs: [allowed],
       fetch: spyFetch
     });
     for (const bad of [outsideFile, join(allowed, "..", "outside", "secret.key"), symlinkEscape]) {
-      const res = await scopedClient.act("cortana", "browser:chrome:1", {
+      const res = await scopedClient.act("relayA", "browser:chrome:1", {
         kind: "upload",
         ref: "@e1",
         paths: [bad]
@@ -222,14 +222,14 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
     }
 
     // Batch with unauthorized file also fails locally without network call
-    const batchDenied = await scopedClient.batch("cortana", "browser:chrome:1", {
+    const batchDenied = await scopedClient.batch("relayA", "browser:chrome:1", {
       steps: [{ op: "act", request: { kind: "upload", ref: "@e1", paths: [outsideFile] } }]
     });
     expect(batchDenied.ok).toBe(false);
     if (!batchDenied.ok) expect(batchDenied.error.code).toBe("permission_denied");
 
     // Directory instead of regular file -> invalid_argument locally
-    const dirRes = await scopedClient.act("cortana", "browser:chrome:1", {
+    const dirRes = await scopedClient.act("relayA", "browser:chrome:1", {
       kind: "upload",
       ref: "@e1",
       paths: [subdir]
@@ -259,12 +259,12 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
     cleanups.push(() => running.close());
 
     const client = new RemoteRelayClient({
-      hosts: { cortana: running.url },
+      hosts: { relayA: running.url },
       uploadDirs: [clientDir]
     });
     cleanups.push(() => client.close());
 
-    const actRes = await client.act("cortana", "browser:chrome:25", {
+    const actRes = await client.act("relayA", "browser:chrome:25", {
       kind: "upload",
       ref: "@e122",
       paths: [localFile]
@@ -275,7 +275,7 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
       expect(actRes.error.sideEffectDelivered).toBe("no");
     }
 
-    const batchRes = await client.batch("cortana", "browser:chrome:25", {
+    const batchRes = await client.batch("relayA", "browser:chrome:25", {
       steps: [{ op: "act", request: { kind: "upload", ref: "@e122", paths: [localFile] } }]
     });
     expect(batchRes.ok).toBe(false);
@@ -298,7 +298,7 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
 
     // End-to-end relay staging with hostile names sent over HTTP
     const root = makeTempDir("any-use-hostile-names-");
-    const relayDir = join(root, "relay-allowed");
+    const relayDir = join(root, "relayAllowed");
     mkdirSync(relayDir);
     const captured: ActRequest[] = [];
     const running = await startRelayServer(createRecordingRouter(captured), {
@@ -371,14 +371,14 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
 
     // Client-side per-file limit
     const limitedClient = new RemoteRelayClient({
-      hosts: { cortana: running.url },
+      hosts: { relayA: running.url },
       uploadDirs: [clientDir],
       maxUploadFileBytes: 1_000,
       maxUploadTotalBytes: 1_100
     });
     cleanups.push(() => limitedClient.close());
 
-    const overFile = await limitedClient.act("cortana", "browser:chrome:25", {
+    const overFile = await limitedClient.act("relayA", "browser:chrome:25", {
       kind: "upload",
       ref: "@e1",
       paths: [fileTooBig]
@@ -387,7 +387,7 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
     if (!overFile.ok) expect(overFile.error.code).toBe("invalid_argument");
 
     // Client-side cumulative total limit across 2 files (600 + 600 > 1100)
-    const overTotal = await limitedClient.act("cortana", "browser:chrome:25", {
+    const overTotal = await limitedClient.act("relayA", "browser:chrome:25", {
       kind: "upload",
       ref: "@e1",
       paths: [fileA, fileB]
@@ -396,7 +396,7 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
     if (!overTotal.ok) expect(overTotal.error.code).toBe("invalid_argument");
 
     // Single 600-byte file produces >512-byte JSON body (exceeds normal maxBodyBytes=512, under maxUploadBodyBytes=8192) -> SUCCEEDS!
-    const validUpload = await limitedClient.act("cortana", "browser:chrome:25", {
+    const validUpload = await limitedClient.act("relayA", "browser:chrome:25", {
       kind: "upload",
       ref: "@e1",
       paths: [fileA]
@@ -443,7 +443,7 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
 
   it("preserves backward-compatible passthrough for remote host paths that do not exist locally", async () => {
     const root = makeTempDir("any-use-remote-passthrough-");
-    const relayDir = join(root, "relay-allowed");
+    const relayDir = join(root, "relayAllowed");
     mkdirSync(relayDir);
     // Remote path inside relayDir that does NOT exist on disk (simulates a remote Windows path not on Linux client)
     const remotePath = join(relayDir, "remote-only-artifact.zip");
@@ -461,13 +461,13 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
 
     // Client has empty uploadDirs: remote-only path still passes through untouched!
     const client = new RemoteRelayClient({
-      hosts: { cortana: running.url },
+      hosts: { relayA: running.url },
       stageLocalUploads: true,
       uploadDirs: []
     });
     cleanups.push(() => client.close());
 
-    const res = await client.act("cortana", "browser:chrome:25", {
+    const res = await client.act("relayA", "browser:chrome:25", {
       kind: "upload",
       ref: "@e122",
       paths: [remotePath]
@@ -480,7 +480,7 @@ describe("Cross-host remote upload staging (/v1/act and /v1/batch) & security bo
 
   it("retains staged files during TTL for browser async reads, auto-cleans after TTL expires, and sweeps stale dirs on startup", async () => {
     const root = makeTempDir("any-use-staging-ttl-");
-    const relayDir = join(root, "relay-allowed");
+    const relayDir = join(root, "relayAllowed");
     const stagingRoot = join(relayDir, REMOTE_UPLOAD_STAGING_DIR_NAME);
     const staleDir = join(stagingRoot, "stale-leftover-uuid");
     const freshDir = join(stagingRoot, "fresh-leftover-uuid");

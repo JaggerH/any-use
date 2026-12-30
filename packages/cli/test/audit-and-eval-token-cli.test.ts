@@ -65,7 +65,7 @@ function createContext(extraEnv: NodeJS.ProcessEnv = {}): {
 describe("CLI relay serve --eval-token, --audit-log, and X-Any-Use-Caller", () => {
   it("supports --eval-token and --audit-log on relay serve and records X-Any-Use-Caller from CLI requests", async () => {
     const relayCtx = createContext();
-    const auditLogPath = join(relayCtx.dir, "relay-browser.jsonl");
+    const auditLogPath = join(relayCtx.dir, "relayBrowser.jsonl");
     let server: RunningRelayServer | undefined;
     relayCtx.io.onRelayServer = (running) => {
       server = running;
@@ -96,13 +96,13 @@ describe("CLI relay serve --eval-token, --audit-log, and X-Any-Use-Caller", () =
     expect(server).toBeDefined();
 
     // CLI client using normal token: snapshot works, eval is denied.
-    const normalCli = createContext({ ANY_USE_CALLER: "qa-agent@javis" });
+    const normalCli = createContext({ ANY_USE_CALLER: "qa-agent@relayB" });
     expect(
       await normalCli.run([
         "snapshot",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "--relay",
-        `cortana=${server!.url},token=${normalToken}`,
+        `relayA=${server!.url},token=${normalToken}`,
         "--json"
       ])
     ).toBe(0);
@@ -111,12 +111,12 @@ describe("CLI relay serve --eval-token, --audit-log, and X-Any-Use-Caller", () =
     expect(
       await normalCli.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "eval",
         "--expression",
         "document.title",
         "--relay",
-        `cortana=${server!.url},token=${normalToken}`,
+        `relayA=${server!.url},token=${normalToken}`,
         "--json"
       ])
     ).toBe(1);
@@ -126,16 +126,16 @@ describe("CLI relay serve --eval-token, --audit-log, and X-Any-Use-Caller", () =
     });
 
     // CLI client on loopback using evalToken: eval succeeds on both act and batch!
-    const evalCli = createContext({ ANY_USE_CALLER: "loopback-eval-job@cortana" });
+    const evalCli = createContext({ ANY_USE_CALLER: "loopback-eval-job@relayA" });
     expect(
       await evalCli.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "eval",
         "--expression",
         "document.title",
         "--relay",
-        `cortana=${server!.url},token=${evalToken}`,
+        `relayA=${server!.url},token=${evalToken}`,
         "--json"
       ])
     ).toBe(0);
@@ -147,11 +147,11 @@ describe("CLI relay serve --eval-token, --audit-log, and X-Any-Use-Caller", () =
     expect(
       await evalCli.run([
         "batch",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "--steps",
         '[{"op":"act","request":{"kind":"eval","expression":"document.title"}}]',
         "--relay",
-        `cortana=${server!.url},token=${evalToken}`,
+        `relayA=${server!.url},token=${evalToken}`,
         "--json"
       ])
     ).toBe(0);
@@ -164,14 +164,14 @@ describe("CLI relay serve --eval-token, --audit-log, and X-Any-Use-Caller", () =
     expect(lines).toHaveLength(4);
     expect(lines[0]).toMatchObject({
       event: "relay_browser_request",
-      caller: "qa-agent@javis",
+      caller: "qa-agent@relayB",
       op: "snapshot",
       target: "browser:chrome:1",
       ok: true
     });
     expect(lines[1]).toMatchObject({
       event: "relay_browser_request",
-      caller: "qa-agent@javis",
+      caller: "qa-agent@relayB",
       op: "act",
       target: "browser:chrome:1",
       ok: false,
@@ -179,14 +179,14 @@ describe("CLI relay serve --eval-token, --audit-log, and X-Any-Use-Caller", () =
     });
     expect(lines[2]).toMatchObject({
       event: "relay_browser_request",
-      caller: "loopback-eval-job@cortana",
+      caller: "loopback-eval-job@relayA",
       op: "act",
       target: "browser:chrome:1",
       ok: true
     });
     expect(lines[3]).toMatchObject({
       event: "relay_browser_request",
-      caller: "loopback-eval-job@cortana",
+      caller: "loopback-eval-job@relayA",
       op: "batch",
       target: "browser:chrome:1",
       ok: true

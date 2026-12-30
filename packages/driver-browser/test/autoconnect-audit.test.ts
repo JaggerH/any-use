@@ -114,7 +114,7 @@ describe("browser MCP spawn/exit audit logging and anti-respawn guardrails", () 
     });
 
     await runWithBrowserAuditContext(
-      { caller: "orca-worker@javis (pid=9001)", triggerOp: "targets", triggerTarget: "browser:*" },
+      { caller: "orca-worker@relayB (pid=9001)", triggerOp: "targets", triggerTarget: "browser:*" },
       () => upstream.targets()
     );
     await upstream.close();
@@ -130,7 +130,7 @@ describe("browser MCP spawn/exit audit logging and anti-respawn guardrails", () 
       reason: "initial",
       triggerOp: "targets",
       triggerTarget: "browser:*",
-      caller: "orca-worker@javis (pid=9001)"
+      caller: "orca-worker@relayB (pid=9001)"
     });
     expect(diskEvents[0]?.args).toContain("--autoConnect");
     expect(JSON.stringify(diskEvents)).not.toContain("top-secret-token");
@@ -149,7 +149,7 @@ describe("browser MCP spawn/exit audit logging and anti-respawn guardrails", () 
       reason: "respawn_after_transport_death",
       triggerOp: "targets",
       triggerTarget: "browser:*",
-      caller: "orca-worker@javis (pid=9001)"
+      caller: "orca-worker@relayB (pid=9001)"
     });
     expect(diskEvents[3]).toMatchObject({
       event: "browser_mcp_exit",

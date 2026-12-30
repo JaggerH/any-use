@@ -76,7 +76,7 @@ describe("relay client operation-scaled timeouts", () => {
 
     // 1. /v1/targets stays fast at 30_000ms (unchanged).
     let targetsSettled = false;
-    const targetsPromise = client.targets("cortana").catch((err: unknown) => {
+    const targetsPromise = client.targets("relayA").catch((err: unknown) => {
       targetsSettled = true;
       return err;
     });
@@ -91,7 +91,7 @@ describe("relay client operation-scaled timeouts", () => {
 
     // 2. /v1/snapshot defaults to 45_000ms.
     let snapshotSettled = false;
-    const snapshotPromise = client.snapshot("cortana", "browser:chrome:1").catch((err: unknown) => {
+    const snapshotPromise = client.snapshot("relayA", "browser:chrome:1").catch((err: unknown) => {
       snapshotSettled = true;
       return err;
     });
@@ -107,7 +107,7 @@ describe("relay client operation-scaled timeouts", () => {
     // 3. /v1/act (non-upload) defaults to 45_000ms.
     let clickSettled = false;
     const clickPromise = client
-      .act("cortana", "browser:chrome:1", { kind: "click", ref: "@e1" })
+      .act("relayA", "browser:chrome:1", { kind: "click", ref: "@e1" })
       .catch((err: unknown) => {
         clickSettled = true;
         return err;
@@ -124,7 +124,7 @@ describe("relay client operation-scaled timeouts", () => {
     // 4. /v1/act with kind === "upload" uses >= 90_000ms even without stagedFiles.
     let uploadSettled = false;
     const uploadPromise = client
-      .act("cortana", "browser:chrome:1", {
+      .act("relayA", "browser:chrome:1", {
         kind: "upload",
         selector: "input[type=file]",
         paths: ["/tmp/article-image.png"]
@@ -145,7 +145,7 @@ describe("relay client operation-scaled timeouts", () => {
     // 5. /v1/act with expectDownload + downloadTimeoutMs scales properly beyond 45_000ms.
     let downloadSettled = false;
     const downloadPromise = client
-      .act("cortana", "browser:chrome:1", {
+      .act("relayA", "browser:chrome:1", {
         kind: "click",
         ref: "@e2",
         expectDownload: true,
@@ -167,7 +167,7 @@ describe("relay client operation-scaled timeouts", () => {
     // 6. /v1/batch with an upload step also enforces >= 90_000ms.
     let batchUploadSettled = false;
     const batchUploadPromise = client
-      .batch("cortana", "browser:chrome:1", {
+      .batch("relayA", "browser:chrome:1", {
         steps: [{ op: "act", request: { kind: "upload", selector: "input[type=file]", paths: ["/tmp/a.png"] } }]
       })
       .catch((err: unknown) => {

@@ -93,7 +93,7 @@ any-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-e
 | Desktop | `desktop:app/<name>`、`desktop:window/<id>` |
 | Android | `android:<serial>` |
 | iOS | `ios:sim/<udid>`、`ios:device/<udid>` |
-| 远端 | `remote:<host>/<innerTarget>`，如 `remote:cortana/browser:chrome:123` |
+| 远端 | `remote:<host>/<innerTarget>`，如 `remote:relayA/browser:chrome:123` |
 
 ## `any-use doctor`
 
@@ -111,11 +111,11 @@ any-use relay serve --host 127.0.0.1 --port 8766 --token $ANY_USE_RELAY_TOKEN
 any-use relay serve --host 127.0.0.1 --port 8766 --allow-insecure-localhost --mock
 ```
 
-启动 `@any-use/relay` HTTP Relay（120s keepAlive、Bearer 鉴权、`POST /v1/{targets,snapshot,act,wait,screenshot,session}` 与公开 `GET /health`，优雅处理 `SIGINT`/`SIGTERM`）。客户端随后可用 `--relay cortana=http://<host>:8766,token=...` 或 `ANY_USE_RELAYS='{"cortana":{"url":"http://<host>:8766","token":"..."}}'` 转发 `remote:<host>/<innerTarget>`：
+启动 `@any-use/relay` HTTP Relay（120s keepAlive、Bearer 鉴权、`POST /v1/{targets,snapshot,act,wait,screenshot,session}` 与公开 `GET /health`，优雅处理 `SIGINT`/`SIGTERM`）。客户端随后可用 `--relay relayA=http://<host>:8766,token=...` 或 `ANY_USE_RELAYS='{"relayA":{"url":"http://<host>:8766","token":"..."}}'` 转发 `remote:<host>/<innerTarget>`：
 
 ```bash
-node packages/cli/dist/bin.js snapshot remote:cortana/browser:chrome:1 --json
-node packages/cli/dist/bin.js act remote:cortana/desktop:app/Notes right-click --ref @e1 --json
+node packages/cli/dist/bin.js snapshot remote:relayA/browser:chrome:1 --json
+node packages/cli/dist/bin.js act remote:relayA/desktop:app/Notes right-click --ref @e1 --json
 ```
 
 `--allow-insecure-localhost` 仅允许无 Token 绑定 `127.0.0.1`/`::1`，用于本地测试。

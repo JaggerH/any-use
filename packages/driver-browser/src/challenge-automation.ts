@@ -224,6 +224,29 @@ const PROBE_FUNCTION = `() => {
       rect: rectOf(widget)
     });
   }
+  if (widgets.length === 0) {
+    var turnstileInputs = document.querySelectorAll(
+      'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+    );
+    if (turnstileInputs.length > 0) {
+      var ti = turnstileInputs[0];
+      var host = ti && ti.parentElement ? ti.parentElement : null;
+      while (host && !isVisible(host) && host.parentElement) host = host.parentElement;
+      if (host && isVisible(host)) {
+        var hostRect = rectOf(host);
+        widgets.push({
+          kind: "turnstile",
+          selector: selectorOf(ti),
+          rect: {
+            x: hostRect.x,
+            y: hostRect.y,
+            width: Math.min(hostRect.width, 300),
+            height: Math.min(hostRect.height, 65)
+          }
+        });
+      }
+    }
+  }
   var frames = [];
   var frameNodes = document.querySelectorAll("iframe");
   for (var q = 0; q < frameNodes.length && frames.length < 12; q += 1) {
@@ -656,6 +679,18 @@ export class BrowserChallengeAutomation implements ChallengeAutomation {
       // A challenge can be thrown right after the trusted click; the click
       // itself may still have landed, so let the solver verify the outcome.
       if (error instanceof AnyError && error.code === "challenge_detected") return true;
+      return false;
+    }
+  }
+
+  async clickTurnstileSnapshot(timeoutMs = 10_000): Promise<boolean> {
+    const candidate = this.adapter as BrowserAdapter & {
+      clickCloudflareChallengeFrame?: (target: BrowserTarget, timeoutMs?: number) => Promise<boolean>;
+    };
+    if (typeof candidate.clickCloudflareChallengeFrame !== "function") return false;
+    try {
+      return await candidate.clickCloudflareChallengeFrame(this.target, timeoutMs);
+    } catch {
       return false;
     }
   }

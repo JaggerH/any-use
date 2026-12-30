@@ -87,7 +87,7 @@ appName     = non-empty, trimmed, no "/" and no ":"
 | `android:<serial>` | android | `{ serial }` | e.g. `emulator-5554`, `192.168.1.5:5555` |
 | `ios:sim/<udid>` | ios | `{ kind: "sim", udid }` | Booted simulator |
 | `ios:device/<udid>` | ios | `{ kind: "device", udid }` | Physical device |
-| `remote:<host>/<inner>` | any | adds `remote: "<host>"` | e.g. `remote:cortana/browser:chrome:123` |
+| `remote:<host>/<inner>` | any | adds `remote: "<host>"` | e.g. `remote:relayA/browser:chrome:123` |
 
 - Canonicalization: `formatTarget(parseTarget(raw))` reproduces the canonical URI; leading/trailing whitespace is rejected rather than trimmed silently.
 - Nested `remote:` prefixes are rejected.

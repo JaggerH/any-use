@@ -38,23 +38,23 @@ describe("relay fast path pass-through", () => {
       token: TOKEN,
       host: "127.0.0.1",
       port: 0,
-      hostName: "cortana-fast",
+      hostName: "relayA-fast",
       env: EMPTY_ENV
     });
     closers.push(() => running.close());
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
 
-    const pruned = await client.snapshot("cortana", "browser:chrome:1", { maxDepth: 1, fullTree: true });
+    const pruned = await client.snapshot("relayA", "browser:chrome:1", { maxDepth: 1, fullTree: true });
     expect(pruned.ok).toBe(true);
     if (pruned.ok) {
       expect(pruned.data?.truncated).toBe(true);
       expect(pruned.snapshot?.truncated).toBe(true);
     }
 
-    const initial = await client.snapshot("cortana", "desktop:app/Notes", { fullTree: true });
+    const initial = await client.snapshot("relayA", "desktop:app/Notes", { fullTree: true });
     if (!initial.ok) throw new Error("expected snapshot ok");
     const saveRef = refFor(initial.snapshot, "Save");
-    const acted = await client.act("cortana", "desktop:app/Notes", { kind: "click", ref: saveRef });
+    const acted = await client.act("relayA", "desktop:app/Notes", { kind: "click", ref: saveRef });
     expect(acted.ok).toBe(true);
     if (acted.ok) {
       const data = acted.data as {
@@ -91,15 +91,15 @@ describe("relay fast path pass-through", () => {
     });
     closers.push(() => started.close());
     const client = new RemoteRelayClient({ baseUrl: started.url, token: TOKEN });
-    const first: AnyEnvelope<unknown> = await client.snapshot("cortana", "desktop:app/X");
+    const first: AnyEnvelope<unknown> = await client.snapshot("relayA", "desktop:app/X");
     expect(first.ok).toBe(true);
-    const second = await client.snapshot("cortana", "desktop:app/X");
+    const second = await client.snapshot("relayA", "desktop:app/X");
     expect(second.ok).toBe(true);
     if (second.ok) {
       expect((second.data as { meta?: { cacheHit?: boolean } })?.meta?.cacheHit).toBe(true);
     }
     expect(snapshotCalls).toBe(1);
-    const third = await client.snapshot("cortana", "desktop:app/X", { fullTree: true });
+    const third = await client.snapshot("relayA", "desktop:app/X", { fullTree: true });
     expect(third.ok).toBe(true);
     expect(snapshotCalls).toBe(2);
     expect(router.getDriver("desktop")).toBe(driver);

@@ -24,8 +24,15 @@ connect/reconnect is announced**:
 - snapshot the candidate with `interactive: true`;
 - require prompt context (`远程调试` / `remote debugging`) in the window title
   or snapshot text;
-- find a button whose label is `允许` / `Allow` and is not disabled;
+- find a button whose localized role is `button` / `按钮` and whose label is
+  `允许` / `Allow`, and is not disabled;
 - click it through `desktop.act(..., { kind: "click", ref })`.
+
+Chrome permission dialogs are scanned with `skipChallengeCheck: true` on the
+desktop snapshot. The underlying Chrome page may itself contain challenge-like
+text (for example this project's own debugging page); without that opt-out the
+desktop challenge detector would reject the tree before the native Allow button
+can be found. Normal page snapshots never pass this option.
 
 Enable it with:
 

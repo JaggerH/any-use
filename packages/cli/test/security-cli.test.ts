@@ -310,11 +310,11 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
   it("forwards remote-only upload paths when local ANY_USE_UPLOAD_DIRS is empty, denies unauthorized local files locally, and stages authorized local files cross-host", async () => {
     const root = mkdtempSync(join(os.tmpdir(), "any-use-cli-remote-upload-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-    const relayAllowed = join(root, "relay-allowed");
+    const relayAllowed = join(root, "relayAllowed");
     const clientAllowed = join(root, "client-allowed");
     mkdirSync(relayAllowed);
     mkdirSync(clientAllowed);
-    // Remote-only paths do NOT exist on the local client filesystem (like Windows paths on Cortana).
+    // Remote-only paths do NOT exist on the local client filesystem (like Windows paths on RelayA).
     const remoteOnlyInside = join(relayAllowed, "remote-only-cover.png");
     const remoteOnlyOutside = join(root, "remote-only-secret.png");
     // Local files exist on the client filesystem in a different directory than the relay's upload-dir.
@@ -352,14 +352,14 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(
       await clientCtx.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "upload",
         "--selector",
         "#file",
         "--file",
         remoteOnlyInside,
         "--relay",
-        `cortana=${relayServer!.url}`,
+        `relayA=${relayServer!.url}`,
         "--json"
       ])
     ).toBe(0);
@@ -369,14 +369,14 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(
       await clientCtx.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "upload",
         "--selector",
         "#file",
         "--file",
         remoteOnlyOutside,
         "--relay",
-        `cortana=${relayServer!.url}`,
+        `relayA=${relayServer!.url}`,
         "--json"
       ])
     ).toBe(1);
@@ -389,14 +389,14 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(
       await clientCtx.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "upload",
         "--selector",
         "#file",
         "--file",
         localClientFile,
         "--relay",
-        `cortana=${relayServer!.url}`,
+        `relayA=${relayServer!.url}`,
         "--json"
       ])
     ).toBe(1);
@@ -409,7 +409,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(
       await clientCtx.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "upload",
         "--selector",
         "#file",
@@ -418,7 +418,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
         "--upload-dir",
         clientAllowed,
         "--relay",
-        `cortana=${relayServer!.url}`,
+        `relayA=${relayServer!.url}`,
         "--json"
       ])
     ).toBe(1);
@@ -431,7 +431,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(
       await clientCtx.run([
         "act",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "upload",
         "--selector",
         "#file",
@@ -440,7 +440,7 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
         "--upload-dir",
         clientAllowed,
         "--relay",
-        `cortana=${relayServer!.url}`,
+        `relayA=${relayServer!.url}`,
         "--json"
       ])
     ).toBe(0);
@@ -463,13 +463,13 @@ describe("CLI relay serve --allow-eval / --upload-dir", () => {
     expect(
       await clientCtx.run([
         "batch",
-        "remote:cortana/browser:chrome:1",
+        "remote:relayA/browser:chrome:1",
         "--steps",
         batchSteps,
         "--upload-dir",
         clientAllowed,
         "--relay",
-        `cortana=${relayServer!.url}`,
+        `relayA=${relayServer!.url}`,
         "--json"
       ])
     ).toBe(0);

@@ -57,22 +57,22 @@ describe("any-use rename & transitional compatibility fallbacks", () => {
     mkdirSync(join(home, ".config", "omni-use"), { recursive: true });
     writeFileSync(
       legacyPath,
-      JSON.stringify({ cortana: { url: "http://legacy-cortana:8766", token: "legacy-tok" } }),
+      JSON.stringify({ relayA: { url: "http://legacy-relayA:8766", token: "legacy-tok" } }),
       "utf8"
     );
     expect(loadRelayConfigFile(home)).toEqual({
-      cortana: { url: "http://legacy-cortana:8766", token: "legacy-tok" }
+      relayA: { url: "http://legacy-relayA:8766", token: "legacy-tok" }
     });
 
     // Once ~/.config/any-use/relays.json exists, it takes precedence over legacy.
     mkdirSync(join(home, ".config", "any-use"), { recursive: true });
     writeFileSync(
       primaryPath,
-      JSON.stringify({ cortana: { url: "http://primary-cortana:8766", token: "primary-tok" } }),
+      JSON.stringify({ relayA: { url: "http://primary-relayA:8766", token: "primary-tok" } }),
       "utf8"
     );
     expect(loadRelayConfigFile(home)).toEqual({
-      cortana: { url: "http://primary-cortana:8766", token: "primary-tok" }
+      relayA: { url: "http://primary-relayA:8766", token: "primary-tok" }
     });
   });
 

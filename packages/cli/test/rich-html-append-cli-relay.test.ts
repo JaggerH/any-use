@@ -119,7 +119,7 @@ describe("CLI --html / --html-file / --text-file / --value-file / --append & Rel
 
     const code = await ctx.run([
       "act",
-      "remote:cortana/browser:chrome:1",
+      "remote:relayA/browser:chrome:1",
       "fill",
       "--selector",
       '[contenteditable="true"]',
@@ -127,7 +127,7 @@ describe("CLI --html / --html-file / --text-file / --value-file / --append & Rel
       htmlPath,
       "--append",
       "--relay",
-      `cortana=${running.url},token=${token}`,
+      `relayA=${running.url},token=${token}`,
       "--json"
     ]);
 

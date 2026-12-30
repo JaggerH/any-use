@@ -7,7 +7,7 @@ import {
   type RunningRelayServer
 } from "../src/index.js";
 
-const TOKEN = "relay-act-target-test-token";
+const TOKEN = "relayAct-target-test-token";
 const closers: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
@@ -37,28 +37,28 @@ describe("RelayClient.act() remote target prefixing", () => {
   it("prefixes remote:<host>/ on tab-open data.target through proxy and direct client", async () => {
     const running = await startLocal();
     const client = new RemoteRelayClient({ baseUrl: running.url, token: TOKEN });
-    const proxy = new RemoteDriverProxy(client, { host: "cortana" });
+    const proxy = new RemoteDriverProxy(client, { host: "relayA" });
 
-    const proxied = await proxy.act("remote:cortana/browser:chrome:1", {
+    const proxied = await proxy.act("remote:relayA/browser:chrome:1", {
       kind: "tab-open",
       url: "https://example.com/proxied"
     });
     expect(proxied.ok).toBe(true);
     if (!proxied.ok) return;
-    expect(actTarget(proxied)).toBe("remote:cortana/browser:chrome:3");
+    expect(actTarget(proxied)).toBe("remote:relayA/browser:chrome:3");
     expect(proxied.data?.data).toMatchObject({
       upstream: "mock",
       tool: "tab-open",
       tabId: "3",
-      target: "remote:cortana/browser:chrome:3"
+      target: "remote:relayA/browser:chrome:3"
     });
 
-    const direct = await client.act("cortana", "browser:chrome:1", {
+    const direct = await client.act("relayA", "browser:chrome:1", {
       kind: "tab-open",
       url: "https://example.com/direct"
     });
     expect(direct.ok).toBe(true);
-    expect(actTarget(direct)).toBe("remote:cortana/browser:chrome:4");
+    expect(actTarget(direct)).toBe("remote:relayA/browser:chrome:4");
     expect(actTarget(direct)?.startsWith("remote:remote:")).toBe(false);
   });
 
@@ -97,7 +97,7 @@ describe("RelayClient.act() remote target prefixing", () => {
               upstream: "agent-browser",
               tool: "tab",
               tabId: "t14",
-              target: "remote:cortana/browser:chrome:t14",
+              target: "remote:relayA/browser:chrome:t14",
               url: "https://example.com"
             }
           }
@@ -105,9 +105,9 @@ describe("RelayClient.act() remote target prefixing", () => {
         { status: 200, headers: { "Content-Type": "application/json" } }
       )) as typeof fetch;
     const client = new RemoteRelayClient({ baseUrl: "http://relay.invalid", token: TOKEN, fetch: fetchImpl });
-    const result = await client.act("cortana", "browser:chrome:t13", { kind: "tab-open" });
+    const result = await client.act("relayA", "browser:chrome:t13", { kind: "tab-open" });
     expect(result.ok).toBe(true);
-    expect(actTarget(result)).toBe("remote:cortana/browser:chrome:t14");
+    expect(actTarget(result)).toBe("remote:relayA/browser:chrome:t14");
   });
 
   it("prefixes a direct target string on the act result when present", async () => {
@@ -120,9 +120,9 @@ describe("RelayClient.act() remote target prefixing", () => {
         { status: 200, headers: { "Content-Type": "application/json" } }
       )) as typeof fetch;
     const client = new RemoteRelayClient({ baseUrl: "http://relay.invalid", token: TOKEN, fetch: fetchImpl });
-    const result = await client.act("cortana", "browser:chrome:t13", { kind: "tab-open" });
+    const result = await client.act("relayA", "browser:chrome:t13", { kind: "tab-open" });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect((result.data as { target?: string } | undefined)?.target).toBe("remote:cortana/browser:chrome:t14");
+    expect((result.data as { target?: string } | undefined)?.target).toBe("remote:relayA/browser:chrome:t14");
   });
 });

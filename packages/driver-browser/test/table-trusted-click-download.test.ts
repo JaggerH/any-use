@@ -964,7 +964,7 @@ describe("Deliverable 3: Browser download observability & verification", () => {
     expect(() =>
       assertActSecurity(
         policy,
-        { kind: "click", downloadDir: "C:\\Users\\Jagger\\Downloads" },
+        { kind: "click", downloadDir: "C:\\Users\\alice\\Downloads" },
         { remoteTarget: true }
       )
     ).not.toThrow();

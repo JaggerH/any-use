@@ -1240,6 +1240,13 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
       typeof document === "object" && document && typeof document.title === "string"
         ? document.title
         : "";
+    const bodyText =
+      typeof document === "object" &&
+      document &&
+      document.body &&
+      typeof document.body.innerText === "string"
+        ? document.body.innerText.slice(0, 5000)
+        : "";
     const makeResult = (provider, signal) => ({
       provider,
       signal,
@@ -1259,6 +1266,18 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
         }
       } catch (e) {}
       return false;
+    })();
+    const hasTurnstileInput = (() => {
+      try {
+        if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") {
+          return false;
+        }
+        return document.querySelector(
+          'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+        ) !== null;
+      } catch (e) {
+        return false;
+      }
     })();
     const getAttr = (el, name) =>
       el && typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
@@ -1503,7 +1522,21 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
     }
 
     const trimmedTitle = pageTitle.trim();
+      if (
+        !turnstileTokenPresent &&
+        hasTurnstileInput &&
+        (/^(?:请稍候|please wait)[.…。!！?？]*$/i.test(trimmedTitle) ||
+          /(?:正在进行安全验证|验证您是真人|正在进行人机验证|verify you are human)/i.test(bodyText))
+      ) {
+        return makeResult("cloudflare_turnstile", 'input[name="cf-turnstile-response"]');
+      }
     if (trimmedTitle) {
+      if (
+        /^(?:请稍候|please wait)[.…。!！?？]*$/i.test(trimmedTitle) &&
+        /(?:验证您是真人|verify you are human|performing security verification|正在验证您的浏览器|checking your browser)/i.test(bodyText)
+      ) {
+        return makeResult("cloudflare_turnstile", "title:" + trimmedTitle);
+      }
       let visibleFormControls = 0;
       for (let i = 0; i < elements.length && visibleFormControls < 3; i += 1) {
         const el = elements[i];
