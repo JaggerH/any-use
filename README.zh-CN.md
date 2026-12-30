@@ -83,6 +83,7 @@ any-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-e
 - 动作类型：`click`、`right-click`、`type`（追加）、`fill`（覆盖）、`press`/`key`、`scroll`、`navigate`/`goto`/`open`、`focus`、`hover`、`tab-open`（`--url`）、`tab-close`、`eval`（`--expression <js>`）、`upload`（`--ref`/`--selector` + 可重复 `--file <path>`）。
 - 目标命令支持 `--cdp-url <url>`（或 `ANY_USE_CDP_URL`）与 `ANY_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser`（默认优先常驻 `chrome-devtools-mcp` stdio MCP，`agent-browser` 为回退 / 显式覆盖）。
 - 远端目标 `remote:<host>/<innerTarget>` 通过可重复的 `--relay <host>=<url>[,token=<secret>]` 或 `ANY_USE_RELAYS`（JSON 主机映射）转发；`--mock` 为离线演示驱动（Browser + Desktop），状态持久化在 `~/.any-use/`，多命令流程可连贯执行。
+- 人机验证默认仍返回 `challenge_detected` 交给人处理；显式设置 `ANY_USE_CHALLENGE_POLICY=auto` 后启用可插拔解题链。浏览器端内置 ddddocr 插件（文字码 / 滑块缺口），可接 `ANY_USE_DDDDOCR_URL` 指向 `python -m ddddocr api` 侧车或设置 `ANY_USE_DDDDOCR_AUTOSTART=1` 自动启动；`ANY_USE_CHALLENGE_ARTIFACT_DIR` 保存 JSON 证据，`ANY_USE_CHALLENGE_MAX_ATTEMPTS` 限制尝试次数。副作用动作解题成功但未重放时返回 `challenge_resolved`。
 
 ## Target URI
 

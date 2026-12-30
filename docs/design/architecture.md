@@ -48,7 +48,7 @@ Rules for every driver package:
 - **Map, don't reimplement.** Wrappers only translate upstream JSON/text payloads into `@any-use/core` types (`DriverTargetInfo`, `SnapshotBuildResult`, `ActResult`, `WaitResult`, `ScreenshotResult`, `AnyError`). Snapshot trees are rendered through the core `buildSnapshot` so `@eN` refs, query filtering and incremental `treeDiff` stay uniform.
 - **Injectable I/O for offline tests.** Command and MCP boundaries are injectable (`ExecCommandFn` defaulting to `execFile`, `McpToolCaller` usable with MCP `InMemoryTransport`). All tests are pure mocks/fake local subprocesses or in-memory MCP servers — zero real browsers, phones or network.
 - **Honest capability probing.** `capabilities()` auto-detects local `agent-browser` and `chrome-devtools-mcp` (or `@mobilenext/mobile-mcp` for mobile), reporting `installed: true/false`, the selected upstream, permissions and official install commands (`npm i -g agent-browser`, `npx -y chrome-devtools-mcp@latest --autoConnect`, `npx -y @mobilenext/mobile-mcp@latest`). Browser notes also point at `chrome://inspect/#remote-debugging`.
-- **No challenge bypass.** Upstream `challenge_detected` / human-verification pages are passed through as non-retryable `challenge_detected` errors with `sideEffectDelivered: "no"`.
+- **Challenge handling is policy-driven.** By default upstream `challenge_detected` / human-verification pages are passed through as non-retryable `challenge_detected` errors with `sideEffectDelivered: "no"`. Setting `ANY_USE_CHALLENGE_POLICY=auto` enables the opt-in `ChallengeResolver` solver chain (see `challenge-resolution.md`), which still falls back to `challenge_detected` with `details.challengeResolution` on failure.
 - **No custom Chrome extension.** `--auto-connect` / `--autoConnect` attaches to the user's running Chrome/Edge profile; there is nothing to install from a web store.
 
 ---
@@ -299,7 +299,8 @@ Ref renumbering after removal appears as `~` lines because the ref suffix is par
 | `background_unavailable` | Surface cannot act in background | true | no | Retry with `foreground: true` |
 | `permission_denied` | OS/browser permission missing | false | no | Ask user to grant permission |
 | `needs_login` | Target requires user authentication | false | no | Ask user to sign in |
-| `challenge_detected` | CAPTCHA/human verification present | false | no | Stop; ask user to complete manually — never bypass |
+| `challenge_detected` | CAPTCHA/human verification present | false | no | Escalate; auto policy may attempt configured solvers first |
+| `challenge_resolved` | Challenge cleared but side-effectful act was not replayed | true | no | Take a fresh snapshot, then retry only if still needed |
 | `unsupported_capability` | No driver or capability | false | no | Check `targets --capabilities` |
 | `wait_timeout` | `wait` predicate not met in time | true | no | Re-snapshot, widen timeout |
 | `verification_failed` | Post-action verification did not hold | false | maybe | Inspect state before retrying |
@@ -388,7 +389,7 @@ Three layers, strictly one-directional dependencies:
 ## 10. Security Model (M1 scope)
 
 - **Local by default**: HTTP MCP binds `127.0.0.1:8765`; no auth layer is claimed for M1 beyond loopback binding (remote relay auth is an M3 deliverable).
-- **No challenge bypass**: `challenge_detected` is never retryable; `SKILL.md` forbids scripting around CAPTCHAs and instructs agents to stop and ask the user.
+- **Challenge policy**: the default `challenge_detected` path is terminal and non-retryable; the explicit `ANY_USE_CHALLENGE_POLICY=auto` mode enables configured local solver plugins and still returns `challenge_detected` when resolution fails.
 - **No credential handling**: `needs_login` also instructs asking the user. Typing text into fields is explicit via `act type/fill`.
 - **Concurrency safety**: session leases with TTL prevent two agents from driving the same target concurrently.
 - **Least surprise**: destructive actions require user confirmation per `SKILL.md`; errors expose `sideEffectDelivered` so retries are safe.

@@ -564,6 +564,8 @@ export interface ChromeDevtoolsMcpOptions {
   auditStderr?: ((line: string) => void) | false;
   /** Optional structured audit event observer (browser_mcp_spawn / browser_mcp_exit). */
   onAuditEvent?: (event: BrowserMcpProcessAuditEvent) => void;
+  /** Called right before spawning a new --autoConnect MCP connection (initial or reconnect). */
+  onConnectStart?: (reason: string) => void;
   /** Optional fallback caller label when no async audit context is active. */
   callerIdentity?: string;
   /** Optional environment map for resolving audit log path and caller identity. */
@@ -1142,6 +1144,20 @@ export function mergeDomInteractiveNodes(
   return [...axNodes, ...synthetic];
 }
 
+const TURNSTILE_TOKEN_CHECK_FUNCTION = `() => {
+  try {
+    var nodes = document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]');
+    for (var i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].value && String(nodes[i].value).length > 0) return true;
+    }
+    if (window.turnstile && typeof window.turnstile.getResponse === "function") {
+      var response = window.turnstile.getResponse();
+      if (response && String(response).length > 0) return true;
+    }
+  } catch (e) {}
+  return false;
+}`;
+
 export class ChromeDevtoolsMcpUpstream {
   private caller: McpToolCaller | undefined;
   private ownedCaller: OwnedChromeDevtoolsMcpCaller | undefined;
@@ -1299,6 +1315,13 @@ export class ChromeDevtoolsMcpUpstream {
     const spawnCount = ++this.spawnCount;
     const reason = this.nextSpawnReason;
     const triggerCtx = this.auditContextSnapshot();
+    if (this.opts.args.includes("--autoConnect")) {
+      try {
+        this.opts.onConnectStart?.(reason);
+      } catch {
+        // Approval watcher setup must never prevent the MCP connection attempt.
+      }
+    }
     let createdRef: OwnedChromeDevtoolsMcpCaller | undefined;
     const factory = this.opts.callerFactory ?? (() => createChromeDevtoolsMcpCaller({
       command: this.opts.command,
@@ -1542,6 +1565,42 @@ export class ChromeDevtoolsMcpUpstream {
       text: bodyText,
       extraParts: filteredExtras
     });
+  }
+
+  private async hasTurnstileToken(pageId: number): Promise<boolean> {
+    try {
+      const result = await this.tool(
+        "evaluate_script",
+        {
+          pageId,
+          format: "function",
+          function: TURNSTILE_TOKEN_CHECK_FUNCTION,
+          waitForStableDom: false
+        },
+        { timeoutMs: 2_000 }
+      );
+      return parseEvaluateScriptResult(result) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async assertNoToolChallengeOrSolvedTurnstile(
+    pageId: number,
+    result: McpToolResult,
+    extraParts?: unknown[],
+    fallbackUrl?: string,
+    fallbackTitle?: string,
+    domMeta?: { pageTitle?: string; pageUrl?: string }
+  ): Promise<void> {
+    try {
+      this.assertNoToolChallenge(pageId, result, extraParts, fallbackUrl, fallbackTitle, domMeta);
+    } catch (error) {
+      if (error instanceof AnyError && error.code === "challenge_detected") {
+        if (await this.hasTurnstileToken(pageId)) return;
+      }
+      throw error;
+    }
   }
 
   private throwDomChallenge(pageId: number, challenge: DomChallengeDetection): never {
@@ -1985,7 +2044,7 @@ export class ChromeDevtoolsMcpUpstream {
       if (domScan.challenge !== null) {
         this.throwDomChallenge(pageId, domScan.challenge);
       }
-      this.assertNoToolChallenge(
+      await this.assertNoToolChallengeOrSolvedTurnstile(
         pageId,
         result,
         typeof data === "string" && data !== text.trim() ? [data] : undefined,

@@ -486,6 +486,14 @@ Environment:
   ANY_USE_CALLER=<label>                Caller label sent in X-Any-Use-Caller and audit logs
   ANY_USE_AUDIT_LOG=<path|off>          JSONL audit log for browser requests & MCP spawns (default: <tmpdir>/any-use-browser-connect.jsonl)
   ANY_USE_CHALLENGE_WEBHOOK=https://... Optional HTTP(S) webhook notified when challenge_detected triggers
+  ANY_USE_CHALLENGE_POLICY=escalate|auto  Opt-in automatic challenge resolution (default: escalate)
+  ANY_USE_CHALLENGE_MAX_ATTEMPTS=2        Max solver attempts per challenge (1-5)
+  ANY_USE_CHALLENGE_ARTIFACT_DIR=<dir>    Write JSON challenge evidence bundles when resolving
+  ANY_USE_CHALLENGE_CAPTURE=1             Also save screenshot/DOM/probe evidence on challenge_detected
+  ANY_USE_DDDDOCR_URL=http://127.0.0.1:8767  Running ddddocr API sidecar URL
+  ANY_USE_DDDDOCR_AUTOSTART=1             Auto-start python -m ddddocr api when URL is unset
+  ANY_USE_DDDDOCR_CHARSET=0123456789      Optional ddddocr character range hint
+  ANY_USE_CHROME_AUTO_ALLOW_REMOTE_DEBUG=1  Use desktop UI automation to click Chrome's remote-debugging Allow dialog
   ANY_USE_RELAYS={"cortana":{"url":"http://cortana:8766","token":"..."}}
   (~/.config/any-use/relays.json is auto-loaded when ANY_USE_RELAYS is unset; falls back to ~/.config/omni-use/relays.json; legacy OMNI_USE_* env vars remain supported)
 

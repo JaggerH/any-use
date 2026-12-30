@@ -1246,6 +1246,20 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
       url: pageUrl,
       title: pageTitle
     });
+    const turnstileTokenPresent = (() => {
+      try {
+        if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") {
+          return false;
+        }
+        const nodes = document.querySelectorAll(
+          'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+        );
+        for (let i = 0; i < nodes.length; i += 1) {
+          if (nodes[i] && typeof nodes[i].value === "string" && nodes[i].value.length > 0) return true;
+        }
+      } catch (e) {}
+      return false;
+    })();
     const getAttr = (el, name) =>
       el && typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
     const hasAttr = (el, name) =>
@@ -1361,10 +1375,10 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
         const titleAttr = String(getAttr(el, "title") || "");
 
         // cloudflare_turnstile
-        if (srcLower.includes("challenges.cloudflare.com") && isVisibleBox(el)) {
+        if (!turnstileTokenPresent && srcLower.includes("challenges.cloudflare.com") && isVisibleBox(el)) {
           return makeResult("cloudflare_turnstile", 'iframe[src*="challenges.cloudflare.com"]');
         }
-        if (srcLower.includes("turnstile") && isVisibleBox(el)) {
+        if (!turnstileTokenPresent && srcLower.includes("turnstile") && isVisibleBox(el)) {
           return makeResult("cloudflare_turnstile", 'iframe[src*="turnstile"]');
         }
 
@@ -1415,10 +1429,10 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
       }
 
       // Widget / container / modal markers (require strict >= 20x20 visibility).
-      if (hasClass(cls, "cf-turnstile") && isVisibleBox(el)) {
+      if (!turnstileTokenPresent && hasClass(cls, "cf-turnstile") && isVisibleBox(el)) {
         return makeResult("cloudflare_turnstile", ".cf-turnstile");
       }
-      if (id.startsWith("cf-chl-widget") && isVisibleBox(el)) {
+      if (!turnstileTokenPresent && id.startsWith("cf-chl-widget") && isVisibleBox(el)) {
         return makeResult("cloudflare_turnstile", '[id^="cf-chl-widget"]');
       }
       if (

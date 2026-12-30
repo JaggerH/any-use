@@ -116,6 +116,7 @@ any-use mcp [--transport stdio|http] [--host 127.0.0.1] [--port 8765] [--allow-e
 - Add `--session <id>` to target commands when a lease is held by your session.
 - Target commands accept `--cdp-url <url>` (or `ANY_USE_CDP_URL`) and `ANY_USE_BROWSER_ENGINE=chrome-devtools-mcp|agent-browser` for the browser driver (default prefers the persistent `chrome-devtools-mcp` stdio MCP; `agent-browser` is the fallback / explicit override).
 - Remote targets `remote:<host>/<innerTarget>` are routed with repeatable `--relay <host>=<url>[,token=<secret>]` or `ANY_USE_RELAYS` (JSON host map, e.g. `{"cortana":{"url":"http://cortana:8766","token":"..."}}`).
+- Human verification still returns `challenge_detected` by default; set `ANY_USE_CHALLENGE_POLICY=auto` to enable the pluggable solver chain. The browser driver ships a ddddocr plugin (text captchas and slider gaps) via `ANY_USE_DDDDOCR_URL` pointing at `python -m ddddocr api`, or `ANY_USE_DDDDOCR_AUTOSTART=1` to start the sidecar on demand. Use `ANY_USE_CHALLENGE_ARTIFACT_DIR` for JSON evidence bundles and `ANY_USE_CHALLENGE_MAX_ATTEMPTS` to bound attempts. When a side-effectful action is not replayed after resolution, the driver returns `challenge_resolved`.
 
 ### Target URIs
 

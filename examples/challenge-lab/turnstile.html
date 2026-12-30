@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cloudflare Turnstile test lab</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; }
+      code { background: #f2f2f2; padding: 2px 6px; border-radius: 4px; }
+      #status { margin-top: 16px; }
+    </style>
+  </head>
+  <body>
+    <h1>Cloudflare Turnstile test lab</h1>
+    <p>
+      Default sitekey is the official <code>3x00000000000000000000FF</code>
+      (forces an interactive challenge). Append
+      <code>?sitekey=1x00000000000000000000AA</code> for always-pass or
+      <code>?sitekey=2x00000000000000000000AB</code> for always-fail.
+    </p>
+    <form id="demo-form">
+      <div id="widget"></div>
+      <p><button type="submit">Submit</button></p>
+    </form>
+    <p id="status">Waiting for widget…</p>
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var sitekey = params.get("sitekey") || "3x00000000000000000000FF";
+        var widget = document.createElement("div");
+        widget.className = "cf-turnstile";
+        widget.setAttribute("data-sitekey", sitekey);
+        widget.setAttribute("data-theme", "light");
+        document.getElementById("widget").appendChild(widget);
+      })();
+    </script>
+    <script
+      src="https://challenges.cloudflare.com/turnstile/v0/api.js"
+      async
+      defer
+    ></script>
+    <script>
+      document.getElementById("demo-form").addEventListener("submit", function (event) {
+        event.preventDefault();
+        var input = document.querySelector('input[name="cf-turnstile-response"]');
+        var token = input ? input.value : "";
+        document.getElementById("status").textContent = token
+          ? "token acquired (" + token.length + " chars)"
+          : "no token yet";
+      });
+    </script>
+  </body>
+</html>

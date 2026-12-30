@@ -43,6 +43,11 @@ import {
   envelopeToAnyError,
   type RunningRelayServer
 } from "@any-use/relay";
+import {
+  CHROME_AUTO_ALLOW_REMOTE_DEBUG_ENV,
+  LEGACY_CHROME_AUTO_ALLOW_REMOTE_DEBUG_ENV,
+  createChromeRemoteDebuggingApprover
+} from "./chrome-remote-debug-approval.js";
 
 export const ANY_USE_VERSION = "0.1.0";
 /** @deprecated Use `ANY_USE_VERSION`. */
@@ -322,9 +327,26 @@ export function createDefaultDrivers(
   io: Pick<CliRuntimeIO, "env">,
   options: AssemblyOptions = {}
 ): DefaultDrivers {
+  const desktop = new DesktopA11yDriver({ env: io.env });
+  const autoAllowRemoteDebug = readEnvWithFallback(
+    CHROME_AUTO_ALLOW_REMOTE_DEBUG_ENV,
+    LEGACY_CHROME_AUTO_ALLOW_REMOTE_DEBUG_ENV,
+    io.env
+  );
+  const chromeApprover =
+    autoAllowRemoteDebug !== undefined &&
+    /^(?:1|true|on|yes)$/i.test(autoAllowRemoteDebug.trim())
+      ? createChromeRemoteDebuggingApprover(desktop)
+      : undefined;;
   return {
-    browser: createBrowserDriver({ ...resolveBrowserDriverOptions(io, options), env: io.env }),
-    desktop: new DesktopA11yDriver({ env: io.env }),
+    browser: createBrowserDriver({
+      ...resolveBrowserDriverOptions(io, options),
+      env: io.env,
+      ...(chromeApprover !== undefined
+        ? { onChromeConnectStart: (reason) => chromeApprover.trigger(reason) }
+        : {})
+    }),
+    desktop,
     android: createAndroidDriver({ env: io.env }),
     ios: createIosDriver({ env: io.env })
   };
@@ -690,4 +712,3 @@ export async function buildDoctorReport(
     }
   };
 }
-

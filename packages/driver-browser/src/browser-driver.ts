@@ -2,14 +2,27 @@ import {
   ACT_KINDS,
   AnyError,
   buildSnapshot,
+  CHALLENGE_ARTIFACT_DIR_ENV,
+  CHALLENGE_MAX_ATTEMPTS_ENV,
+  CHALLENGE_POLICY_ENV,
+  ChallengeResolver,
+  challengeDetailsFromError,
   computeAddedInteractiveRefs,
+  formatTarget,
+  LEGACY_CHALLENGE_ARTIFACT_DIR_ENV,
+  LEGACY_CHALLENGE_POLICY_ENV,
+  parseChallengeMaxAttempts,
+  parseChallengePolicyMode,
   readEnvWithFallback,
   resolveBundledNodeBin,
+  withChallengeResolutionDetails,
   type A11yNode,
   type ActRequest,
   type ActResult,
   type BrowserMcpProcessAuditEvent,
   type BrowserTarget,
+  type ChallengeResolutionResult,
+  type ChallengeSolver,
   type DriverCapabilities,
   type DriverTargetInfo,
   type HandlePinInput,
@@ -25,7 +38,9 @@ import {
   type WaitRequest,
   type WaitResult
 } from "@any-use/core";
-import { delimiter, isAbsolute, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { AgentBrowserUpstream } from "./agent-browser.js";
 import {
   ChromeDevtoolsMcpUpstream,
@@ -36,10 +51,15 @@ import {
   defaultExecCommand,
   defaultSleep,
   indexInteractiveRefs,
+  isRecord,
   type ExecCommandFn,
   type McpToolCaller,
   type WaitClock
 } from "./common.js";
+import { BrowserChallengeAutomation } from "./challenge-automation.js";
+import { CloudflareChallengeSolver } from "./cloudflare-solver.js";
+import { DdddOcrClient, DdddOcrSidecar } from "./ddddocr.js";
+import { DdddOcrSolver } from "./ddddocr-solver.js";
 
 export type BrowserUpstreamKind = "agent-browser" | "chrome-devtools-mcp";
 
@@ -78,6 +98,8 @@ export interface BrowserDriverOptions {
   auditStderr?: ((line: string) => void) | false;
   /** Optional observer for structured browser_mcp_spawn / browser_mcp_exit events. */
   onAuditEvent?: (event: BrowserMcpProcessAuditEvent) => void;
+  /** Called right before a new chrome-devtools-mcp --autoConnect process connects. */
+  onChromeConnectStart?: (reason: string) => void;
   /** Optional fallback caller label when no async audit context is active. */
   callerIdentity?: string;
   env?: NodeJS.ProcessEnv;
@@ -87,6 +109,25 @@ export interface BrowserDriverOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Optional download directory poll interval in ms (default 250ms). */
   downloadPollIntervalMs?: number;
+  /** Challenge handling mode; defaults to escalate from ANY_USE_CHALLENGE_POLICY. */
+  challengePolicy?: "escalate" | "auto";
+  challengeMaxAttempts?: number;
+  /** Directory for JSON challenge resolution evidence bundles. */
+  challengeArtifactDir?: string;
+  /** Save screenshot, DOM and probe evidence when any challenge_detected is observed. */
+  challengeCapture?: boolean;
+  /** Injectable solver factory (tests / custom solvers). */
+  challengeSolverFactory?: (
+    target: BrowserTarget,
+    automation: BrowserChallengeAutomation
+  ) => ChallengeSolver[];
+  /** Base URL of a running `python -m ddddocr api` sidecar. */
+  ddddocrUrl?: string;
+  /** Start a local ddddocr sidecar automatically when no URL is configured. */
+  ddddocrAutostart?: boolean;
+  ddddocrPython?: string;
+  ddddocrTimeoutMs?: number;
+  ddddocrCharsetRange?: string;
 }
 
 export const BROWSER_INSTALL_HINT =
@@ -102,6 +143,19 @@ const BROWSER_ENGINE_ENV = "ANY_USE_BROWSER_ENGINE";
 const LEGACY_BROWSER_ENGINE_ENV = "OMNI_USE_BROWSER_ENGINE";
 const UPLOAD_DIRS_ENV = "ANY_USE_UPLOAD_DIRS";
 const LEGACY_UPLOAD_DIRS_ENV = "OMNI_USE_UPLOAD_DIRS";
+const DDDDOCR_URL_ENV = "ANY_USE_DDDDOCR_URL";
+const LEGACY_DDDDOCR_URL_ENV = "OMNI_USE_DDDDOCR_URL";
+const DDDDOCR_AUTOSTART_ENV = "ANY_USE_DDDDOCR_AUTOSTART";
+const DDDDOCR_PYTHON_ENV = "ANY_USE_DDDDOCR_PYTHON";
+const DDDDOCR_CHARSET_ENV = "ANY_USE_DDDDOCR_CHARSET";
+const CHALLENGE_CAPTURE_ENV = "ANY_USE_CHALLENGE_CAPTURE";
+const LEGACY_CHALLENGE_CAPTURE_ENV = "OMNI_USE_CHALLENGE_CAPTURE";
+
+function envFlag(value: unknown): boolean {
+  return typeof value === "string" && /^(?:1|true|on|yes)$/i.test(value.trim());
+}
+
+const CHALLENGE_REPLAY_SAFE_ACT_KINDS = new Set(["navigate", "goto", "open"]);
 
 function resolveBrowserUploadDirs(
   options: Pick<BrowserDriverOptions, "uploadDirs" | "env">
@@ -314,10 +368,65 @@ export class BrowserDriver implements AnyDriver {
   private readonly handles = new HandlePinTable(256);
   private targetChangeListeners = new Set<(target?: string) => void>();
   private detectionPromise?: Promise<BrowserUpstreamDetection>;
+  private challengePolicy: "escalate" | "auto";
+  private challengeMaxAttempts: number;
+  private challengeArtifactDir?: string;
+  private challengeCapture: boolean;
+  private challengeSolverFactory?: BrowserDriverOptions["challengeSolverFactory"];
+  private ddddocrClient?: DdddOcrClient;
+  private ddddocrSidecar?: DdddOcrSidecar;
+  private ddddocrAutostart: boolean;
+  private ddddocrPython: string;
+  private ddddocrTimeoutMs: number;
+  private ddddocrCharsetRange?: string;
+  private ddddocrStartPromise?: Promise<DdddOcrClient | null>;
 
   constructor(options: BrowserDriverOptions = {}) {
     this.opts = options;
     this.browser = options.browser ?? "chrome";
+    const env = options.env ?? process.env;
+    this.challengePolicy =
+      options.challengePolicy ??
+      parseChallengePolicyMode(
+        readEnvWithFallback(CHALLENGE_POLICY_ENV, LEGACY_CHALLENGE_POLICY_ENV, env)
+      );
+    this.challengeMaxAttempts = parseChallengeMaxAttempts(
+      options.challengeMaxAttempts ??
+        readEnvWithFallback(CHALLENGE_MAX_ATTEMPTS_ENV, CHALLENGE_MAX_ATTEMPTS_ENV, env),
+      2
+    );
+    const artifactDir =
+      options.challengeArtifactDir ??
+      readEnvWithFallback(CHALLENGE_ARTIFACT_DIR_ENV, LEGACY_CHALLENGE_ARTIFACT_DIR_ENV, env);
+    if (artifactDir !== undefined && artifactDir.trim() !== "") {
+      this.challengeArtifactDir = artifactDir.trim();
+    }
+    this.challengeCapture =
+      options.challengeCapture ??
+      envFlag(readEnvWithFallback(CHALLENGE_CAPTURE_ENV, LEGACY_CHALLENGE_CAPTURE_ENV, env));
+    this.challengeSolverFactory = options.challengeSolverFactory;
+    const ddddocrUrl =
+      options.ddddocrUrl ?? readEnvWithFallback(DDDDOCR_URL_ENV, LEGACY_DDDDOCR_URL_ENV, env);
+    this.ddddocrTimeoutMs = options.ddddocrTimeoutMs ?? 15_000;
+    this.ddddocrAutostart =
+      options.ddddocrAutostart ??
+      envFlag(readEnvWithFallback(DDDDOCR_AUTOSTART_ENV, DDDDOCR_AUTOSTART_ENV, env));
+    this.ddddocrPython =
+      options.ddddocrPython ??
+      readEnvWithFallback(DDDDOCR_PYTHON_ENV, DDDDOCR_PYTHON_ENV, env) ??
+      "python3";
+    const charset =
+      options.ddddocrCharsetRange ??
+      readEnvWithFallback(DDDDOCR_CHARSET_ENV, DDDDOCR_CHARSET_ENV, env);
+    if (charset !== undefined && charset.trim() !== "") {
+      this.ddddocrCharsetRange = charset.trim();
+    }
+    if (ddddocrUrl !== undefined && ddddocrUrl.trim() !== "") {
+      this.ddddocrClient = new DdddOcrClient({
+        baseUrl: ddddocrUrl.trim(),
+        timeoutMs: this.ddddocrTimeoutMs
+      });
+    }
     const exec = options.exec ?? defaultExecCommand;
     const timeoutMs = options.timeoutMs ?? 30_000;
     const agentBin = resolveAgentBrowserBin(options);
@@ -345,6 +454,9 @@ export class BrowserDriver implements AnyDriver {
       ...(options.auditMaxBytes !== undefined ? { auditMaxBytes: options.auditMaxBytes } : {}),
       ...(options.auditStderr !== undefined ? { auditStderr: options.auditStderr } : {}),
       ...(options.onAuditEvent !== undefined ? { onAuditEvent: options.onAuditEvent } : {}),
+      ...(options.onChromeConnectStart !== undefined
+        ? { onConnectStart: options.onChromeConnectStart }
+        : {}),
       ...(options.callerIdentity !== undefined ? { callerIdentity: options.callerIdentity } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
       exec,
@@ -497,6 +609,227 @@ export class BrowserDriver implements AnyDriver {
     return `browser:${target.browser}:${target.tabId ?? ""}`;
   }
 
+  private async ensureDdddOcrClient(): Promise<DdddOcrClient | null> {
+    if (this.ddddocrClient !== undefined) return this.ddddocrClient;
+    if (!this.ddddocrAutostart) return null;
+    if (this.ddddocrStartPromise !== undefined) return this.ddddocrStartPromise;
+    this.ddddocrStartPromise = (async () => {
+      const sidecar = new DdddOcrSidecar({ python: this.ddddocrPython });
+      try {
+        const url = await sidecar.start();
+        this.ddddocrSidecar = sidecar;
+        this.ddddocrClient = new DdddOcrClient({
+          baseUrl: url,
+          timeoutMs: this.ddddocrTimeoutMs
+        });
+        return this.ddddocrClient;
+      } catch {
+        sidecar.close();
+        return null;
+      }
+    })();
+    return this.ddddocrStartPromise;
+  }
+
+  private async buildChallengeSolvers(
+    target: BrowserTarget,
+    automation: BrowserChallengeAutomation
+  ): Promise<ChallengeSolver[]> {
+    if (this.challengeSolverFactory !== undefined) {
+      return this.challengeSolverFactory(target, automation);
+    }
+    const solvers: ChallengeSolver[] = [];
+    solvers.push(new CloudflareChallengeSolver({ automation }));
+    const client = await this.ensureDdddOcrClient();
+    if (client !== null) {
+      solvers.push(
+        new DdddOcrSolver({
+          client,
+          automation,
+          ...(this.ddddocrCharsetRange !== undefined
+            ? { charsetRange: this.ddddocrCharsetRange }
+            : {})
+        })
+      );
+    }
+    return solvers;
+  }
+
+  private sanitizeChallengeRequest(request: unknown): unknown {
+    if (!isRecord(request)) return request;
+    const copy: Record<string, unknown> = { ...request };
+    for (const key of ["text", "expression", "value"]) {
+      if (typeof copy[key] === "string") copy[key] = `[redacted:${copy[key].length}]`;
+    }
+    return copy;
+  }
+
+  private resolutionSummary(resolution: ChallengeResolutionResult): Record<string, unknown> {
+    return {
+      attempted: resolution.attempted,
+      solved: resolution.solved,
+      attempts: resolution.attempts,
+      ...(resolution.solver !== undefined ? { solver: resolution.solver } : {}),
+      ...(resolution.artifactPath !== undefined ? { artifactPath: resolution.artifactPath } : {})
+    };
+  }
+
+  private async runChallengeResolution(
+    browserTarget: BrowserTarget,
+    operation: string,
+    request: unknown,
+    error: AnyError
+  ): Promise<ChallengeResolutionResult> {
+    const adapter = await this.requireAdapter();
+    const automation = new BrowserChallengeAutomation(adapter, browserTarget, {
+      sleep: this.clock.sleep,
+      now: this.clock.now
+    });
+    const solvers = await this.buildChallengeSolvers(browserTarget, automation);
+    const resolver = new ChallengeResolver({
+      mode: "auto",
+      solvers,
+      maxAttempts: this.challengeMaxAttempts,
+      now: this.clock.now,
+      ...(this.challengeArtifactDir !== undefined
+        ? { artifactDir: this.challengeArtifactDir }
+        : {})
+    });
+    const targetText = formatTarget(browserTarget);
+    return resolver.resolve({
+      details: challengeDetailsFromError(error, targetText),
+      target: targetText,
+      operation,
+      ...(request !== undefined ? { request: this.sanitizeChallengeRequest(request) } : {}),
+      ...(this.opts.callerIdentity !== undefined ? { caller: this.opts.callerIdentity } : {})
+    });
+  }
+
+  private async handleChallengeFailure(
+    browserTarget: BrowserTarget,
+    operation: string,
+    request: unknown,
+    error: unknown
+  ): Promise<ChallengeResolutionResult | null> {
+    if (!(error instanceof AnyError) || error.code !== "challenge_detected") return null;
+    if (this.challengeCapture) {
+      const evidenceDir = await this.captureChallengeEvidence(browserTarget, operation, request, error).catch(
+        () => null
+      );
+      if (evidenceDir !== null) {
+        const details = isRecord(error.details) ? { ...error.details } : {};
+        details.evidenceDir = evidenceDir;
+        (error as unknown as { details?: Record<string, unknown> }).details = details;
+      }
+    }
+    if (this.challengePolicy !== "auto") return null;
+    let resolution: ChallengeResolutionResult;
+    try {
+      resolution = await this.runChallengeResolution(browserTarget, operation, request, error);
+    } catch (runError) {
+      resolution = {
+        attempted: true,
+        solved: false,
+        attempts: [
+          {
+            solver: "browser",
+            attempt: 1,
+            solved: false,
+            reason: runError instanceof Error ? runError.message : "challenge resolution setup failed",
+            durationMs: 0
+          }
+        ]
+      };
+    }
+    if (resolution.solved) return resolution;
+    throw withChallengeResolutionDetails(error, resolution);
+  }
+
+  private async captureChallengeEvidence(
+    browserTarget: BrowserTarget,
+    operation: string,
+    request: unknown,
+    error: AnyError
+  ): Promise<string | null> {
+    if (!this.challengeArtifactDir) return null;
+    const adapter = await this.requireAdapter();
+    const automation = new BrowserChallengeAutomation(adapter, browserTarget, {
+      sleep: this.clock.sleep,
+      now: this.clock.now
+    });
+    const inspection = await automation.inspect().catch(() => null);
+    const screenshot = await automation.screenshotBase64();
+    const html = await automation.readPageHtml();
+    const nowMs = this.clock.now();
+    const iso = new Date(nowMs).toISOString();
+    const targetText = formatTarget(browserTarget);
+    const details = challengeDetailsFromError(error, targetText);
+    const timestamp = iso.replace(/[:.]/g, "-");
+    const hash = createHash("sha1")
+      .update(`${targetText}|${operation}|${details.url}|${details.detectedAt}`)
+      .digest("hex")
+      .slice(0, 8);
+    const dir = join(this.challengeArtifactDir, `challenge-evidence-${timestamp}-${hash}`);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "context.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          capturedAt: iso,
+          target: targetText,
+          operation,
+          request: this.sanitizeChallengeRequest(request),
+          details
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    await writeFile(
+      join(dir, "meta.json"),
+      JSON.stringify(
+        {
+          url: details.url,
+          title: details.title,
+          target: targetText,
+          viewport: inspection?.viewport ?? null,
+          userAgent: inspection?.userAgent ?? null,
+          language: inspection?.language ?? null,
+          capturedAt: iso
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    if (screenshot !== null) {
+      await writeFile(join(dir, "screenshot.png"), Buffer.from(screenshot, "base64"));
+    }
+    if (html !== null) {
+      await writeFile(join(dir, "page.html"), html, "utf8");
+    }
+    if (inspection !== null) {
+      await writeFile(join(dir, "probe.json"), JSON.stringify(inspection, null, 2), "utf8");
+    }
+    return dir;
+  }
+
+  private async retryAfterResolution<T>(
+    resolution: ChallengeResolutionResult,
+    retry: () => Promise<T>
+  ): Promise<T> {
+    try {
+      return await retry();
+    } catch (error) {
+      if (error instanceof AnyError && error.code === "challenge_detected") {
+        throw withChallengeResolutionDetails(error, resolution);
+      }
+      throw error;
+    }
+  }
+
   restoreSnapshotState(
     target: ParsedTarget,
     opts: SnapshotRequestOptions,
@@ -534,6 +867,16 @@ export class BrowserDriver implements AnyDriver {
 
   async snapshot(target: ParsedTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const browserTarget = this.requireTarget(target);
+    try {
+      return await this.snapshotCore(browserTarget, opts);
+    } catch (error) {
+      const resolution = await this.handleChallengeFailure(browserTarget, "snapshot", opts, error);
+      if (resolution === null) throw error;
+      return await this.retryAfterResolution(resolution, () => this.snapshotCore(browserTarget, opts));
+    }
+  }
+
+  private async snapshotCore(browserTarget: BrowserTarget, opts: SnapshotRequestOptions = {}): Promise<SnapshotBuildResult> {
     const key = this.targetKey(browserTarget);
     const stored = this.snapshots.get(key);
     // Fast path after act/batch: when an interactive (-i) snapshot immediately
@@ -677,6 +1020,34 @@ export class BrowserDriver implements AnyDriver {
 
   async act(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
     const browserTarget = this.requireTarget(target);
+    try {
+      return await this.actCore(browserTarget, req);
+    } catch (error) {
+      const resolution = await this.handleChallengeFailure(browserTarget, `act:${req.kind}`, req, error);
+      if (resolution === null) throw error;
+      if (CHALLENGE_REPLAY_SAFE_ACT_KINDS.has(req.kind)) {
+        return await this.retryAfterResolution(resolution, () => this.actCore(browserTarget, req));
+      }
+      const originalDetails =
+        error instanceof AnyError && isRecord(error.details) ? error.details : {};
+      throw new AnyError(
+        "challenge_resolved",
+        `Human verification resolved automatically; original "${req.kind}" was not replayed to avoid duplicate side effects.`,
+        {
+          retryable: true,
+          sideEffectDelivered: "no",
+          hint: "Take a fresh snapshot and re-issue the action only if it is still needed.",
+          details: {
+            ...originalDetails,
+            challengeResolution: this.resolutionSummary(resolution)
+          }
+        }
+      );
+    }
+  }
+
+  private async actCore(target: ParsedTarget, req: ActRequest): Promise<ActResult> {
+    const browserTarget = this.requireTarget(target);
     const adapter = await this.requireAdapter();
     const key = this.targetKey(browserTarget);
     const stored = this.snapshots.get(key);
@@ -772,6 +1143,16 @@ export class BrowserDriver implements AnyDriver {
 
   async wait(target: ParsedTarget, req: WaitRequest): Promise<WaitResult> {
     const browserTarget = this.requireTarget(target);
+    try {
+      return await this.waitCore(browserTarget, req);
+    } catch (error) {
+      const resolution = await this.handleChallengeFailure(browserTarget, "wait", req, error);
+      if (resolution === null) throw error;
+      return await this.retryAfterResolution(resolution, () => this.waitCore(browserTarget, req));
+    }
+  }
+
+  private async waitCore(browserTarget: BrowserTarget, req: WaitRequest): Promise<WaitResult> {
     const adapter = await this.requireAdapter();
     this.clearPostSnapshotFreshness(this.targetKey(browserTarget));
     return adapter.wait(browserTarget, req, this.clock);
@@ -779,6 +1160,16 @@ export class BrowserDriver implements AnyDriver {
 
   async screenshot(target: ParsedTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     const browserTarget = this.requireTarget(target);
+    try {
+      return await this.screenshotCore(browserTarget, req);
+    } catch (error) {
+      const resolution = await this.handleChallengeFailure(browserTarget, "screenshot", req, error);
+      if (resolution === null) throw error;
+      return await this.retryAfterResolution(resolution, () => this.screenshotCore(browserTarget, req));
+    }
+  }
+
+  private async screenshotCore(browserTarget: BrowserTarget, req: ScreenshotRequest = {}): Promise<ScreenshotResult> {
     const adapter = await this.requireAdapter();
     if (req.annotate === true && adapter === this.mcp) {
       const stored = this.snapshots.get(this.targetKey(browserTarget));
@@ -798,6 +1189,10 @@ export class BrowserDriver implements AnyDriver {
     this.snapshots.clear();
     this.handles.clear();
     this.targetChangeListeners.clear();
+    this.ddddocrSidecar?.close();
+    this.ddddocrSidecar = undefined;
+    this.ddddocrClient = undefined;
+    this.ddddocrStartPromise = undefined
     await this.mcp.close();
   }
 }
