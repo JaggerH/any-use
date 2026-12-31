@@ -68,7 +68,8 @@ function makeMcpCaller(onCall: (name: string, args: Record<string, unknown>) => 
               'uid=1_0 RootWebArea "Shop"',
               '  uid=1_1 button "Buy"',
               '    uid=1_2 button "Deep"',
-              '  uid=1_3 textbox "Email"'
+              '  uid=1_3 textbox "Email"',
+              '  uid=1_4 combobox "Country"'
             ].join("\n")
           }
         ]
@@ -88,6 +89,11 @@ function makeMcpCaller(onCall: (name: string, args: Record<string, unknown>) => 
       };
     }
     if (name === "evaluate_script") {
+      if (args.format === "function") {
+        return {
+          content: [{ type: "text", text: 'Script ran on page and returned:\n```json\n{"ok":true,"kind":"input","verified":true,"length":5}\n```' }]
+        };
+      }
       return {
         content: [{ type: "text", text: 'Script ran on page and returned:\n```json\n"Example Domain"\n```' }]
       };
@@ -211,6 +217,7 @@ describe("chrome-devtools-mcp primitive parity and security gates", () => {
 
     await driver.act(target, { kind: "type", ref: "@e2", text: "row" });
     await driver.act(target, { kind: "fill", ref: "@e2", text: "a@b.c" });
+    await driver.act(target, { kind: "fill", ref: "@e3", text: "US" });
     await driver.act(target, { kind: "click", ref: "@e1" });
     await driver.act(target, { kind: "press", key: "Enter" });
     await driver.act(target, { kind: "key", key: "Tab" });

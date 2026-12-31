@@ -427,7 +427,8 @@ describe("Fix 2: Reliable background fill on [contenteditable='true'] rich-text 
           [
             'uid=1_0 RootWebArea "Form"',
             '  uid=1_1 generic "详情" editable focusable multiline',
-            '  uid=1_2 textbox "富文本"'
+            '  uid=1_2 textbox "富文本"',
+            '  uid=1_3 combobox "自定义下拉"'
           ].join("\n")
         );
       }
@@ -454,14 +455,24 @@ describe("Fix 2: Reliable background fill on [contenteditable='true'] rich-text 
     expect(calls.filter((c) => c.name === "fill")).toHaveLength(0);
     expect(calls.filter((c) => c.name === "evaluate_script").at(-1)?.args).toMatchObject({ pageId: 7, args: ["1_1"] });
 
-    // @e2 is textbox -> tries native fill, gets non-input error, automatically falls back to evaluate_script with args: ["1_2"].
+    // @e2 is textbox -> also goes straight to React-safe evaluate_script with args: ["1_2"] (0 failing fill calls).
     const r2 = await driver.act(target, { kind: "fill", ref: "@e2", text: "Fallback text" });
     expect(r2.sideEffectDelivered).toBe("yes");
     expect(r2.data).toMatchObject({ tool: "evaluate_script", fieldKind: "contenteditable", verified: true });
-    expect(calls.filter((c) => c.name === "fill")).toHaveLength(1);
+    expect(calls.filter((c) => c.name === "fill")).toHaveLength(0);
     expect(calls.filter((c) => c.name === "evaluate_script").at(-1)?.args).toMatchObject({
       pageId: 7,
       args: ["1_2"]
+    });
+
+    // @e3 is combobox -> tries native fill, gets non-input error, automatically falls back to evaluate_script with args: ["1_3"].
+    const r3 = await driver.act(target, { kind: "fill", ref: "@e3", text: "Option A" });
+    expect(r3.sideEffectDelivered).toBe("yes");
+    expect(r3.data).toMatchObject({ tool: "evaluate_script", fieldKind: "contenteditable", verified: true });
+    expect(calls.filter((c) => c.name === "fill")).toHaveLength(1);
+    expect(calls.filter((c) => c.name === "evaluate_script").at(-1)?.args).toMatchObject({
+      pageId: 7,
+      args: ["1_3"]
     });
     await driver.close();
   });

@@ -62,6 +62,7 @@ import {
   buildDomSelectScript,
   buildDomSelectorCheckScript,
   buildDomToggleScript,
+  buildDomVerifyTextChallengeScript,
   buildElementClickScript,
   buildElementFocusScript,
   buildPrepareUploadScript,
@@ -1583,7 +1584,38 @@ export class ChromeDevtoolsMcpUpstream {
     }
   }
 
-  private async assertNoToolChallengeOrSolvedTurnstile(
+  private async verifyTextChallengeInDom(
+    pageId: number,
+    signal: string
+  ): Promise<{ verified: boolean; domChallenge?: DomChallengeDetection }> {
+    try {
+      const result = await this.tool(
+        "evaluate_script",
+        {
+          pageId,
+          format: "function",
+          function: buildDomVerifyTextChallengeScript(signal),
+          waitForStableDom: false
+        },
+        { timeoutMs: 2_000 }
+      );
+      const value = parseEvaluateScriptResult(result);
+      if (isRecord(value) && value.ok === true) {
+        if (value.verified === false) return { verified: false };
+        const domChallenge = this.parseDomChallenge(value.challenge);
+        return {
+          verified: true,
+          ...(domChallenge !== null ? { domChallenge } : {})
+        };
+      }
+      return { verified: true };
+    } catch {
+      // Fail-safe: if DOM verification cannot run, keep the challenge detection intact.
+      return { verified: true };
+    }
+  }
+
+  private async assertNoToolChallengeVerified(
     pageId: number,
     result: McpToolResult,
     extraParts?: unknown[],
@@ -1595,7 +1627,19 @@ export class ChromeDevtoolsMcpUpstream {
       this.assertNoToolChallenge(pageId, result, extraParts, fallbackUrl, fallbackTitle, domMeta);
     } catch (error) {
       if (error instanceof AnyError && error.code === "challenge_detected") {
-        if (await this.hasTurnstileToken(pageId)) return;
+        const signal =
+          isRecord(error.details) && typeof error.details.signal === "string"
+            ? error.details.signal
+            : "";
+        if (signal.startsWith("text:")) {
+          const check = await this.verifyTextChallengeInDom(pageId, signal);
+          if (!check.verified) return;
+          if (check.domChallenge !== undefined) {
+            this.throwDomChallenge(pageId, check.domChallenge);
+          }
+        } else if (await this.hasTurnstileToken(pageId)) {
+          return;
+        }
       }
       throw error;
     }
@@ -2102,7 +2146,7 @@ export class ChromeDevtoolsMcpUpstream {
       if (domScan.challenge !== null) {
         this.throwDomChallenge(pageId, domScan.challenge);
       }
-      await this.assertNoToolChallengeOrSolvedTurnstile(
+      await this.assertNoToolChallengeVerified(
         pageId,
         result,
         typeof data === "string" && data !== text.trim() ? [data] : undefined,
@@ -2402,10 +2446,20 @@ export class ChromeDevtoolsMcpUpstream {
         );
       }
       if (reason === "not_editable") {
+        const tagName = str(value.tagName) ?? "unknown";
+        const inputType = str(value.inputType);
+        const role = str(value.role);
         throw new AnyError(
           "invalid_argument",
-          `Matched element <${str(value.tagName) ?? "unknown"}> is not an editable input, textarea, or contenteditable element.`,
-          { hint: "Target an <input>, <textarea>, or [contenteditable='true'] element." }
+          `Matched element <${tagName}> is not an editable input, textarea, or contenteditable element.`,
+          {
+            hint: "Target an <input>, <textarea>, or [contenteditable='true'] element.",
+            details: {
+              tagName,
+              ...(inputType !== undefined ? { inputType } : {}),
+              ...(role !== undefined ? { role } : {})
+            }
+          }
         );
       }
       return value;
@@ -2468,7 +2522,7 @@ export class ChromeDevtoolsMcpUpstream {
               { pageId, verbose: false },
               { timeoutMs: snapBudget }
             );
-            this.assertNoToolChallenge(pageId, snapResult, undefined, undefined, undefined, {
+            await this.assertNoToolChallengeVerified(pageId, snapResult, undefined, undefined, undefined, {
               ...(domScan.pageTitle !== undefined ? { pageTitle: domScan.pageTitle } : {}),
               ...(domScan.pageUrl !== undefined ? { pageUrl: domScan.pageUrl } : {})
             });
@@ -2621,7 +2675,7 @@ export class ChromeDevtoolsMcpUpstream {
             { timeoutMs: Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.max(1, budget.remainingMs())) }
           );
           this.clickAtAvailable = true;
-          this.assertNoToolChallenge(pageId, clickResult);
+          await this.assertNoToolChallengeVerified(pageId, clickResult);
           this.observePageResult(pageId, clickResult);
           const out: ChromeDevtoolsActResult = {
             kind: req.kind,
@@ -2818,7 +2872,7 @@ export class ChromeDevtoolsMcpUpstream {
     const wasHidden = prepared.wasHidden === true;
     try {
       const snapResult = await this.tool("take_snapshot", { pageId, verbose: true });
-      this.assertNoToolChallenge(pageId, snapResult);
+      await this.assertNoToolChallengeVerified(pageId, snapResult);
       const data = mcpData(snapResult);
       const text = mcpText(snapResult);
       const rawSnapshotText = typeof data === "string" ? data : text;
@@ -2845,7 +2899,7 @@ export class ChromeDevtoolsMcpUpstream {
         filePaths: paths,
         includeSnapshot: req.skipPostSnapshot !== true
       });
-      this.assertNoToolChallenge(pageId, uploadResult);
+      await this.assertNoToolChallengeVerified(pageId, uploadResult);
       const postNodes = req.skipPostSnapshot === true ? undefined : extractCdtSnapshotNodes(uploadResult);
       const out: ChromeDevtoolsActResult = {
         kind: req.kind,
@@ -2914,7 +2968,7 @@ export class ChromeDevtoolsMcpUpstream {
         filePaths: paths,
         includeSnapshot: req.skipPostSnapshot !== true
       });
-      this.assertNoToolChallenge(pageId, uploadResult);
+      await this.assertNoToolChallengeVerified(pageId, uploadResult);
       const out: ChromeDevtoolsActResult = {
         kind: req.kind,
         ...(req.ref !== undefined ? { ref: req.ref } : {}),
@@ -3187,7 +3241,7 @@ export class ChromeDevtoolsMcpUpstream {
               { timeoutMs: Math.min(DEFAULT_CLICK_TOOL_TIMEOUT_MS, Math.max(1, budget.remainingMs())) }
             );
             this.clickAtAvailable = true;
-            this.assertNoToolChallenge(pageId, clickResult);
+            await this.assertNoToolChallengeVerified(pageId, clickResult);
             this.observePageResult(pageId, clickResult);
             const out: ChromeDevtoolsActResult = {
               kind: req.kind,
@@ -3235,7 +3289,7 @@ export class ChromeDevtoolsMcpUpstream {
               },
               { timeoutMs: nativeClickBudget }
             );
-            this.assertNoToolChallenge(pageId, clickResult);
+            await this.assertNoToolChallengeVerified(pageId, clickResult);
             this.observePageResult(pageId, clickResult);
             const out: ChromeDevtoolsActResult = {
               kind: req.kind,
@@ -3294,8 +3348,41 @@ export class ChromeDevtoolsMcpUpstream {
         if (resolved.uid === undefined && resolved.locator !== undefined) {
           return this.domFill(pageId, req, undefined, resolved.locator, resolved.isDomRef);
         }
-        if (state?.targetNodeEditable === true || req.html !== undefined || req.append === true) {
-          return this.domFill(pageId, req, resolved.uid as string, undefined);
+        const targetRole = state?.targetNodeRole?.toLowerCase();
+        const isNativeNonTextControl =
+          req.kind === "fill" &&
+          req.html === undefined &&
+          req.append !== true &&
+          state?.targetNodeEditable !== true &&
+          (targetRole === "combobox" ||
+            targetRole === "checkbox" ||
+            targetRole === "radio" ||
+            targetRole === "switch");
+        if (!isNativeNonTextControl) {
+          try {
+            return await this.domFill(pageId, req, resolved.uid as string, undefined);
+          } catch (error) {
+            // Only fall back to upstream `fill` when `fill` (never `type`) targeted
+            // a native <select>/checkbox/radio control whose role was not cached.
+            const details = error instanceof AnyError && isRecord(error.details) ? error.details : undefined;
+            const nonEditTag = typeof details?.tagName === "string" ? details.tagName.toUpperCase() : "";
+            const nonEditType = typeof details?.inputType === "string" ? details.inputType.toLowerCase() : "";
+            const nonEditRole = typeof details?.role === "string" ? details.role.toLowerCase() : "";
+            const canUseNativeControlFill =
+              req.kind === "fill" &&
+              req.html === undefined &&
+              req.append !== true &&
+              error instanceof AnyError &&
+              error.code === "invalid_argument" &&
+              (nonEditTag === "SELECT" ||
+                nonEditType === "checkbox" ||
+                nonEditType === "radio" ||
+                nonEditRole === "combobox" ||
+                nonEditRole === "checkbox" ||
+                nonEditRole === "radio" ||
+                nonEditRole === "switch");
+            if (!canUseNativeControlFill) throw error;
+          }
         }
         try {
           const fillResult = await this.tool("fill", {
@@ -3304,7 +3391,7 @@ export class ChromeDevtoolsMcpUpstream {
             value: req.text ?? "",
             includeSnapshot: !skipPostSnapshot
           });
-          this.assertNoToolChallenge(pageId, fillResult);
+          await this.assertNoToolChallengeVerified(pageId, fillResult);
           this.observePageResult(pageId, fillResult);
           const out: ChromeDevtoolsActResult = {
             kind: req.kind,
@@ -3497,7 +3584,7 @@ export class ChromeDevtoolsMcpUpstream {
       req.kind === "navigate" || req.kind === "goto" || req.kind === "open"
         ? (req.url ?? req.text)
         : undefined;
-    this.assertNoToolChallenge(pageId, result, undefined, navFallbackUrl);
+    await this.assertNoToolChallengeVerified(pageId, result, undefined, navFallbackUrl);
     this.observePageResult(pageId, result);
     const out: ChromeDevtoolsActResult = {
       kind: req.kind,
@@ -3640,7 +3727,7 @@ export class ChromeDevtoolsMcpUpstream {
         },
         waitTimeoutMs !== undefined ? { timeoutMs: waitTimeoutMs } : undefined
       );
-      this.assertNoToolChallenge(pageId, waitResult);
+      await this.assertNoToolChallengeVerified(pageId, waitResult);
       return {
         satisfied: true,
         elapsedMs: clock.now() - start,
