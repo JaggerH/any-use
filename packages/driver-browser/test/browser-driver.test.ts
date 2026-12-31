@@ -511,11 +511,11 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
         case "select_page":
           return { selected: true };
         case "take_snapshot":
-          return 'uid=1_0 RootWebArea "Shop"\n  uid=1_1 button "Buy"\n  uid=1_2 textbox "Email"';
+          return 'uid=1_0 RootWebArea "Shop"\n  uid=1_1 button "Buy"\n  uid=1_2 textbox "Email"\n  uid=1_3 combobox "Country"';
         case "take_screenshot":
           return { content: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }] };
         case "evaluate_script":
-          return { content: [{ type: "text", text: 'Script ran on page and returned:\n```json\n{"ok":true,"action":"focus","tagName":"BUTTON"}\n```' }] };
+          return { content: [{ type: "text", text: 'Script ran on page and returned:\n```json\n{"ok":true,"kind":"input","verified":true,"length":5,"tagName":"INPUT"}\n```' }] };
         default:
           return { ok: true };
       }
@@ -545,6 +545,7 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
     await driver.act(target, { kind: "click", ref: "@e1" });
     await driver.act(target, { kind: "fill", ref: "@e2", text: "a@b.c" });
     await driver.act(target, { kind: "type", ref: "@e2", text: "more" });
+    await driver.act(target, { kind: "fill", ref: "@e3", text: "US" });
     await driver.act(target, { kind: "hover", ref: "@e1" });
     await driver.act(target, { kind: "press", key: "Enter" });
     await driver.act(target, { kind: "scroll", direction: "down" });
@@ -554,9 +555,17 @@ describe("BrowserDriver: optional official chrome-devtools-mcp upstream", () => 
 
     const byName = (name: string) => calls.filter((call) => call.name === name);
     expect(byName("click").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1", includeSnapshot: true }]);
+    // Textbox fill/type route via atomic React-safe evaluate_script (args: [uid]);
+    // combobox fill still forwards to upstream chrome-devtools-mcp fill.
+    const fillEvalCalls = byName("evaluate_script").filter(
+      (call) => Array.isArray(call.args.args) && call.args.args[0] === "1_2"
+    );
+    expect(fillEvalCalls).toHaveLength(2);
+    expect(fillEvalCalls[0]?.args).toMatchObject({ pageId: 2, format: "function", args: ["1_2"], waitForStableDom: true });
+    expect(String(fillEvalCalls[0]?.args.function)).toContain('const mode = "fill";');
+    expect(String(fillEvalCalls[1]?.args.function)).toContain('const mode = "type";');
     expect(byName("fill").map((call) => call.args)).toEqual([
-      { pageId: 2, uid: "1_2", value: "a@b.c", includeSnapshot: true },
-      { pageId: 2, uid: "1_2", value: "more", includeSnapshot: true }
+      { pageId: 2, uid: "1_3", value: "US", includeSnapshot: true }
     ]);
     expect(byName("hover").map((call) => call.args)).toEqual([{ pageId: 2, uid: "1_1", includeSnapshot: true }]);
     expect(byName("press_key").map((call) => call.args)).toEqual([

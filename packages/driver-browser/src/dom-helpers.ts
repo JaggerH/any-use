@@ -1231,6 +1231,111 @@ const SCROLL_AND_CENTER_SNIPPET = `
 `;
 
 const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
+  const collectVisibleDomText = (root, maxLen = 8000) => {
+    if (!root) return "";
+    const parts = [];
+    let totalLen = 0;
+    const isClipHidden = (el, st) => {
+      if (!st) return false;
+      const clip = String(st.clip || "").replace(/\\s+/g, "");
+      if (clip === "rect(0px,0px,0px,0px)" || clip === "rect(0,0,0,0)") return true;
+      const cp = String(st.clipPath || "").replace(/\\s+/g, "").toLowerCase();
+      if (cp === "inset(50%)" || cp === "inset(100%)") return true;
+      const ov = String(st.overflow || "");
+      const ovX = String(st.overflowX || ov);
+      const ovY = String(st.overflowY || ov);
+      if (ovX === "hidden" || ovX === "clip" || ovY === "hidden" || ovY === "clip") {
+        const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+        if (r && (r.width <= 1 || r.height <= 1)) return true;
+      }
+      return false;
+    };
+    const isContainerVisible = (el) => {
+      if (!el || el.nodeType !== 1 || el.isConnected === false) return false;
+      if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) return false;
+      const tag = (el.tagName || "").toUpperCase();
+      if (
+        tag === "SCRIPT" ||
+        tag === "STYLE" ||
+        tag === "NOSCRIPT" ||
+        tag === "TEMPLATE" ||
+        tag === "HEAD" ||
+        tag === "TEXTAREA" ||
+        tag === "INPUT"
+      ) {
+        return false;
+      }
+      const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+      if (st) {
+        if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
+        const op = parseFloat(st.opacity || "1");
+        if (!Number.isNaN(op) && op <= 0) return false;
+        if (isClipHidden(el, st)) return false;
+      }
+      return true;
+    };
+    const hasVisibleTextBox = (el) => {
+      const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(el) : null;
+      if (st && st.display === "contents") return true;
+      const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      if (!r) return true;
+      if (r.width <= 1 || r.height <= 1) return false;
+      const right = typeof r.right === "number" ? r.right : r.left + r.width;
+      const bottom = typeof r.bottom === "number" ? r.bottom : r.top + r.height;
+      if (right <= -100 || bottom <= -100) return false;
+      return true;
+    };
+    const walk = (el, depth) => {
+      if (!el || depth > 40 || totalLen >= maxLen) return;
+      if (el.nodeType !== 1) return;
+      if (!isContainerVisible(el)) return;
+      if (el.shadowRoot && el.shadowRoot.children) {
+        const sKids = Array.from(el.shadowRoot.children);
+        for (let i = 0; i < sKids.length && totalLen < maxLen; i += 1) {
+          walk(sKids[i], depth + 1);
+        }
+      }
+      if (el.childNodes && el.childNodes.length > 0) {
+        let directText = "";
+        const kids = el.childNodes;
+        for (let i = 0; i < kids.length && totalLen < maxLen; i += 1) {
+          const child = kids[i];
+          if (!child) continue;
+          if (child.nodeType === 3) {
+            const t = String(child.nodeValue || child.textContent || "").trim();
+            if (t) directText += (directText ? " " : "") + t;
+          } else if (child.nodeType === 1) {
+            if (directText && hasVisibleTextBox(el)) {
+              parts.push(directText);
+              totalLen += directText.length + 1;
+            }
+            directText = "";
+            walk(child, depth + 1);
+          }
+        }
+        if (directText && hasVisibleTextBox(el)) {
+          parts.push(directText);
+          totalLen += directText.length + 1;
+        }
+      } else if (el.children && el.children.length > 0) {
+        for (let i = 0; i < el.children.length && totalLen < maxLen; i += 1) {
+          walk(el.children[i], depth + 1);
+        }
+      } else {
+        const raw =
+          typeof el.innerText === "string" && el.innerText.length > 0
+            ? el.innerText
+            : (typeof el.textContent === "string" ? el.textContent : "");
+        const t = raw.trim();
+        if (t && hasVisibleTextBox(el)) {
+          parts.push(t);
+          totalLen += t.length + 1;
+        }
+      }
+    };
+    walk(root, 0);
+    return parts.join(" ").replace(/\\s+/g, " ").trim().slice(0, maxLen);
+  };
   const detectVisibleChallenge = (preCollectedElements) => {
     const pageUrl =
       typeof location === "object" && location && typeof location.href === "string"
@@ -1240,13 +1345,14 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
       typeof document === "object" && document && typeof document.title === "string"
         ? document.title
         : "";
-    const bodyText =
-      typeof document === "object" &&
-      document &&
-      document.body &&
-      typeof document.body.innerText === "string"
-        ? document.body.innerText.slice(0, 5000)
-        : "";
+    let cachedVisibleBodyText = null;
+    const getVisibleBodyText = () => {
+      if (cachedVisibleBodyText === null) {
+        const root = typeof document === "object" && document ? (document.body || document.documentElement) : null;
+        cachedVisibleBodyText = collectVisibleDomText(root, 5000);
+      }
+      return cachedVisibleBodyText;
+    };
     const makeResult = (provider, signal) => ({
       provider,
       signal,
@@ -1255,14 +1361,17 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
     });
     const turnstileTokenPresent = (() => {
       try {
-        if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") {
-          return false;
+        if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+          const nodes = document.querySelectorAll(
+            'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+          );
+          for (let i = 0; i < nodes.length; i += 1) {
+            if (nodes[i] && typeof nodes[i].value === "string" && nodes[i].value.length > 0) return true;
+          }
         }
-        const nodes = document.querySelectorAll(
-          'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
-        );
-        for (let i = 0; i < nodes.length; i += 1) {
-          if (nodes[i] && typeof nodes[i].value === "string" && nodes[i].value.length > 0) return true;
+        if (typeof window !== "undefined" && window && window.turnstile && typeof window.turnstile.getResponse === "function") {
+          const resp = window.turnstile.getResponse();
+          if (resp && String(resp).length > 0) return true;
         }
       } catch (e) {}
       return false;
@@ -1526,14 +1635,14 @@ const DETECT_VISIBLE_CHALLENGE_SNIPPET = `
         !turnstileTokenPresent &&
         hasTurnstileInput &&
         (/^(?:请稍候|please wait)[.…。!！?？]*$/i.test(trimmedTitle) ||
-          /(?:正在进行安全验证|验证您是真人|正在进行人机验证|verify you are human)/i.test(bodyText))
+          /(?:正在进行安全验证|验证您是真人|正在进行人机验证|verify you are human)/i.test(getVisibleBodyText()))
       ) {
         return makeResult("cloudflare_turnstile", 'input[name="cf-turnstile-response"]');
       }
     if (trimmedTitle) {
       if (
         /^(?:请稍候|please wait)[.…。!！?？]*$/i.test(trimmedTitle) &&
-        /(?:验证您是真人|verify you are human|performing security verification|正在验证您的浏览器|checking your browser)/i.test(bodyText)
+        /(?:验证您是真人|verify you are human|performing security verification|正在验证您的浏览器|checking your browser)/i.test(getVisibleBodyText())
       ) {
         return makeResult("cloudflare_turnstile", "title:" + trimmedTitle);
       }
@@ -1640,6 +1749,201 @@ export function buildDomChallengeCheckScript(): string {
   const pageTitle = typeof document === "object" && document && typeof document.title === "string" ? document.title : "";
   const pageUrl = typeof location === "object" && location && typeof location.href === "string" ? location.href : "";
   return { ok: true, challenge: detectVisibleChallenge(), pageTitle, pageUrl };
+}`;
+}
+
+/**
+ * Read-only DOM visibility verifier for AXTree `text:*` challenge matches.
+ * Confirms whether an AXTree-matched challenge phrase (such as `text:验证您是真人`
+ * or `text:Verify you are human`) corresponds to a genuinely visible challenge
+ * widget/iframe/container or visibly rendered DOM text — suppressing false
+ * positives caused by hidden/0x0/collapsed background containers or iframes.
+ */
+export function buildDomVerifyTextChallengeScript(signal: string): string {
+  return `() => {
+  const signal = ${JSON.stringify(signal)};
+  ${DETECT_VISIBLE_CHALLENGE_SNIPPET}
+  const domChallenge = detectVisibleChallenge();
+  if (domChallenge !== null) {
+    return { ok: true, verified: true, reason: "visible_dom_challenge", challenge: domChallenge };
+  }
+  const turnstileSolved = (() => {
+    try {
+      if (typeof document !== "undefined" && document && typeof document.querySelectorAll === "function") {
+        const nodes = document.querySelectorAll(
+          'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+        );
+        for (let i = 0; i < nodes.length; i += 1) {
+          if (nodes[i] && typeof nodes[i].value === "string" && nodes[i].value.length > 0) return true;
+        }
+      }
+      if (typeof window !== "undefined" && window && window.turnstile && typeof window.turnstile.getResponse === "function") {
+        const resp = window.turnstile.getResponse();
+        if (resp && String(resp).length > 0) return true;
+      }
+    } catch {}
+    return false;
+  })();
+  if (turnstileSolved) {
+    return { ok: true, verified: false, reason: "turnstile_solved" };
+  }
+
+  const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim().toLowerCase();
+  const root = typeof document === "object" && document ? (document.body || document.documentElement) : null;
+  const visibleText = norm(collectVisibleDomText(root, 16000));
+  const rawNeedle = signal.startsWith("text:") ? signal.slice(5) : signal;
+  const needle = norm(rawNeedle);
+
+  let visibleTextMatched = false;
+  if (needle === "cloudflare+checking if the site connection is secure") {
+    visibleTextMatched = visibleText.includes("cloudflare") && visibleText.includes("checking if the site connection is secure");
+  } else if (needle === "cloudflare+ray id") {
+    visibleTextMatched = visibleText.includes("cloudflare") && visibleText.includes("ray id");
+  } else if (needle === "cloudflare+cf-challenge") {
+    visibleTextMatched =
+      visibleText.includes("cloudflare") &&
+      /\\b(?:attention required|just a moment|verify|challenge|blocked|checking)\\b/i.test(visibleText);
+  } else if (needle !== "") {
+    visibleTextMatched = visibleText.includes(needle);
+  }
+  if (visibleTextMatched) {
+    return { ok: true, verified: true, reason: "visible_text" };
+  }
+
+  // Also check for any genuinely visible (>= 20x20, not CSS-hidden) challenge
+  // iframe or closed-shadow Turnstile host container that may render its text
+  // exclusively inside a cross-origin frame / closed shadow root.
+  const getAttr = (el, name) => (el && typeof el.getAttribute === "function" ? el.getAttribute(name) : null);
+  const getParentNode = (el) => {
+    if (!el) return null;
+    if (el.parentElement) return el.parentElement;
+    if (typeof el.getRootNode === "function") {
+      const rn = el.getRootNode();
+      if (rn && rn.host) return rn.host;
+    }
+    return null;
+  };
+  const isNotCssHidden = (el) => {
+    if (!el || el.isConnected === false) return false;
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 16) {
+      if (typeof cur.hasAttribute === "function" && cur.hasAttribute("hidden")) return false;
+      const st = typeof window.getComputedStyle === "function" ? window.getComputedStyle(cur) : null;
+      if (st) {
+        if (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse") return false;
+        const op = parseFloat(st.opacity || "1");
+        if (!Number.isNaN(op) && op <= 0) return false;
+        const ov = String(st.overflow || "");
+        const ovX = String(st.overflowX || ov);
+        const ovY = String(st.overflowY || ov);
+        if (ovX === "hidden" || ovX === "clip" || ovY === "hidden" || ovY === "clip") {
+          const cr = typeof cur.getBoundingClientRect === "function" ? cur.getBoundingClientRect() : null;
+          if (cr && (cr.width <= 1 || cr.height <= 1)) return false;
+        }
+      }
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParentNode(cur);
+      depth += 1;
+    }
+    return true;
+  };
+  const isVisibleBox = (el) => {
+    if (!isNotCssHidden(el)) return false;
+    const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    if (!rect) return false;
+    if (rect.width < 20 || rect.height < 20) return false;
+    const right = typeof rect.right === "number" ? rect.right : rect.left + rect.width;
+    const bottom = typeof rect.bottom === "number" ? rect.bottom : rect.top + rect.height;
+    if (right <= -100 || bottom <= -100) return false;
+    return true;
+  };
+  const isInsideRecaptchaBadge = (el) => {
+    let cur = el;
+    let depth = 0;
+    while (cur && depth < 12) {
+      const cls = typeof cur.className === "string" ? cur.className : String(getAttr(cur, "class") || "");
+      if (cls.split(/\\s+/).includes("grecaptcha-badge")) return true;
+      if (cur === document.body || cur === document.documentElement) break;
+      cur = getParentNode(cur);
+      depth += 1;
+    }
+    return false;
+  };
+
+  if (root) {
+    const stack = [root];
+    let visited = 0;
+    while (stack.length > 0 && visited < 10000) {
+      const el = stack.pop();
+      if (!el || el.nodeType !== 1) continue;
+      visited += 1;
+      const tag = (el.tagName || "").toUpperCase();
+      if (tag === "IFRAME" && isVisibleBox(el)) {
+        const src = String(getAttr(el, "src") || "");
+        const srcLower = src.toLowerCase();
+        const title = String(getAttr(el, "title") || "");
+        const id = String(el.id || getAttr(el, "id") || "");
+        const cls = typeof el.className === "string" ? el.className : String(getAttr(el, "class") || "");
+        const invisibleRecaptcha =
+          isInsideRecaptchaBadge(el) || (srcLower.includes("size=invisible") && !srcLower.includes("bframe"));
+        if (
+          !invisibleRecaptcha &&
+          /(?:turnstile|cloudflare|captcha|challenge|verify|human|robot|geetest|yidun|baxia|punish)/i.test(
+            src + " " + title + " " + id + " " + cls
+          )
+        ) {
+          return { ok: true, verified: true, reason: "visible_challenge_iframe" };
+        }
+      }
+      if (el.shadowRoot && el.shadowRoot.children) {
+        const sKids = Array.from(el.shadowRoot.children);
+        for (let i = sKids.length - 1; i >= 0; i -= 1) stack.push(sKids[i]);
+      }
+      if (el.children) {
+        const kids = Array.from(el.children);
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      }
+    }
+  }
+
+  // Check for an anonymous visible closed-shadow Turnstile widget container
+  // adjacent to an unsolved input[name="cf-turnstile-response"].
+  try {
+    const tsInputs =
+      typeof document !== "undefined" && document && typeof document.querySelectorAll === "function"
+        ? document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]')
+        : [];
+    const SKIP_WRAPPER_TAGS = new Set(["FORM", "BODY", "HTML", "MAIN", "SECTION", "ARTICLE"]);
+    for (let i = 0; i < tsInputs.length; i += 1) {
+      const inp = tsInputs[i];
+      const parent = getParentNode(inp);
+      if (!parent || SKIP_WRAPPER_TAGS.has((parent.tagName || "").toUpperCase())) continue;
+      const kids = parent.children ? Array.from(parent.children) : [];
+      for (let j = 0; j < kids.length; j += 1) {
+        const sib = kids[j];
+        if (!sib || sib === inp || sib.nodeType !== 1) continue;
+        const sibTag = (sib.tagName || "").toUpperCase();
+        if (sibTag === "INPUT" || sibTag === "SCRIPT" || sibTag === "STYLE") continue;
+        const isEmptyHost =
+          (!sib.children || sib.children.length === 0) &&
+          String(sib.textContent || "").trim() === "";
+        if (isEmptyHost && isVisibleBox(sib)) {
+          return { ok: true, verified: true, reason: "visible_turnstile_host" };
+        }
+      }
+      if (
+        (parent.tagName || "").toUpperCase() === "DIV" &&
+        kids.length <= 2 &&
+        String(parent.textContent || "").trim() === "" &&
+        isVisibleBox(parent)
+      ) {
+        return { ok: true, verified: true, reason: "visible_turnstile_host" };
+      }
+    }
+  } catch {}
+
+  return { ok: true, verified: false, reason: "hidden_text_only" };
 }`;
 }
 
@@ -3375,7 +3679,16 @@ export function buildDomFillScript(
   const isInput = isTextInputEl(target);
   const isEditable = isContentEditableEl(target);
   if (!isInput && !isEditable) {
-    return { ok: false, reason: "not_editable", tagName: target.tagName || "" };
+    const nonEditTag = (target.tagName || "").toUpperCase();
+    const nonEditInputType = nonEditTag === "INPUT" ? String(target.type || "text").toLowerCase() : "";
+    const nonEditRole = typeof target.getAttribute === "function" ? String(target.getAttribute("role") || "").trim().toLowerCase() : "";
+    return {
+      ok: false,
+      reason: "not_editable",
+      tagName: target.tagName || "",
+      ...(nonEditInputType ? { inputType: nonEditInputType } : {}),
+      ...(nonEditRole ? { role: nonEditRole } : {})
+    };
   }
   scrollAndCenter(target);
   if (typeof target.focus === "function") {
@@ -3384,7 +3697,7 @@ export function buildDomFillScript(
   const emitInput = (inputType, data) => {
     try {
       if (typeof InputEvent === "function") {
-        target.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType, data }));
+        target.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, composed: true, inputType, data }));
         return;
       }
     } catch {}
@@ -3395,23 +3708,42 @@ export function buildDomFillScript(
   };
 
   if (isInput) {
-    const nextValue = isAppendMode ? String(target.value || "") + value : value;
-    const proto = (target.tagName || "").toUpperCase() === "TEXTAREA"
-      ? (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null)
-      : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null);
+    const prevValue = String(target.value || "");
+    const nextValue = isAppendMode ? prevValue + value : value;
+    const isTextarea = (target.tagName || "").toUpperCase() === "TEXTAREA";
+    const view =
+      (target.ownerDocument && target.ownerDocument.defaultView) ||
+      (typeof window !== "undefined" ? window : null);
+    const proto = isTextarea
+      ? (view && view.HTMLTextAreaElement
+          ? view.HTMLTextAreaElement.prototype
+          : (typeof HTMLTextAreaElement !== "undefined" ? HTMLTextAreaElement.prototype : null))
+      : (view && view.HTMLInputElement
+          ? view.HTMLInputElement.prototype
+          : (typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null));
     const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
     if (descriptor && typeof descriptor.set === "function") {
       descriptor.set.call(target, nextValue);
     } else {
       target.value = nextValue;
     }
-    emitInput("insertText", value);
+    const tracker = target._valueTracker;
+    if (tracker && typeof tracker.setValue === "function") {
+      // Force React 16/17/18/19 controlled inputs to observe a value delta even
+      // if an earlier raw assignment had already mutated _valueTracker.
+      tracker.setValue(prevValue === nextValue ? "" : prevValue);
+    }
+    emitInput(
+      !isAppendMode && nextValue === "" ? "deleteContentBackward" : "insertText",
+      isAppendMode ? value : nextValue
+    );
     emitChange();
     const actual = String(target.value || "");
+    const normalizedExpected = isTextarea ? nextValue.replace(/\\r\\n?/g, "\\n") : nextValue;
     return {
       ok: true,
       kind: "input",
-      verified: actual === nextValue,
+      verified: actual === nextValue || actual === normalizedExpected,
       length: actual.length,
       tagName: target.tagName || "",
       challenge: detectVisibleChallenge()

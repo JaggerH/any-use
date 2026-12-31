@@ -1053,15 +1053,32 @@ export class BrowserDriver implements AnyDriver {
     const stored = this.snapshots.get(key);
     const started = this.clock.now();
     const upstreamRef = req.ref !== undefined ? this.resolveRef(browserTarget, req.ref) : undefined;
+    const normalizedRef = req.ref !== undefined ? (req.ref.startsWith("@") ? req.ref : `@${req.ref}`) : undefined;
+    const targetEntry =
+      normalizedRef !== undefined && stored !== undefined
+        ? stored.state.entries.find((entry) => entry.ref === normalizedRef)
+        : undefined;
+    const findNodeByKey = (list: readonly A11yNode[], targetKey: string): A11yNode | undefined => {
+      for (const node of list) {
+        if (node.key === targetKey) return node;
+        if (node.children !== undefined) {
+          const found = findNodeByKey(node.children, targetKey);
+          if (found !== undefined) return found;
+        }
+      }
+      return undefined;
+    };
     const targetNode =
       req.ref !== undefined && stored !== undefined
-        ? indexInteractiveRefs(stored.nodes).get(req.ref.startsWith("@") ? req.ref : `@${req.ref}`)
+        ? (upstreamRef !== undefined ? findNodeByKey(stored.nodes, upstreamRef) : undefined) ??
+          indexInteractiveRefs(stored.nodes).get(normalizedRef as string)
         : undefined;
+    const resolvedRole = targetEntry?.role ?? targetNode?.role;
     const actContext = {
       ...(stored?.rawText !== undefined ? { previousText: stored.rawText } : {}),
       ...(stored !== undefined && stored.nodes.length > 0 ? { previousNodes: stored.nodes } : {}),
       ...(targetNode?.editable === true ? { targetNodeEditable: true } : {}),
-      ...(targetNode?.role !== undefined ? { targetNodeRole: targetNode.role } : {})
+      ...(resolvedRole !== undefined ? { targetNodeRole: resolvedRole } : {})
     };
     let activeReq = req;
     let activeUpstreamRef = upstreamRef;

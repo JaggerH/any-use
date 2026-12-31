@@ -407,10 +407,10 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
           ].join("\n")
         );
       }
-      if (name === "fill") {
+      if (name === "press_key") {
         return textResult(
           [
-            "Successfully filled out the element",
+            "Successfully pressed key",
             "## Latest page snapshot",
             'uid=1_0 RootWebArea "Gmail"',
             '  uid=1_1 button "Search options"',
@@ -438,7 +438,7 @@ describe("Bug 1: chrome-devtools-mcp screenshot fast path, timeout recovery, and
       const batch = await router.batch(target, {
         steps: [
           { op: "act", request: { kind: "click", ref: "@e1" } },
-          { op: "act", request: { kind: "type", ref: "@e2", text: "anthropic" } }
+          { op: "act", request: { kind: "press", key: "Enter" } }
         ]
       });
       expect(batch.ok).toBe(true);
